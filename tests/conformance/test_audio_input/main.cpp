@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <thread>
 
 extern "C" {
@@ -31,7 +33,41 @@ namespace {
 void WINAPI dummy_device_callback(uint64_t, void*, void*, uint64_t, uint32_t, uint32_t) {}
 } // namespace
 
+
+// Read the JSONL log the shim wrote, so the dispatcher's live-reference
+// count can be checked rather than assumed. The log is the only place the
+// count is observable: `Release` returning 0 proves the count reached zero,
+// not that the object was freed. Removing `delete this` would leave the
+// count correct while leaking, so this assertion is what catches it.
+static std::string read_log_file(const char* path) {
+    std::string text;
+    if (!path || !*path) return text;
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return text;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        text.append(buf, got);
+    }
+    CloseHandle(f);
+    return text;
+}
+
 int main() {
+        // `bx-cli run` sets BX_LOG_FILE for the guest. When the fixture is
+        // run directly there is no such variable, so create a temp log and
+        // point the shim at it; otherwise the assertions below would read an
+        // empty file and fail for the wrong reason.
+        char log_path[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableA("BX_LOG_FILE", log_path, sizeof(log_path));
+        if (n == 0 || n >= sizeof(log_path)) {
+            char temp_dir[MAX_PATH]{};
+            CHECK(GetTempPathA(sizeof(temp_dir), temp_dir) > 0);
+            CHECK(GetTempFileNameA(temp_dir, "bxg", 0, log_path) != 0);
+            CHECK(SetEnvironmentVariableA("BX_LOG_FILE", log_path));
+        }
+
     void* object = nullptr;
     CHECK(AcpHalCreate(&object) == S_OK && object);
     auto* hal = static_cast<IUnknown*>(object);
@@ -186,8 +222,52 @@ int main() {
     CHECK(!unreg_cb(v0, tok2, 0));
     set_focus(v0, 0x2);
 
+    // Slot 14: IGameInput::CreateDispatcher. The singleton refcount is checked
+    // below via the pre-existing GameInput release sequence, which must be
+    // unchanged by dispatcher creation.
+    using CreateDispatcherFn = HRESULT (WINAPI*)(IUnknown*, void**);
+    using DispatchFn = bool (WINAPI*)(IUnknown*, uint64_t);
+    using OpenWaitHandleFn = HRESULT (WINAPI*)(IUnknown*, HANDLE*);
+    auto create_dispatcher = reinterpret_cast<CreateDispatcherFn>(table[14]);
+    CHECK(create_dispatcher(v0, nullptr) == E_POINTER);
+    void* dispatcher = reinterpret_cast<void*>(uintptr_t{1});
+    CHECK(create_dispatcher(v0, &dispatcher) == S_OK && dispatcher);
+    auto* disp_unknown = static_cast<IUnknown*>(dispatcher);
+    auto** disp_table = *reinterpret_cast<void***>(disp_unknown);
+    void* disp_qi = nullptr;
+    CHECK(reinterpret_cast<HRESULT (WINAPI*)(IUnknown*, REFIID, void**)>(disp_table[0])(
+              disp_unknown, IID_IUnknown, &disp_qi) == S_OK && disp_qi == dispatcher);
+    CHECK(disp_unknown->Release() == 1);
+    void* disp_other = reinterpret_cast<void*>(uintptr_t{1});
+    CHECK(reinterpret_cast<HRESULT (WINAPI*)(IUnknown*, REFIID, void**)>(disp_table[0])(
+              disp_unknown, kUnknownIid, &disp_other) == E_NOINTERFACE && !disp_other);
+    auto dispatch = reinterpret_cast<DispatchFn>(disp_table[3]);
+    CHECK(!dispatch(disp_unknown, 0));
+    CHECK(!dispatch(disp_unknown, 1000000));
+    auto open_wait = reinterpret_cast<OpenWaitHandleFn>(disp_table[4]);
+    CHECK(open_wait(disp_unknown, nullptr) == E_POINTER);
+    HANDLE wait1 = nullptr, wait2 = nullptr;
+    CHECK(open_wait(disp_unknown, &wait1) == S_OK && wait1);
+    CHECK(WaitForSingleObject(wait1, 0) == WAIT_TIMEOUT);
+    CHECK(open_wait(disp_unknown, &wait2) == S_OK && wait2 && wait2 != wait1);
+    CHECK(CloseHandle(wait1) && CloseHandle(wait2));
+    CHECK(disp_unknown->Release() == 0);
+
+    // The live-dispatcher count is the only observable evidence that the
+    // dispatcher was destroyed: `Release` returning 0 proves the count, not
+    // the deallocation. `dispatch_mode` logs `mode=manual live_dispatchers=N`
+    // on every transition, so a `delete this` removal that leaks the object
+    // would leave `live_dispatchers=1` behind and fail here.
+    {
+        const std::string log = read_log_file(log_path);
+        CHECK(log.find("live_dispatchers=1") != std::string::npos);
+        CHECK(log.find("live_dispatchers=0") != std::string::npos);
+        CHECK(log.find("mode=manual") != std::string::npos);
+        CHECK(log.find("mode=automatic") != std::string::npos);
+    }
+
     CHECK(v0->Release() == 1);
     CHECK(input->Release() == 0);
     FreeLibrary(dll);
-    std::puts("PASS: audio mappings, APU and DSP queues, GameInput ordinal 1 and device callbacks");
+    std::puts("PASS: audio mappings, APU and DSP queues, GameInput ordinal 1, device callbacks, dispatcher");
 }
