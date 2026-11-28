@@ -7,6 +7,7 @@ name = "bx-cli"
 version = "0.2.0"
 dependencies = [
  "bx-probe",
+ "bx-runtime",
  "bx-telemetry",
  "dxbc-accc",
  "libc",
@@ -15,6 +16,13 @@ dependencies = [
 [[package]]
 name = "bx-probe"
 version = "0.2.0"
+
+[[package]]
+name = "bx-runtime"
+version = "0.2.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "bx-telemetry"

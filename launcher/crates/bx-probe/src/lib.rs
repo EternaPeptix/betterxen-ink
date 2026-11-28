@@ -221,55 +221,54 @@ pub fn probe_pe32_plus(bytes: &[u8]) -> Result<PeSummary, ProbeError> {
     }
 
     let mut imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Some((imp_rva, imp_size)) = import_dir {
-        if imp_rva != 0
-            && let Some((mut desc_off, section_bytes_left)) = rva_to_off_bounded(&sections, imp_rva)
-        {
-            // Bound the 20-byte IMAGE_IMPORT_DESCRIPTOR walk by BOTH the
-            // declared directory Size and the section's raw bytes, whichever
-            // ends first, so descriptors past the directory are not reported.
-            let mut desc_bytes_left = section_bytes_left.min(imp_size as usize);
-            while desc_bytes_left >= 20 {
-                let (Some(orig_thunk), Some(name_rva), Some(first_thunk)) = (
-                    u32_le(bytes, desc_off),
-                    u32_le(bytes, desc_off + 12),
-                    u32_le(bytes, desc_off + 16),
-                ) else {
-                    break;
-                };
-                if orig_thunk == 0 && name_rva == 0 && first_thunk == 0 {
-                    break;
-                }
-                if let Some(name_off) = rva_to_off(&sections, name_rva)
-                    && let Some(dll) = read_cstr(bytes, name_off)
-                {
-                    let thunk_rva = if orig_thunk != 0 {
-                        orig_thunk
-                    } else {
-                        first_thunk
-                    };
-                    let mut syms = Vec::new();
-                    if let Some(mut toff) = rva_to_off(&sections, thunk_rva) {
-                        while let Some(entry) = u64_le(bytes, toff) {
-                            if entry == 0 {
-                                break;
-                            }
-                            if (entry & (1u64 << 63)) != 0 {
-                                syms.push(format!("ORDINAL:{}", entry & 0xFFFF));
-                            } else if let Some(hint_off) =
-                                rva_to_off(&sections, (entry & 0x7FFF_FFFF) as u32)
-                                && let Some(sym) = read_cstr(bytes, hint_off + 2)
-                            {
-                                syms.push(sym);
-                            }
-                            toff += 8;
-                        }
-                    }
-                    imports.entry(dll).or_default().extend(syms);
-                }
-                desc_off += 20;
-                desc_bytes_left -= 20;
+    if let Some((imp_rva, imp_size)) = import_dir
+        && imp_rva != 0
+        && let Some((mut desc_off, section_bytes_left)) = rva_to_off_bounded(&sections, imp_rva)
+    {
+        // Bound the 20-byte IMAGE_IMPORT_DESCRIPTOR walk by BOTH the
+        // declared directory Size and the section's raw bytes, whichever
+        // ends first, so descriptors past the directory are not reported.
+        let mut desc_bytes_left = section_bytes_left.min(imp_size as usize);
+        while desc_bytes_left >= 20 {
+            let (Some(orig_thunk), Some(name_rva), Some(first_thunk)) = (
+                u32_le(bytes, desc_off),
+                u32_le(bytes, desc_off + 12),
+                u32_le(bytes, desc_off + 16),
+            ) else {
+                break;
+            };
+            if orig_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+                break;
             }
+            if let Some(name_off) = rva_to_off(&sections, name_rva)
+                && let Some(dll) = read_cstr(bytes, name_off)
+            {
+                let thunk_rva = if orig_thunk != 0 {
+                    orig_thunk
+                } else {
+                    first_thunk
+                };
+                let mut syms = Vec::new();
+                if let Some(mut toff) = rva_to_off(&sections, thunk_rva) {
+                    while let Some(entry) = u64_le(bytes, toff) {
+                        if entry == 0 {
+                            break;
+                        }
+                        if (entry & (1u64 << 63)) != 0 {
+                            syms.push(format!("ORDINAL:{}", entry & 0xFFFF));
+                        } else if let Some(hint_off) =
+                            rva_to_off(&sections, (entry & 0x7FFF_FFFF) as u32)
+                            && let Some(sym) = read_cstr(bytes, hint_off + 2)
+                        {
+                            syms.push(sym);
+                        }
+                        toff += 8;
+                    }
+                }
+                imports.entry(dll).or_default().extend(syms);
+            }
+            desc_off += 20;
+            desc_bytes_left -= 20;
         }
     }
 

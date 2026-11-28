@@ -194,11 +194,11 @@ fn decode_path(hex: &str) -> Option<PathBuf> {
     }
 
     let bytes = hex.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut decoded = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         decoded.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
     Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
