@@ -8,6 +8,7 @@ members = [
     "shader-transpiler/crates/dxbc-accc",
     "shader-transpiler/crates/dxil-wave32",
     "shader-transpiler/crates/dxil-atomic64",
+    "tests/conformance/test_dxil_normalize",
 ]
 exclude = ["legacy-native"]
 resolver = "3"
