@@ -149,7 +149,7 @@ pub fn inspect_bitcode(bytes: &[u8]) -> Result<Atomic64Support> {
     if bytes.len() < 4 || bytes[..4] != BC_MAGIC {
         return Err(DxilBitcodeError::BadMagic);
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(DxilBitcodeError::Truncated);
     }
     let mut parser = Parser::new(bytes)?;
@@ -654,12 +654,11 @@ impl<'a> Parser<'a> {
         // Names are optional for atomic detection. An unresolved value slot
         // (for example, an instruction whose type was not reconstructed) must
         // not make the module unparseable.
-        if let Some(value) = slot {
-            if let Some(function) = value.function {
-                if let Some(info) = self.functions.get_mut(function) {
-                    info.name = name.to_vec();
-                }
-            }
+        if let Some(value) = slot
+            && let Some(function) = value.function
+            && let Some(info) = self.functions.get_mut(function)
+        {
+            info.name = name.to_vec();
         }
         Ok(())
     }
@@ -1080,9 +1079,9 @@ impl<'a> Parser<'a> {
     }
 
     fn leave_block(&mut self) -> Result<()> {
-        if let Some(scope) = self.scopes.last() {
-            if self.bits.pos != scope.end_bit {}
-        }
+        if let Some(scope) = self.scopes.last()
+            && self.bits.pos != scope.end_bit
+        {}
         self.bits.align32();
         let Some(scope) = self.scopes.pop() else {
             return Err(DxilBitcodeError::Invalid("block scope underflow"));
@@ -1124,10 +1123,10 @@ impl<'a> Parser<'a> {
     }
 
     fn advance_raw(&mut self) -> Result<Entry> {
-        if let Some(scope) = self.scopes.last() {
-            if self.bits.pos >= scope.end_bit {
-                return Err(DxilBitcodeError::Invalid("missing END_BLOCK"));
-            }
+        if let Some(scope) = self.scopes.last()
+            && self.bits.pos >= scope.end_bit
+        {
+            return Err(DxilBitcodeError::Invalid("missing END_BLOCK"));
         }
         let id = self.bits.read(self.code_size)?;
         match id {
@@ -1354,7 +1353,7 @@ impl<'a> Bits<'a> {
     }
 
     fn bytes(&mut self, len: usize) -> Result<&'a [u8]> {
-        if self.pos % 8 != 0 {
+        if !self.pos.is_multiple_of(8) {
             return Err(DxilBitcodeError::Invalid("unaligned byte read"));
         }
         let start = self.pos / 8;
