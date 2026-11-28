@@ -6,6 +6,7 @@
 - [Roadmap](roadmap.md) — Single authoritative plan (Milestones M0–M6) and completion gates.
 - [Parallel Track Architecture](architecture/parallel-tracks.md) — 6-track directory ownership, ABI freeze rule, and multi-agent Git workflow.
 - [Wave 1 Parallel Backlog](issues/wave-1-backlog.md) — Non-overlapping starter issues across Tracks A–F.
+- [M3 Parallel Backlog](issues/m3-wave-backlog.md) — Non-overlapping M3 lanes for Branch D1 shader lowering, tiling and telemetry.
 - [Frozen ABI Contracts](../abi/README.md) — Cross-DLL C headers (`abi/include/`) and canonical `.def` export tables (`abi/defs/`).
 - [Synthetic Conformance Suite](../tests/conformance/README.md) — Auto-discovered PE32+ conformance binaries.
 - [Maintainer Testing Guide](maintainer-testing.md) — Build, acceptance, expected graphics, known limitations and cleanup for the hybrid runtime.
