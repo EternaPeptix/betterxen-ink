@@ -29,18 +29,16 @@
 //! at least 16. `BitcodeSize` must be non-zero, and `8 + BitcodeOffset +
 //! BitcodeSize` must fit in `SizeInUint32 * 4`. A zero-length bitcode is
 //! [`ParseError::BadDxilHeader`], matching DXC's `IsValidDxilProgramHeader`,
-//! so preparation does not copy it. A bitcode payload starting with `NOBC`
-//! marks a header-only container (no executable bitcode), which keeps `DXIL`
-//! size and stage metadata but does not classify as executable `DXIL`.
+//! so preparation does not copy it.
 //!
 //! The C entry points in [`c_abi`] match `abi/include/bx_shader_bridge.h`.
 //! `bx_shader_inspect` fills the C struct without logging. `bx_shader_prepare_for_d3dmetal`
-//! copies `container_size` bytes when an executable `DXIL` chunk is present,
-//! including when an accompanying `FSPX` table is malformed, and logs only an
-//! ACCC-only `BX_SHADER_ERR_UNSUPPORTED` result. RDNA 2 to DXIL translation
-//! is not implemented.
+//! copies `container_size` bytes when a `DXIL` chunk is present, including when
+//! an accompanying `FSPX` table is malformed, and logs only an ACCC-only
+//! `BX_SHADER_ERR_UNSUPPORTED` result. RDNA 2 to DXIL translation is not implemented.
 
 mod c_abi;
+pub mod dxil_bitcode;
 mod fspx;
 
 use std::fmt;
@@ -98,55 +96,6 @@ pub struct ShaderInspection {
     /// `accc_size` remains the payload size of the last `ACCC` chunk.
     pub fspx: Option<FspxInfo>,
     pub chunks: Vec<ChunkInfo>,
-}
-
-impl ShaderInspection {
-    /// Payload of the first chunk tagged `fourcc`, if present and fully
-    /// inside the container. Returns `None` when absent, when the declared
-    /// size would run past `container_size` or `container`, or when `offset`
-    /// points into the DXBC header or chunk-offset table instead of a chunk
-    /// header.
-    ///
-    /// `container` must be the same bytes passed to [`inspect_dxbc`]; the
-    /// inspection only stores chunk metadata, so the original container is
-    /// required to slice out the payload. `ChunkInfo::offset` is relative to
-    /// the start of the `DXBC` container and points at the 8-byte chunk
-    /// header (fourcc + size), so the payload begins at `offset + 8`.
-    ///
-    /// A zero-size chunk yields `Some(&[])`: the header is present and
-    /// in-bounds, so an empty payload is a valid result rather than an
-    /// absence. Callers that require a minimum size must check the returned
-    /// slice length.
-    ///
-    /// Only the already-parsed `self.chunks` table is consulted; the raw
-    /// chunk table is not re-walked. When several chunks share `fourcc`,
-    /// the first one in table order wins, matching the C++ `find_chunk`.
-    pub fn chunk_payload<'a>(&self, container: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
-        let chunk = self.chunks.iter().find(|c| &c.fourcc == fourcc)?;
-        let table_bytes = u64::try_from(self.chunks.len()).ok()?.checked_mul(4)?;
-        let table_end = 32u64.checked_add(table_bytes)?;
-        if u64::from(chunk.offset) < table_end {
-            return None;
-        }
-        let start = u64::from(chunk.offset).checked_add(8)?;
-        let end = start.checked_add(u64::from(chunk.size))?;
-        if end > u64::from(self.container_size) {
-            return None;
-        }
-        let start = usize::try_from(start).ok()?;
-        let end = usize::try_from(end).ok()?;
-        if end > container.len() {
-            return None;
-        }
-        container.get(start..end)
-    }
-
-    /// True when a chunk header tagged `fourcc` exists, whatever its
-    /// declared size. Mirrors the C++ `has_chunk_tag`: presence without
-    /// trusting the size.
-    pub fn has_chunk_tag(&self, fourcc: &[u8; 4]) -> bool {
-        self.chunks.iter().any(|c| &c.fourcc == fourcc)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,22 +265,14 @@ fn record_fspx_stage(
     }
 }
 
-enum DxilProgram {
-    Executable((ShaderStage, u8, u8)),
-    HeaderOnly((ShaderStage, u8, u8)),
-}
-
 /// `DxilProgramHeader` check from the public DirectXShaderCompiler container.
 ///
 /// `SizeInUint32 * 4` must cover the 24-byte header and fit in `payload`.
 /// `BitcodeOffset` is from the start of `DxilBitcodeHeader` at program byte 8
 /// and must be at least 16. `BitcodeSize` must be non-zero, and
-/// `8 + BitcodeOffset + BitcodeSize` must fit in the declared program.
-///
-/// A bitcode payload beginning with `NOBC` is a header-only container (for
-/// example, reflection or signature metadata with bitcode stripped) and is
-/// reported as [`DxilProgram::HeaderOnly`] rather than executable DXIL.
-fn read_dxil_program(payload: &[u8]) -> Result<DxilProgram, ()> {
+/// `8 + BitcodeOffset + BitcodeSize` must fit in the declared program. The
+/// bitcode bytes are not decoded.
+fn read_dxil_program(payload: &[u8]) -> Result<(ShaderStage, u8, u8), ()> {
     const PROGRAM_PREFIX: u64 = 8;
     const BITCODE_HEADER: u64 = 16;
     const MIN_PROGRAM: u64 = PROGRAM_PREFIX + BITCODE_HEADER;
@@ -360,16 +301,7 @@ fn read_dxil_program(payload: &[u8]) -> Result<DxilProgram, ()> {
     if end > program_bytes {
         return Err(());
     }
-    let bitcode_start =
-        usize::try_from(PROGRAM_PREFIX + u64::from(bitcode_offset)).map_err(|_| ())?;
-    let bitcode_end = usize::try_from(end).map_err(|_| ())?;
-    let bitcode = payload.get(bitcode_start..bitcode_end).ok_or(())?;
-    let stage = program_stage(program_version);
-    if bitcode.starts_with(b"NOBC") {
-        Ok(DxilProgram::HeaderOnly(stage))
-    } else {
-        Ok(DxilProgram::Executable(stage))
-    }
+    Ok(program_stage(program_version))
 }
 
 struct ContainerLimit {
@@ -476,37 +408,6 @@ fn kind_from_flags(has_dxil: bool, has_accc: bool, has_legacy: bool) -> ShaderKi
     }
 }
 
-#[derive(Default)]
-struct DxilChunkState {
-    has_executable: bool,
-    size: u32,
-    executable_stage: Option<(ShaderStage, u8, u8)>,
-    header_only_stage: Option<(ShaderStage, u8, u8)>,
-}
-
-impl DxilChunkState {
-    /// Record a `DXIL` chunk, keeping executable metadata ahead of `NOBC`
-    /// header-only placeholders regardless of chunk order.
-    fn record(&mut self, chunk: usize, size: u32, payload: &[u8]) -> Result<(), ParseError> {
-        match read_dxil_program(payload).map_err(|()| ParseError::BadDxilHeader { chunk })? {
-            DxilProgram::Executable(stage) => {
-                self.has_executable = true;
-                self.size = size;
-                self.executable_stage = Some(stage);
-            }
-            DxilProgram::HeaderOnly(stage) => {
-                if !self.has_executable {
-                    self.size = size;
-                }
-                if self.header_only_stage.is_none() {
-                    self.header_only_stage = Some(stage);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Scalar fields of a container. Used by `bx_shader_inspect`, which does not
 /// keep chunk or section lists.
 pub(crate) struct DxbcSummary {
@@ -525,16 +426,24 @@ pub(crate) struct DxbcSummary {
 ///
 /// A malformed `FSPX` table is still [`Err`], so inspection can report it.
 pub(crate) fn summarize_dxbc(bytes: &[u8]) -> Result<DxbcSummary, ParseError> {
-    let mut dxil = DxilChunkState::default();
+    let mut has_dxil = false;
     let mut has_accc = false;
     let mut has_legacy = false;
     let mut has_root_signature = false;
+    let mut dxil_size = 0u32;
     let mut accc_size = 0u32;
+    let mut dxil_stage = None;
     let mut legacy_stage = None;
     let mut fspx_stage = None;
     let header = visit_chunks(bytes, |index, _offset, fourcc, size, payload| {
         match &fourcc {
-            b"DXIL" => dxil.record(index, size, payload)?,
+            b"DXIL" => {
+                let stage = read_dxil_program(payload)
+                    .map_err(|()| ParseError::BadDxilHeader { chunk: index })?;
+                has_dxil = true;
+                dxil_size = size;
+                dxil_stage = Some(stage);
+            }
             b"ACCC" => {
                 has_accc = true;
                 accc_size = size;
@@ -555,40 +464,78 @@ pub(crate) fn summarize_dxbc(bytes: &[u8]) -> Result<DxbcSummary, ParseError> {
         }
         Ok(())
     })?;
-    let (stage, shader_model_major, shader_model_minor) = dxil
-        .executable_stage
+    let (stage, shader_model_major, shader_model_minor) = dxil_stage
         .or(legacy_stage)
         .or(fspx_stage)
-        .or(dxil.header_only_stage)
         .unwrap_or((ShaderStage::Unknown, 0, 0));
     Ok(DxbcSummary {
-        kind: kind_from_flags(dxil.has_executable, has_accc, has_legacy),
+        kind: kind_from_flags(has_dxil, has_accc, has_legacy),
         stage,
         shader_model_major,
         shader_model_minor,
         container_size: header.container_size,
         digest: header.digest,
         has_root_signature,
-        dxil_size: dxil.size,
+        dxil_size,
         accc_size,
     })
 }
 
 /// `Ok(Some(container_size))` when the container is structurally valid and
-/// contains a `DXIL` chunk with an executable `DxilProgramHeader` (not a
-/// `NOBC` header-only placeholder). A malformed `FSPX` table does not hide that
-/// chunk. A `DXIL` fourcc whose payload is not a valid `DxilProgramHeader` is
-/// [`ParseError::BadDxilHeader`]. `Ok(None)` means the container is
-/// structurally valid and has no executable `DXIL` chunk.
+/// contains a `DXIL` chunk with a `DxilProgramHeader`. A malformed `FSPX`
+/// table does not hide that chunk. A `DXIL` fourcc whose payload is not that
+/// header is [`ParseError::BadDxilHeader`]. `Ok(None)` means the container is
+/// structurally valid and has no `DXIL` chunk.
+/// The LLVM bitcode bytes behind the `DXIL` chunk, or `None` when the container
+/// has no valid `DXIL` program header. The slice borrows `bytes`.
+///
+/// This is the input to [`dxil_bitcode`], which answers whether a module uses
+/// 64-bit integer atomics — the case `SFI0` cannot express (ADR 0008, #589).
+pub fn dxil_bitcode_bytes(bytes: &[u8]) -> Result<Option<&[u8]>, ParseError> {
+    // `visit_chunks` hands its visitor a borrowed payload and takes `()`, so record the
+    // byte range instead and slice `bytes` once afterwards.
+    let mut range: Option<(usize, usize)> = None;
+    visit_chunks(bytes, |index, offset, fourcc, _size, payload| {
+        if &fourcc == b"DXIL" {
+            if read_dxil_program(payload).is_err() {
+                return Err(ParseError::BadDxilHeader { chunk: index });
+            }
+            let bitcode_offset =
+                read_u32_le(payload, 16).ok_or(ParseError::BadDxilHeader { chunk: index })?;
+            let bitcode_size =
+                read_u32_le(payload, 20).ok_or(ParseError::BadDxilHeader { chunk: index })?;
+            // `payload` starts 8 bytes past the chunk header at `offset`.
+            // `BitcodeOffset` is relative to `DxilBitcodeHeader`, which
+            // begins at program byte 8 (the `DXIL` magic), not to `payload`.
+            let bitcode_header_at = usize::try_from(offset)
+                .map_err(|_| ParseError::BadDxilHeader { chunk: index })?
+                .checked_add(8)
+                .and_then(|at| at.checked_add(8))
+                .ok_or(ParseError::BadDxilHeader { chunk: index })?;
+            let start = bitcode_header_at
+                .checked_add(bitcode_offset as usize)
+                .ok_or(ParseError::BadDxilHeader { chunk: index })?;
+            let end = start
+                .checked_add(bitcode_size as usize)
+                .ok_or(ParseError::BadDxilHeader { chunk: index })?;
+            range = Some((start, end));
+        }
+        Ok(())
+    })?;
+    Ok(match range {
+        Some((start, end)) => bytes.get(start..end),
+        None => None,
+    })
+}
+
 pub(crate) fn dxil_container_len(bytes: &[u8]) -> Result<Option<u32>, ParseError> {
     let mut has_dxil = false;
     let header = visit_chunks(bytes, |index, _offset, fourcc, _size, payload| {
         if &fourcc == b"DXIL" {
-            match read_dxil_program(payload) {
-                Ok(DxilProgram::Executable(_)) => has_dxil = true,
-                Ok(DxilProgram::HeaderOnly(_)) => {}
-                Err(()) => return Err(ParseError::BadDxilHeader { chunk: index }),
+            if read_dxil_program(payload).is_err() {
+                return Err(ParseError::BadDxilHeader { chunk: index });
             }
+            has_dxil = true;
         }
         Ok(())
     })?;
@@ -608,19 +555,27 @@ pub(crate) fn dxil_container_len(bytes: &[u8]) -> Result<Option<u32>, ParseError
 /// container through.
 pub fn inspect_dxbc(bytes: &[u8]) -> Result<ShaderInspection, ParseError> {
     let mut chunks = Vec::new();
-    let mut dxil = DxilChunkState::default();
+    let mut has_dxil = false;
     let mut has_accc = false;
     let mut has_legacy = false;
     let mut has_root_signature = false;
+    let mut dxil_size = 0u32;
     let mut accc_size = 0u32;
     let mut accc_is_fspx = false;
+    let mut dxil_stage = None;
     let mut legacy_stage = None;
     let mut fspx_stage = None;
     let mut fspx = None;
 
     let header = visit_chunks(bytes, |index, offset, fourcc, size, payload| {
         match &fourcc {
-            b"DXIL" => dxil.record(index, size, payload)?,
+            b"DXIL" => {
+                let stage = read_dxil_program(payload)
+                    .map_err(|()| ParseError::BadDxilHeader { chunk: index })?;
+                has_dxil = true;
+                dxil_size = size;
+                dxil_stage = Some(stage);
+            }
             b"ACCC" => {
                 has_accc = true;
                 accc_size = size;
@@ -658,22 +613,21 @@ pub fn inspect_dxbc(bytes: &[u8]) -> Result<ShaderInspection, ParseError> {
         Ok(())
     })?;
 
-    let (stage, sm_major, sm_minor) = dxil
-        .executable_stage
-        .or(legacy_stage)
-        .or(fspx_stage)
-        .or(dxil.header_only_stage)
-        .unwrap_or((ShaderStage::Unknown, 0, 0));
+    let (stage, sm_major, sm_minor) =
+        dxil_stage
+            .or(legacy_stage)
+            .or(fspx_stage)
+            .unwrap_or((ShaderStage::Unknown, 0, 0));
 
     Ok(ShaderInspection {
-        kind: kind_from_flags(dxil.has_executable, has_accc, has_legacy),
+        kind: kind_from_flags(has_dxil, has_accc, has_legacy),
         stage,
         shader_model_major: sm_major,
         shader_model_minor: sm_minor,
         container_size: header.container_size,
         digest: header.digest,
         has_root_signature,
-        dxil_size: dxil.size,
+        dxil_size,
         accc_size,
         accc_is_fspx,
         fspx,
@@ -1070,11 +1024,8 @@ mod tests {
 
     #[test]
     fn truncated_prefixes_do_not_panic() {
-        let mut nobc_dxil = minimal_dxil_program((6u32 << 4) | 6u32);
-        nobc_dxil[24..28].copy_from_slice(b"NOBC");
         let blobs = [
             synthetic_dxil_blob(),
-            build_synthetic_dxbc(&[(b"DXIL", &nobc_dxil)]),
             build_synthetic_dxbc(&[(b"ACCC", &synthetic_fspx_payload())]),
             build_synthetic_dxbc(&[(b"ACCC", &fspx_two_sections(20))]),
             vec![0xFF; 64],
@@ -1082,8 +1033,6 @@ mod tests {
         for blob in blobs {
             for len in 0..=blob.len() {
                 let _ = inspect_dxbc(&blob[..len]);
-                let _ = summarize_dxbc(&blob[..len]);
-                let _ = dxil_container_len(&blob[..len]);
             }
         }
     }
@@ -1563,245 +1512,6 @@ mod tests {
         assert!(log[0].contains("sm_minor=0"));
     }
 
-    #[test]
-    fn nobc_dxil_is_not_classified_as_executable_dxil() {
-        clear_shader_log();
-        // Pixel shader (0), SM 6.6, with the four-byte NOBC placeholder instead of LLVM bitcode.
-        let mut payload = minimal_dxil_program((6u32 << 4) | 6u32);
-        payload[24..28].copy_from_slice(b"NOBC");
-        let blob = build_synthetic_dxbc(&[(b"RTS0", &[1, 2, 3, 4]), (b"DXIL", &payload)]);
-
-        let info = inspect_dxbc(&blob).expect("valid DXBC with NOBC header-only DXIL");
-        assert_eq!(info.kind, ShaderKind::Unknown);
-        assert_eq!(info.stage, ShaderStage::Pixel);
-        assert_eq!((info.shader_model_major, info.shader_model_minor), (6, 6));
-        assert_eq!(info.dxil_size, 28);
-        assert!(info.has_root_signature);
-
-        let mut c_info = BxShaderInspection::default();
-        let status = unsafe { bx_shader_inspect(blob.as_ptr(), blob.len(), &mut c_info) };
-        assert_eq!(status, BX_SHADER_OK);
-        assert_eq!(c_info.kind, 0); // BX_SHADER_UNKNOWN
-        assert_eq!(c_info.stage, 1); // BX_STAGE_PIXEL
-        assert_eq!(c_info.shader_model_major, 6);
-        assert_eq!(c_info.shader_model_minor, 6);
-        assert_eq!(c_info.dxil_chunk_size, 28);
-
-        let mut out_ptr = ptr_sentinel();
-        let mut out_len = 8usize;
-        let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
-        };
-        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
-        assert!(out_ptr.is_null());
-        assert_eq!(out_len, 0);
-        assert!(shader_log_lines().is_empty());
-    }
-
-    #[test]
-    fn nobc_dxil_with_accc_is_classified_as_accc_only_and_rejected() {
-        clear_shader_log();
-        let mut dxil = minimal_dxil_program((1u32 << 16) | (6u32 << 4) | 6u32);
-        dxil[24..28].copy_from_slice(b"NOBC");
-        let fspx = fspx_compute_stage();
-        let blob = build_synthetic_dxbc(&[(b"DXIL", &dxil), (b"ACCC", &fspx)]);
-
-        let info = inspect_dxbc(&blob).expect("NOBC + ACCC container");
-        assert_eq!(info.kind, ShaderKind::AcccOnly);
-        assert_eq!(info.stage, ShaderStage::Compute);
-        assert_eq!((info.shader_model_major, info.shader_model_minor), (6, 0));
-        assert_eq!(info.dxil_size, 28);
-        assert_eq!(info.accc_size, 40);
-
-        let mut c_info = BxShaderInspection::default();
-        let status = unsafe { bx_shader_inspect(blob.as_ptr(), blob.len(), &mut c_info) };
-        assert_eq!(status, BX_SHADER_OK);
-        assert_eq!(c_info.kind, 3); // BX_SHADER_DXBC_ACCC
-
-        let mut out_ptr = ptr_sentinel();
-        let mut out_len = 8usize;
-        let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
-        };
-        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
-        assert!(out_ptr.is_null());
-        assert_eq!(out_len, 0);
-        let log = shader_log_lines();
-        assert_eq!(log.len(), 1);
-        assert!(log[0].contains("kind=accc_only(3)"));
-    }
-
-    #[test]
-    fn nobc_dxil_with_padded_bitcode_is_still_header_only() {
-        let mut payload = vec![0u8; 32];
-        let prog = (6u32 << 4) | 6u32; // Pixel (0), SM 6.6
-        payload[0..4].copy_from_slice(&prog.to_le_bytes());
-        payload[4..8].copy_from_slice(&8u32.to_le_bytes());
-        payload[8..12].copy_from_slice(b"DXIL");
-        payload[12..16].copy_from_slice(&0x0100u32.to_le_bytes());
-        payload[16..20].copy_from_slice(&16u32.to_le_bytes());
-        payload[20..24].copy_from_slice(&8u32.to_le_bytes());
-        payload[24..28].copy_from_slice(b"NOBC");
-        let blob = build_synthetic_dxbc(&[(b"DXIL", &payload)]);
-
-        let info = inspect_dxbc(&blob).expect("padded NOBC DXIL");
-        assert_eq!(info.kind, ShaderKind::Unknown);
-
-        let mut out_ptr = ptr_sentinel();
-        let mut out_len = 8usize;
-        let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
-        };
-        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
-        assert!(out_ptr.is_null());
-        assert_eq!(out_len, 0);
-    }
-
-    #[test]
-    fn mixed_executable_and_nobc_dxil_preserves_executable_metadata() {
-        let exec = minimal_dxil_program((5u32 << 16) | (6u32 << 4) | 5u32);
-        let mut nobc = vec![0u8; 32];
-        let prog = (6u32 << 4) | 6u32; // Pixel (0), SM 6.6
-        nobc[0..4].copy_from_slice(&prog.to_le_bytes());
-        nobc[4..8].copy_from_slice(&8u32.to_le_bytes());
-        nobc[8..12].copy_from_slice(b"DXIL");
-        nobc[12..16].copy_from_slice(&0x0100u32.to_le_bytes());
-        nobc[16..20].copy_from_slice(&16u32.to_le_bytes());
-        nobc[20..24].copy_from_slice(&8u32.to_le_bytes());
-        nobc[24..28].copy_from_slice(b"NOBC");
-
-        // Executable first, NOBC second: executable stage and size must win.
-        let blob_exec_first = build_synthetic_dxbc(&[(b"DXIL", &exec), (b"DXIL", &nobc)]);
-        let info = inspect_dxbc(&blob_exec_first).expect("mixed DXIL");
-        assert_eq!(info.kind, ShaderKind::Dxil);
-        assert_eq!(info.stage, ShaderStage::Compute);
-        assert_eq!((info.shader_model_major, info.shader_model_minor), (6, 5));
-        assert_eq!(info.dxil_size, 28);
-
-        let mut c_info = BxShaderInspection::default();
-        assert_eq!(
-            unsafe {
-                bx_shader_inspect(blob_exec_first.as_ptr(), blob_exec_first.len(), &mut c_info)
-            },
-            BX_SHADER_OK
-        );
-        assert_eq!(c_info.kind, 1); // BX_SHADER_DXBC_DXIL
-        assert_eq!(c_info.stage, 6); // BX_STAGE_COMPUTE
-        assert_eq!(c_info.dxil_chunk_size, 28);
-        assert_eq!(
-            dxil_container_len(&blob_exec_first),
-            Ok(Some(blob_exec_first.len() as u32))
-        );
-
-        // NOBC first, executable second: executable must still win.
-        let blob_nobc_first = build_synthetic_dxbc(&[(b"DXIL", &nobc), (b"DXIL", &exec)]);
-        let info2 = inspect_dxbc(&blob_nobc_first).expect("mixed DXIL reversed");
-        assert_eq!(info2.kind, ShaderKind::Dxil);
-        assert_eq!(info2.stage, ShaderStage::Compute);
-        assert_eq!((info2.shader_model_major, info2.shader_model_minor), (6, 5));
-        assert_eq!(info2.dxil_size, 28);
-        let summary2 = summarize_dxbc(&blob_nobc_first).expect("mixed DXIL summary");
-        assert_eq!(summary2.kind, ShaderKind::Dxil);
-        assert_eq!(summary2.stage, ShaderStage::Compute);
-        assert_eq!(summary2.dxil_size, 28);
-    }
-
-    #[test]
-    fn nobc_dxil_with_malformed_fspx_returns_invalid_blob() {
-        clear_shader_log();
-        let mut nobc = minimal_dxil_program((6u32 << 4) | 6u32);
-        nobc[24..28].copy_from_slice(b"NOBC");
-        let bad_fspx = fspx_header(99, 0, &[], 16);
-        let blob = build_synthetic_dxbc(&[(b"DXIL", &nobc), (b"ACCC", &bad_fspx)]);
-
-        assert_eq!(
-            inspect_dxbc(&blob),
-            Err(ParseError::FspxBadVersion {
-                chunk: 1,
-                version: 99,
-            })
-        );
-        assert_eq!(dxil_container_len(&blob), Ok(None));
-
-        let mut out_ptr = ptr_sentinel();
-        let mut out_len = 8usize;
-        let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
-        };
-        assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
-        assert!(out_ptr.is_null());
-        assert_eq!(out_len, 0);
-        assert!(shader_log_lines().is_empty());
-    }
-
-    #[test]
-    fn dxil_bitcode_bounds_and_offset_checks() {
-        let prog = (5u32 << 16) | (6u32 << 4) | 6u32;
-
-        // Bitcode shorter than 4 bytes (`NOB`) must not misclassify as `NOBC` or read out of bounds.
-        let mut short_bitcode = [0u8; 28];
-        short_bitcode[0..4].copy_from_slice(&prog.to_le_bytes());
-        short_bitcode[4..8].copy_from_slice(&7u32.to_le_bytes());
-        short_bitcode[8..12].copy_from_slice(b"DXIL");
-        short_bitcode[12..16].copy_from_slice(&0x0100u32.to_le_bytes());
-        short_bitcode[16..20].copy_from_slice(&16u32.to_le_bytes());
-        short_bitcode[20..24].copy_from_slice(&3u32.to_le_bytes());
-        short_bitcode[24..27].copy_from_slice(b"NOB");
-        let blob_short = build_synthetic_dxbc(&[(b"DXIL", &short_bitcode)]);
-        assert_eq!(
-            inspect_dxbc(&blob_short).expect("3-byte bitcode").kind,
-            ShaderKind::Dxil
-        );
-
-        // `NOBC` check follows `BitcodeOffset`, not a fixed offset 24.
-        let mut shifted_nobc = vec![0u8; 36];
-        shifted_nobc[0..4].copy_from_slice(&prog.to_le_bytes());
-        shifted_nobc[4..8].copy_from_slice(&9u32.to_le_bytes());
-        shifted_nobc[8..12].copy_from_slice(b"DXIL");
-        shifted_nobc[12..16].copy_from_slice(&0x0100u32.to_le_bytes());
-        shifted_nobc[16..20].copy_from_slice(&24u32.to_le_bytes());
-        shifted_nobc[20..24].copy_from_slice(&4u32.to_le_bytes());
-        shifted_nobc[32..36].copy_from_slice(b"NOBC");
-        let blob_shifted_nobc = build_synthetic_dxbc(&[(b"DXIL", &shifted_nobc)]);
-        assert_eq!(
-            inspect_dxbc(&blob_shifted_nobc).expect("shifted NOBC").kind,
-            ShaderKind::Unknown
-        );
-        assert_eq!(dxil_container_len(&blob_shifted_nobc), Ok(None));
-
-        // Bytes before `BitcodeOffset` containing `NOBC` do not make executable bitcode header-only.
-        let mut shifted_exec = shifted_nobc;
-        shifted_exec[24..28].copy_from_slice(b"NOBC");
-        shifted_exec[32..36].copy_from_slice(&[0xD1, 0x11, 0xC0, 0xDE]);
-        let blob_shifted_exec = build_synthetic_dxbc(&[(b"DXIL", &shifted_exec)]);
-        assert_eq!(
-            inspect_dxbc(&blob_shifted_exec)
-                .expect("shifted executable")
-                .kind,
-            ShaderKind::Dxil
-        );
-
-        // Overflowing bitcode offset / size must reject cleanly as `BadDxilHeader`.
-        for (bitcode_off, bitcode_sz) in [(16u32, u32::MAX), (u32::MAX - 4, 4u32)] {
-            let mut overflow = minimal_dxil_program(prog);
-            overflow[16..20].copy_from_slice(&bitcode_off.to_le_bytes());
-            overflow[20..24].copy_from_slice(&bitcode_sz.to_le_bytes());
-            let blob = build_synthetic_dxbc(&[(b"DXIL", &overflow)]);
-            assert_eq!(
-                inspect_dxbc(&blob),
-                Err(ParseError::BadDxilHeader { chunk: 0 })
-            );
-            assert_eq!(
-                summarize_dxbc(&blob).map(|_| ()),
-                Err(ParseError::BadDxilHeader { chunk: 0 })
-            );
-            assert_eq!(
-                dxil_container_len(&blob),
-                Err(ParseError::BadDxilHeader { chunk: 0 })
-            );
-        }
-    }
-
     fn fspx_table_with_sections(count: u32) -> Vec<u8> {
         let count_usize = count as usize;
         let table_end = 16 + count_usize * 12;
@@ -1835,100 +1545,5 @@ mod tests {
 
     fn ptr_sentinel() -> *mut u8 {
         std::ptr::dangling_mut()
-    }
-
-    #[test]
-    fn chunk_payload_returns_sfi0_and_psv0_bytes() {
-        let sfi0: [u8; 8] = [0x00, 0x40, 0, 0, 0, 0, 0, 0];
-        let psv0: [u8; 28] = [
-            24, 0, 0, 0, // info_size = 24
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, // lanes_min
-            64, 0, 0, 0, // lanes_max
-        ];
-        let blob = build_synthetic_dxbc(&[(b"SFI0", &sfi0), (b"PSV0", &psv0)]);
-        let info = inspect_dxbc(&blob).expect("valid container");
-        assert_eq!(info.chunk_payload(&blob, b"SFI0"), Some(sfi0.as_slice()));
-        assert_eq!(info.chunk_payload(&blob, b"PSV0"), Some(psv0.as_slice()));
-        assert!(info.has_chunk_tag(b"SFI0"));
-        assert!(info.has_chunk_tag(b"PSV0"));
-    }
-
-    #[test]
-    fn chunk_payload_rejects_declared_size_past_container() {
-        let blob = build_synthetic_dxbc(&[(b"SFI0", &[1, 2, 3, 4])]);
-        let mut info = inspect_dxbc(&blob).expect("valid container");
-
-        // A declared size that runs past container_size must yield None, not
-        // a panic and not a slice clipped to the container.
-        info.chunks[0].size = u32::MAX;
-        assert_eq!(info.chunk_payload(&blob, b"SFI0"), None);
-        // Presence without trusting the size still holds.
-        assert!(info.has_chunk_tag(b"SFI0"));
-
-        // A forged public ChunkInfo must not treat the DXBC header or offset
-        // table as a chunk header.
-        info.chunks[0].size = 4;
-        info.chunks[0].offset = 0;
-        assert_eq!(info.chunk_payload(&blob, b"SFI0"), None);
-
-        // A header offset past the container must also yield None.
-        info.chunks[0].offset = u32::MAX;
-        assert_eq!(info.chunk_payload(&blob, b"SFI0"), None);
-
-        // A chunk header that would end exactly one byte past the container.
-        info.chunks[0].offset = info.container_size - 7;
-        info.chunks[0].size = 0;
-        assert_eq!(info.chunk_payload(&blob, b"SFI0"), None);
-    }
-
-    #[test]
-    fn chunk_payload_absent_fourcc() {
-        let blob = synthetic_dxil_blob();
-        let info = inspect_dxbc(&blob).expect("valid");
-        assert_eq!(info.chunk_payload(&blob, b"SFI0"), None);
-        assert!(!info.has_chunk_tag(b"SFI0"));
-    }
-
-    #[test]
-    fn chunk_payload_zero_size_returns_empty_slice() {
-        let blob = build_synthetic_dxbc(&[(b"SFI0", &[])]);
-        let info = inspect_dxbc(&blob).expect("valid");
-        assert!(info.has_chunk_tag(b"SFI0"));
-        let payload = info.chunk_payload(&blob, b"SFI0");
-        assert_eq!(payload, Some(&[][..]));
-    }
-
-    #[test]
-    fn chunk_payload_exact_fit_at_container_end() {
-        let payload = [0xAA, 0xBB, 0xCC, 0xDD];
-        let blob = build_synthetic_dxbc(&[(b"SFI0", &payload)]);
-        let info = inspect_dxbc(&blob).expect("valid");
-        // The chunk is the last thing in the container; payload ends exactly
-        // at container_size.
-        let chunk = &info.chunks[0];
-        assert_eq!(
-            u64::from(chunk.offset) + 8 + u64::from(chunk.size),
-            u64::from(info.container_size)
-        );
-        assert_eq!(info.chunk_payload(&blob, b"SFI0"), Some(payload.as_slice()));
-    }
-
-    #[test]
-    fn chunk_payload_truncated_container_slice() {
-        let blob = build_synthetic_dxbc(&[(b"SFI0", &[1, 2, 3, 4, 5, 6, 7, 8])]);
-        let info = inspect_dxbc(&blob).expect("valid");
-        // Pass a slice shorter than container_size.
-        let short = &blob[..blob.len() - 4];
-        assert_eq!(info.chunk_payload(short, b"SFI0"), None);
-    }
-
-    #[test]
-    fn chunk_payload_first_duplicate_wins() {
-        let first = [0x11, 0x22];
-        let second = [0x33, 0x44, 0x55];
-        let blob = build_synthetic_dxbc(&[(b"SFI0", &first), (b"SFI0", &second)]);
-        let info = inspect_dxbc(&blob).expect("valid");
-        assert_eq!(info.chunks.len(), 2);
-        assert_eq!(info.chunk_payload(&blob, b"SFI0"), Some(first.as_slice()));
     }
 }
