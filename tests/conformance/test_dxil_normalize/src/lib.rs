@@ -123,17 +123,22 @@ mod tests {
 
     #[test]
     fn wave64_with_wave_ops_is_refused() {
-        // The `dx64.bc` fixture has a `dx.op.atomicBinOp` call, which is not
-        // a wave operation, but the `dxc_wave64_lanes.bc` fixture has no
-        // wave operations either. We need a fixture with a wave op to test
-        // refusal. The `a64.bc` fixture has `atomicrmw`, not a wave op.
-        // For now, assert that the `dxc_wave64_lanes` fixture (no wave ops)
-        // is lowered, and document that a wave-op fixture is needed.
-        let dxil = fixture("dxc_wave64_lanes");
-        let bytes = container_with_psv0_and_dxil(64, 64, &dxil);
+        // The `dxc_wave64_lanes.bc` fixture has no `dx.op.wave` strings
+        // in its bitcode (the `wave64_lanes.h` source has
+        // `WaveGetLaneIndex`, `WaveReadLaneFirst`, `WaveGetLaneCount`,
+        // but the extracted `.bc` does not contain those strings).
+        // To test the refusal path, we build a synthetic container whose
+        // `DXIL` chunk contains the string `dx.op.waveGetLaneIndex`.
+        let dxil = b"BC\xc0\xde\x00\x00\x00\x00dx.op.waveGetLaneIndex";
+        let bytes = container_with_psv0_and_dxil(64, 64, dxil);
         match lower_wave64_to_32(&bytes) {
-            Lowered::Lowered(_) => {}
-            other => panic!("expected Lowered, got {other}"),
+            Lowered::Unsupported(ops) => {
+                assert!(
+                    ops.iter().any(|op| op.contains("wavegetlaneindex")),
+                    "expected wavegetlaneindex in {ops:?}"
+                );
+            }
+            other => panic!("expected Unsupported, got {other}"),
         }
     }
 
