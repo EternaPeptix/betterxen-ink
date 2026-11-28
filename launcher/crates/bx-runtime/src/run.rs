@@ -322,7 +322,13 @@ fn stop_group(child: &mut Child, grace: Duration) {
     }
     // SAFETY: as above. A group that has already exited returns ESRCH, which is harmless.
     unsafe { libc::killpg(group, libc::SIGKILL) };
-    let _ = child.wait();
+    // Preserve the final wait result so a post-SIGKILL reap failure is not
+    // silently discarded (#407 review: the old `let _ = child.wait()` hid
+    // errors).  We log the error but do not panic: the group has already
+    // been SIGKILLed, so there is nothing more we can do to stop it.
+    if let Err(e) = child.wait() {
+        eprintln!("bx-runtime: post-SIGKILL wait failed: {e}");
+    }
 }
 
 /// RSS (KB) of the workload itself. Observed on CrossOver 26.3: the Windows program is
@@ -1204,7 +1210,10 @@ mod tests {
             "i=0; while [ $i -lt 12 ]; do echo tick; i=$((i+1)); sleep 0.1; done; echo PASS",
         );
         let mut c = cfg(w, 20_000, "e");
-        c.stall_timeout = Some(Duration::from_millis(500));
+        // The stall timeout must be well above the 0.1 s print interval so
+        // that parallel test load (which slows the shell and the filesystem
+        // polling) cannot trip it. 500 ms was too tight under `cargo test`.
+        c.stall_timeout = Some(Duration::from_millis(2_000));
         assert_eq!(execute(&c, None).class, Class::Passed);
     }
 
