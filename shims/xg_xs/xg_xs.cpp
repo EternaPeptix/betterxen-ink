@@ -340,11 +340,15 @@ static TextureComputer* impl_from(bx_xg_texture_computer* self) {
  */
 /* SW_64KB_S is implemented for the element sizes the RB+ tables specify:
  * 4-byte (32-bpp RGBA8), 8-byte (BC1/BC4) and 16-byte (BC2/3/5/6H/7) blocks. */
-static bool sw64kb_s_supported(const Rdna2TileQuery* query) {
-    if (query->mode != BX_XG_LAYOUT_SW_64KB_S) {
-        return false;
+static bool sw64kb_supported(const Rdna2TileQuery* query) {
+    if (query->mode == BX_XG_LAYOUT_SW_64KB_S) {
+        return query->block_bytes == 4u || query->block_bytes == 8u || query->block_bytes == 16u;
     }
-    return query->block_bytes == 4u || query->block_bytes == 8u || query->block_bytes == 16u;
+    /* SW_64KB_D is implemented at 32 bpp only. */
+    if (query->mode == BX_XG_LAYOUT_SW_64KB_D) {
+        return query->block_bytes == 4u;
+    }
+    return false;
 }
 
 /* Bit-interleave one axis into a 32-bpp 64 KiB standard-swizzle tile. */
@@ -405,14 +409,52 @@ static bool sw64kb_s_params(uint32_t block_bytes, Sw64kbSParams* out) {
     }
 }
 
+/* SW_64KB_D at 32 bpp. AddrLib's nibble01 index 39 replaces S's index 2, which
+ * swaps address bits 6 and 7. The swap is applied to the resulting byte
+ * offset (see sw64kb_d_swap), not to the pdep masks: permuting the masks' set
+ * bits collapses the one-to-one interleave to four-to-one (only 4096 of 16384
+ * tile offsets stay distinct), because the masks interleave both axes across
+ * the tile. D therefore uses the same masks as S and post-permutes the
+ * offset. No other element size is claimed for D. */
+static bool sw64kb_d_params(uint32_t block_bytes, Sw64kbSParams* out) {
+    if (!out || block_bytes != 4u) {
+        return false;
+    }
+    *out = Sw64kbSParams{4u, 0xAA8Cu, 0x5570u, 128u, 128u};
+    return true;
+}
+
+/* Mode-aware parameters for the implemented 64 KiB tile modes. */
+static bool sw64kb_params(uint32_t mode, uint32_t block_bytes, Sw64kbSParams* out) {
+    if (mode == BX_XG_LAYOUT_SW_64KB_S) {
+        return sw64kb_s_params(block_bytes, out);
+    }
+    if (mode == BX_XG_LAYOUT_SW_64KB_D) {
+        return sw64kb_d_params(block_bytes, out);
+    }
+    return false;
+}
+
 /* Intra-64KiB-tile BYTE offset for SW_64KB_S, for any supported block size. */
 static uint32_t sw64kb_s_offset(const Sw64kbSParams* params, uint32_t x, uint32_t y) {
     return sw64kb_s_pdep(x, params->x_mask) | sw64kb_s_pdep(y, params->y_mask);
 }
 
-static bool sw64kb_s_params_for(uint32_t block_bytes, Sw64kbSParams* out) {
+/* The one address-bit permutation that distinguishes D from S at 32 bpp. */
+static uint32_t sw64kb_d_swap(uint32_t offset) {
+    return (offset & ~0xC0u) | ((offset & 0x40u) << 1) | ((offset & 0x80u) >> 1);
+}
+
+/* Byte offset inside a 64 KiB tile for the implemented modes. S is the plain
+ * interleave; D is S with address bits 6 and 7 swapped. */
+static uint32_t sw64kb_offset(uint32_t mode, const Sw64kbSParams* params, uint32_t x, uint32_t y) {
+    const uint32_t s = sw64kb_s_offset(params, x, y);
+    return mode == BX_XG_LAYOUT_SW_64KB_D ? sw64kb_d_swap(s) : s;
+}
+
+static bool sw64kb_params_for(uint32_t mode, uint32_t block_bytes, Sw64kbSParams* out) {
     Sw64kbSParams ignored{};
-    return sw64kb_s_params(block_bytes, out ? out : &ignored);
+    return sw64kb_params(mode, block_bytes, out ? out : &ignored);
 }
 
 /* The 64 KiB tile every named tiled mode occupies. */
@@ -422,8 +464,10 @@ constexpr uint32_t kTileBytes = 64u * 1024u;
  * SW_64KB_S, exactly one mip and one array slice, over a supported element
  * size. Everything else stays E_NOTIMPL and is logged by reject_if_tiled. */
 static bool tiled_addressing_ok(const Resolved* resolved) {
-    return resolved->layout == BX_XG_LAYOUT_SW_64KB_S && resolved->mip_levels == 1u &&
-           resolved->array_size == 1u && sw64kb_s_params_for(resolved->block_bytes, nullptr);
+    const bool implemented =
+        resolved->layout == BX_XG_LAYOUT_SW_64KB_S || resolved->layout == BX_XG_LAYOUT_SW_64KB_D;
+    return implemented && resolved->mip_levels == 1u && resolved->array_size == 1u &&
+           sw64kb_params_for(resolved->layout, resolved->block_bytes, nullptr);
 }
 
 static HRESULT rdna2_sw64kb_prepare(const Rdna2TileQuery* query, uint32_t* offset) {
@@ -441,11 +485,11 @@ static HRESULT rdna2_sw64kb_prepare(const Rdna2TileQuery* query, uint32_t* offse
     if (!found || found->tile_bytes != (64u * 1024u) || found->name == nullptr) {
         return E_INVALIDARG;
     }
-    if (!sw64kb_s_supported(query) || !offset) {
+    if (!sw64kb_supported(query) || !offset) {
         return E_NOTIMPL;
     }
     Sw64kbSParams params{};
-    if (!sw64kb_s_params(query->block_bytes, &params)) {
+    if (!sw64kb_params(query->mode, query->block_bytes, &params)) {
         return E_NOTIMPL;
     }
     /* One 64 KiB tile covers params.tile_blocks_x * params.tile_blocks_y
@@ -453,7 +497,7 @@ static HRESULT rdna2_sw64kb_prepare(const Rdna2TileQuery* query, uint32_t* offse
     if (query->texel_x >= params.tile_blocks_x || query->texel_y >= params.tile_blocks_y) {
         return E_INVALIDARG;
     }
-    *offset = sw64kb_s_offset(&params, query->texel_x, query->texel_y);
+    *offset = sw64kb_offset(query->mode, &params, query->texel_x, query->texel_y);
     return S_OK;
 }
 
@@ -570,7 +614,7 @@ static HRESULT build_tiled_table(TextureComputer* obj) {
         return S_OK; /* rejected per call, with the stub log */
     }
     Sw64kbSParams params{};
-    if (!sw64kb_s_params(obj->resolved.block_bytes, &params)) {
+    if (!sw64kb_params(obj->resolved.layout, obj->resolved.block_bytes, &params)) {
         return E_INVALIDARG;
     }
     MipInfo* info = &obj->mips[0];
@@ -885,7 +929,7 @@ static HRESULT copy_tiled_sw64kb_s(
     uint64_t image_depth_pitch
 ) {
     Sw64kbSParams params{};
-    if (!sw64kb_s_params(resolved->block_bytes, &params)) {
+    if (!sw64kb_params(resolved->layout, resolved->block_bytes, &params)) {
         return E_NOTIMPL;
     }
     const uint32_t blocks_w = div_up_u32(resolved->width, resolved->block_w);
@@ -914,7 +958,7 @@ static HRESULT copy_tiled_sw64kb_s(
         for (uint32_t bx = 0; bx < blocks_w; ++bx) {
             const uint64_t byte_col = uint64_t(bx) * resolved->block_bytes;
             const uint64_t image_off = uint64_t(by) * row_pitch + byte_col;
-            const uint64_t tile_off = uint64_t(sw64kb_s_offset(&params, bx, by));
+            const uint64_t tile_off = uint64_t(sw64kb_offset(resolved->layout, &params, bx, by));
             const uint64_t end = image_off + resolved->block_bytes;
             if (end > linear_size || tile_off + resolved->block_bytes > tiled_size ||
                 tile_off + resolved->block_bytes > kTileBytes) {
