@@ -1112,6 +1112,33 @@ fn cmd_shader(path: &str) -> ExitCode {
                 info.accc_size, info.accc_is_fspx
             );
             println!("Root signature   : {}", info.has_root_signature);
+            // M3-D1: report the resolved `dx.op.atomicBinOp` operations so a
+            // run says *which* 64-bit atomics a container uses, not just that
+            // it has some. This is structural parsing only: it does not
+            // establish that D3DMetal can execute the atomic.
+            match dxbc_accc::dxil_bitcode_bytes(&data) {
+                Ok(Some(bitcode)) => {
+                    match dxbc_accc::dxil_bitcode::inspect_bitcode_report(bitcode) {
+                        Ok(report) => {
+                            println!("64-bit atomics   : {:?}", report.support);
+                            if !report.ops.is_empty() {
+                                let names: Vec<String> = report
+                                    .ops
+                                    .iter()
+                                    .map(|op| op.hlsl_name().to_string())
+                                    .collect();
+                                println!("  operations     : {}", names.join(", "));
+                            }
+                            if report.unresolved > 0 {
+                                println!("  unresolved     : {}", report.unresolved);
+                            }
+                        }
+                        Err(e) => println!("64-bit atomics   : bitcode reader error: {e}"),
+                    }
+                }
+                Ok(None) => println!("64-bit atomics   : no DXIL bitcode"),
+                Err(e) => println!("64-bit atomics   : DXIL header error: {e}"),
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1697,6 +1724,81 @@ sub setup_bottle_wineprefix {
             format_clwb_line(3, Some(4)),
             "clwb VEH traps     : at least 4 (sampled)"
         );
+    }
+
+    /// Wrap a raw LLVM bitcode stream in the `DXBC` + `DXIL` program header
+    /// that `bx-cli shader` reads.
+    fn container_with_bitcode(bitcode: &[u8]) -> Vec<u8> {
+        const PREFIX: usize = 8;
+        const BITCODE_HEADER: usize = 16;
+        let bitcode_off = BITCODE_HEADER;
+        let bitcode_size = bitcode.len();
+        let mut program_bytes = PREFIX + bitcode_off + bitcode_size;
+        let pad = (4 - program_bytes % 4) % 4;
+        program_bytes += pad;
+
+        let mut header = vec![0u8; PREFIX + BITCODE_HEADER];
+        header[0..4].copy_from_slice(&1u32.to_le_bytes()); // programVersion
+        header[4..8].copy_from_slice(&((program_bytes / 4) as u32).to_le_bytes());
+        header[8..12].copy_from_slice(b"DXIL");
+        header[12..16].copy_from_slice(&1u32.to_le_bytes()); // dxil version
+        header[16..20].copy_from_slice(&(bitcode_off as u32).to_le_bytes());
+        header[20..24].copy_from_slice(&(bitcode_size as u32).to_le_bytes());
+
+        let mut payload = header;
+        payload.extend_from_slice(bitcode);
+        payload.extend(std::iter::repeat_n(0u8, pad));
+
+        let total = 32 + 4 + 8 + payload.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // chunk count
+        out.extend_from_slice(&36u32.to_le_bytes()); // offset table entry
+        out.extend_from_slice(b"DXIL");
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn a_container_with_64_bit_atomics_names_the_operations() {
+        // `atomic64_buffer.hlsl` uses `InterlockedAdd64` then
+        // `InterlockedMax64` on a `RWByteAddressBuffer` (`uint64_t`), which
+        // the compiler encodes as atomicOp 0 then 7: `Add` then `UMax`.
+        let bitcode = include_bytes!(
+            "../../../../shader-transpiler/crates/dxbc-accc/tests/fixtures/dxc_atomic64_buffer.bc"
+        );
+        let container = container_with_bitcode(bitcode);
+        let report = dxbc_accc::dxil_bitcode::inspect_bitcode_report(
+            dxbc_accc::dxil_bitcode_bytes(&container).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.support,
+            dxbc_accc::dxil_bitcode::Atomic64Support::Present
+        );
+        let names: Vec<&str> = report.ops.iter().map(|op| op.hlsl_name()).collect();
+        assert_eq!(names, vec!["InterlockedAdd", "InterlockedUMax"]);
+    }
+
+    #[test]
+    fn a_container_without_64_bit_atomics_reports_absent() {
+        let bitcode =
+            include_bytes!("../../../../shader-transpiler/crates/dxbc-accc/tests/fixtures/none.bc");
+        let report = dxbc_accc::dxil_bitcode::inspect_bitcode_report(
+            dxbc_accc::dxil_bitcode_bytes(&container_with_bitcode(bitcode))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.support,
+            dxbc_accc::dxil_bitcode::Atomic64Support::Absent
+        );
+        assert!(report.ops.is_empty());
     }
 
     #[test]
