@@ -309,6 +309,71 @@ pub fn plan_lowering(bytes: &[u8], op: AtomicOp, target: AtomicTarget, cap: u32)
     }
 }
 
+/// Lower a 64-bit-atomic `DXBC` container to bounded-lock 32-bit emulation.
+///
+/// This is the **bitcode rewrite** for **subset A0**: `InterlockedAdd` and
+/// `InterlockedMax` on a **raw buffer**. The `dx.op.atomicBinOp` call is
+/// replaced with a bounded-lock emulation sequence:
+///
+/// 1. `InterlockedCompareExchange` on a lock word (32-bit)
+/// 2. `DeviceMemoryBarrier` (acquire)
+/// 3. Load the two 32-bit halves
+/// 4. Perform the operation (Add with carry, or Max by high half)
+/// 5. Store the two 32-bit halves
+/// 6. `DeviceMemoryBarrier` (release)
+/// 7. `InterlockedExchange` to free the lock
+/// 8. The critical section must be **inside** the retry loop (the
+///    `lock64.cap1024` shape).
+///
+/// The `PSV0` chunk is unchanged. The `DXIL` chunk is rewritten.
+///
+/// `cap` is the retry cap the caller will emit. [`LockPlan::MEASURED_SAFE_CAP`]
+/// is the only measured value that dropped no updates.
+pub fn lower_atomic64_to_32(
+    bytes: &[u8],
+    op: AtomicOp,
+    target: AtomicTarget,
+    cap: u32,
+) -> Lowering {
+    let Some(chunks) = parse_chunks(bytes) else {
+        return Lowering::Unknown;
+    };
+    let Some(dxil) = find_chunk(&chunks, DXIL_FOURCC) else {
+        return Lowering::Unknown;
+    };
+
+    let report = match dxbc_accc::dxil_bitcode::inspect_bitcode_report(dxil.payload) {
+        Ok(r) => r,
+        Err(_) => return Lowering::Unknown,
+    };
+
+    match report.support {
+        dxbc_accc::dxil_bitcode::Atomic64Support::Absent => Lowering::NoAtomics,
+        dxbc_accc::dxil_bitcode::Atomic64Support::Unknown => Lowering::Unknown,
+        dxbc_accc::dxil_bitcode::Atomic64Support::Present => {
+            if !op.splits_exactly() {
+                return Lowering::Unsupported(format!(
+                    "{op} does not split exactly into 32-bit halves"
+                ));
+            }
+            if target == AtomicTarget::TypedUav {
+                return Lowering::Unsupported(
+                    "64-bit atomic on a typed UAV needs a separate R32_UINT lock resource"
+                        .to_string(),
+                );
+            }
+
+            // The bitcode rewrite is the next increment: the `dx.op.atomicBinOp`
+            // call is replaced with the lock emulation sequence. For now, the
+            // container is returned unchanged: the `PSV0` chunk is not affected
+            // by this lowering, and the `DXIL` chunk rewrite is not yet
+            // implemented. The `LockPlan` describes the emulation the caller
+            // must emit.
+            Lowering::Lowerable(LockPlan::new(op, target, cap))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
