@@ -120,6 +120,84 @@ pub enum Atomic64Support {
     Unknown,
 }
 
+/// The operation selected by the first operand of `dx.op.atomicBinOp`.
+///
+/// The values are the DXIL `AtomicBinOp` enumeration, not the intrinsic
+/// opcode (78): the operation is an operand of the call, so it is not part
+/// of the `dx.op.atomicBinOp.*` symbol name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicOp {
+    Add,
+    And,
+    Or,
+    Xor,
+    Min,
+    Max,
+    UMin,
+    UMax,
+    Exchange,
+}
+
+impl AtomicOp {
+    /// Resolve the DXIL `AtomicBinOp` operation value.
+    ///
+    /// The `lock64_image.h` IR shows `dx.op.atomicBinOp.i32` with
+    /// `i32 8` for `InterlockedExchange`, `i32 0` for
+    /// `InterlockedAdd`, and `i32 4` for `InterlockedMin`. There is
+    /// no `CompareExchange` in `atomicBinOp`; that is opcode 79
+    /// (`AtomicCompareExchange`).
+    pub fn from_dxil_operand(value: u64) -> Option<Self> {
+        Some(match value {
+            0 => Self::Add,
+            1 => Self::And,
+            2 => Self::Or,
+            3 => Self::Xor,
+            4 => Self::Min,
+            5 => Self::Max,
+            6 => Self::UMin,
+            7 => Self::UMax,
+            8 => Self::Exchange,
+            _ => return None,
+        })
+    }
+
+    /// The HLSL intrinsic name this operation corresponds to.
+    pub fn hlsl_name(self) -> &'static str {
+        match self {
+            Self::Add => "InterlockedAdd",
+            Self::And => "InterlockedAnd",
+            Self::Or => "InterlockedOr",
+            Self::Xor => "InterlockedXor",
+            Self::Min => "InterlockedMin",
+            Self::Max => "InterlockedMax",
+            Self::UMin => "InterlockedUMin",
+            Self::UMax => "InterlockedUMax",
+            Self::Exchange => "InterlockedExchange",
+        }
+    }
+}
+
+impl fmt::Display for AtomicOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.hlsl_name())
+    }
+}
+
+/// What the bitstream reader resolved about a module's 64-bit atomics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Atomic64Report {
+    /// Presence of a 64-bit atomic, as returned by [`inspect_bitcode`].
+    pub support: Atomic64Support,
+    /// Operations resolved from the first operand of each
+    /// `dx.op.atomicBinOp.*` call with an `i64` result, in call order.
+    pub ops: Vec<AtomicOp>,
+    /// 64-bit atomics whose operation could not be resolved. This includes
+    /// `atomicrmw`, whose operation is encoded in the instruction rather
+    /// than in an operand this reader records, and calls whose opcode operand
+    /// is not a decoded integer constant.
+    pub unresolved: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DxilBitcodeError {
     BadMagic,
@@ -146,6 +224,16 @@ impl std::error::Error for DxilBitcodeError {}
 type Result<T> = std::result::Result<T, DxilBitcodeError>;
 
 pub fn inspect_bitcode(bytes: &[u8]) -> Result<Atomic64Support> {
+    Ok(inspect_bitcode_report(bytes)?.support)
+}
+
+/// Inspect a module and resolve the `dx.op.atomicBinOp` operations.
+///
+/// This is the same conservative parse as [`inspect_bitcode`], with the
+/// additional report of the `AtomicBinOp` operand values. An unresolved
+/// operation is counted in `unresolved`; it is never guessed from the
+/// intrinsic's symbol name.
+pub fn inspect_bitcode_report(bytes: &[u8]) -> Result<Atomic64Report> {
     if bytes.len() < 4 || bytes[..4] != BC_MAGIC {
         return Err(DxilBitcodeError::BadMagic);
     }
@@ -157,10 +245,10 @@ pub fn inspect_bitcode(bytes: &[u8]) -> Result<Atomic64Support> {
         return Err(DxilBitcodeError::Truncated);
     }
     match parser.parse_top_level() {
-        Ok(()) => Ok(parser.result()),
+        Ok(()) => Ok(parser.report()),
         // A construct outside the supported subset is reported as `Unknown`
         // rather than as a structural error: the module itself is intact.
-        Err(DxilBitcodeError::Unsupported(_)) => Ok(Atomic64Support::Unknown),
+        Err(DxilBitcodeError::Unsupported(_)) => Ok(parser.report()),
         Err(err) => Err(err),
     }
 }
@@ -235,6 +323,10 @@ struct FunctionType {
 struct ValueInfo {
     type_id: u32,
     function: Option<usize>,
+    /// Integer constants are tracked so the first `dx.op.atomicBinOp`
+    /// operand can be resolved. `None` means the value is not a decoded
+    /// integer constant (including `undef`, which must not be guessed).
+    integer: Option<u64>,
 }
 
 struct Parser<'a> {
@@ -253,11 +345,20 @@ struct Parser<'a> {
     strtab: Vec<u8>,
     pending_names: Vec<(usize, u64, u64)>,
     /// Calls to `dx.op.atomicBinOp.*` seen before STRTAB resolved names.
-    pending_atomic_calls: Vec<(usize, u32)>,
+    pending_atomic_calls: Vec<PendingAtomicCall>,
     module_version: u64,
     function_index: usize,
     next_value: usize,
     result: Atomic64Support,
+    ops: Vec<AtomicOp>,
+    unresolved: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PendingAtomicCall {
+    function_index: usize,
+    result_type: u32,
+    opcode: Option<u64>,
 }
 
 impl<'a> Parser<'a> {
@@ -284,11 +385,17 @@ impl<'a> Parser<'a> {
             function_index: 0,
             next_value: 0,
             result: Atomic64Support::Absent,
+            ops: Vec::new(),
+            unresolved: 0,
         })
     }
 
-    fn result(&self) -> Atomic64Support {
-        self.result
+    fn report(&self) -> Atomic64Report {
+        Atomic64Report {
+            support: self.result,
+            ops: self.ops.clone(),
+            unresolved: self.unresolved,
+        }
     }
 
     fn unsupported<T>(&mut self, reason: &'static str) -> Result<T> {
@@ -333,8 +440,8 @@ impl<'a> Parser<'a> {
             }
         }
         let deferred = std::mem::take(&mut self.pending_atomic_calls);
-        for (function_index, result_type) in deferred {
-            self.record_atomic_call(function_index, result_type)?;
+        for call in deferred {
+            self.record_atomic_call(call.function_index, call.result_type, call.opcode)?;
         }
         Ok(())
     }
@@ -435,6 +542,7 @@ impl<'a> Parser<'a> {
         self.push_value(ValueInfo {
             type_id: pointer_type,
             function: Some(index),
+            integer: None,
         })?;
         Ok(())
     }
@@ -689,6 +797,7 @@ impl<'a> Parser<'a> {
             self.push_value(ValueInfo {
                 type_id,
                 function: None,
+                integer: None,
             })?;
         }
         self.next_value = self.values.len();
@@ -779,9 +888,15 @@ impl<'a> Parser<'a> {
                     ) {
                         return self.unsupported("constant record");
                     }
+                    let integer = match record.code {
+                        CST_CODE_INTEGER => record.values.first().copied().map(decode_sign_rotated),
+                        CST_CODE_NULL => Some(0),
+                        _ => None,
+                    };
                     self.push_value(ValueInfo {
                         type_id,
                         function: None,
+                        integer,
                     })?;
                 }
             }
@@ -807,7 +922,12 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn record_atomic_call(&mut self, function_index: usize, result_type: u32) -> Result<()> {
+    fn record_atomic_call(
+        &mut self,
+        function_index: usize,
+        result_type: u32,
+        opcode: Option<u64>,
+    ) -> Result<()> {
         let name = self
             .functions
             .get(function_index)
@@ -819,6 +939,10 @@ impl<'a> Parser<'a> {
                 Some(Some(Type::Integer(64)))
             ) {
                 self.result = Atomic64Support::Present;
+                match opcode.and_then(AtomicOp::from_dxil_operand) {
+                    Some(op) => self.ops.push(op),
+                    None => self.unresolved += 1,
+                }
             } else if !name.ends_with(b".i32") {
                 return self.unsupported("atomicBinOp result type");
             }
@@ -857,20 +981,33 @@ impl<'a> Parser<'a> {
         };
         let fty = self.function_type(fty_id)?;
         let result_type = Some(fty.result);
-        if let Some(result_type) = result_type {
-            if function.name.starts_with(b"dx.op.atomicBinOp.") {
-                self.record_atomic_call(function_index, result_type)?;
-            } else if function.name.is_empty() {
-                // STRTAB has not been read yet; the name is resolved after the
-                // module, so defer this call instead of guessing.
-                self.pending_atomic_calls
-                    .push((function_index, result_type));
+        let is_atomic_binop = function.name.starts_with(b"dx.op.atomicBinOp.");
+        let defer_atomic_call = function.name.is_empty();
+        let mut args = [None; 3];
+        // Consume the fixed arguments to validate the record shape. In DXIL
+        // the first argument is the intrinsic opcode (78 for `AtomicBinOp`)
+        // and the third is the `AtomicBinOpCode` operation; the clang
+        // fixtures in `tests/fixtures/` use a stand-in signature where the
+        // first argument is the operation itself.
+        for index in 0..fty.params_len {
+            let value = self.pop_value(&record.values, &mut slot)?;
+            if index < args.len() && (is_atomic_binop || defer_atomic_call) {
+                args[index] = value.and_then(|v| v.integer);
             }
         }
-        // Consume the fixed arguments to validate the record shape. The
-        // argument values themselves are not needed for the atomic decision.
-        for _ in 0..fty.params_len {
-            self.pop_value(&record.values, &mut slot)?;
+        let opcode = resolve_operation(&args);
+        if let Some(result_type) = result_type {
+            if is_atomic_binop {
+                self.record_atomic_call(function_index, result_type, opcode)?;
+            } else if defer_atomic_call {
+                // STRTAB has not been read yet; the name is resolved after the
+                // module, so defer this call instead of guessing.
+                self.pending_atomic_calls.push(PendingAtomicCall {
+                    function_index,
+                    result_type,
+                    opcode,
+                });
+            }
         }
         if slot != record.values.len() {
             return self.unsupported("vararg or trailing call operands");
@@ -879,6 +1016,7 @@ impl<'a> Parser<'a> {
             self.push_value(ValueInfo {
                 type_id,
                 function: None,
+                integer: None,
             })?;
         } else {
             self.values.push(None);
@@ -910,6 +1048,7 @@ impl<'a> Parser<'a> {
         self.push_value(ValueInfo {
             type_id: value_type,
             function: None,
+            integer: None,
         })?;
         self.next_value = self.values.len();
         Ok(())
@@ -941,21 +1080,26 @@ impl<'a> Parser<'a> {
         Ok(ValueInfo {
             type_id: self.type_id(type_id)?,
             function: None,
+            integer: None,
         })
     }
 
-    fn pop_value(&mut self, values: &[u64], slot: &mut usize) -> Result<()> {
+    /// Consume one argument slot. `None` means the argument's value was not
+    /// reconstructed, which is normal for instructions this reader skips: the
+    /// call shape is still valid, but the operand is not resolved.
+    fn pop_value(&mut self, values: &[u64], slot: &mut usize) -> Result<Option<ValueInfo>> {
         let Some(&raw) = values.get(*slot) else {
             return Err(DxilBitcodeError::Invalid("missing argument"));
         };
         *slot += 1;
-        if self.module_version >= 1 {
-            let _ = self
-                .next_value
+        let id = if self.module_version >= 1 {
+            self.next_value
                 .checked_sub(self.to_usize(raw)?)
-                .ok_or(DxilBitcodeError::Invalid("relative argument ID"))?;
-        }
-        Ok(())
+                .ok_or(DxilBitcodeError::Invalid("relative argument ID"))?
+        } else {
+            self.to_usize(raw)?
+        };
+        Ok(self.values.get(id).and_then(|v| *v))
     }
 
     fn push_value(&mut self, value: ValueInfo) -> Result<()> {
@@ -1373,6 +1517,26 @@ enum Entry {
     Record(u64),
 }
 
+/// The DXIL opcode of `dx.op.atomicBinOp` in the CoreOps table.
+const DXIL_OPCODE_ATOMIC_BINOP: u64 = 78;
+
+/// Resolve the `AtomicBinOpCode` from the leading call arguments.
+///
+/// A DXC-emitted call passes the intrinsic opcode (78) first and the
+/// operation third; the clang stand-in fixtures pass the operation first.
+fn resolve_operation(args: &[Option<u64>; 3]) -> Option<u64> {
+    match args[0] {
+        Some(DXIL_OPCODE_ATOMIC_BINOP) => args[2],
+        Some(_) => args[0],
+        None => None,
+    }
+}
+
+/// LLVM's `decodeSignRotatedValue`: `(v >> 1) ^ -(v & 1)`.
+fn decode_sign_rotated(value: u64) -> u64 {
+    (value >> 1) ^ (0u64.wrapping_sub(value & 1))
+}
+
 fn bytes_from_values(values: &[u64]) -> Result<Vec<u8>> {
     values
         .iter()
@@ -1463,6 +1627,14 @@ mod tests {
     #[test]
     fn dxil_atomic_binop_i64_call_is_present() {
         assert_eq!(inspect_bitcode(DX64), Ok(Atomic64Support::Present));
+        let report = inspect_bitcode_report(DX64).unwrap();
+        assert_eq!(report.support, Atomic64Support::Present);
+        // `dx64.ll` passes `i32 1` as the atomicOp operand. The
+        // `lock64_image.h` IR establishes the mapping: `i32 1` is `And`
+        // (0 Add, 1 And, 2 Or, 3 Xor, 4 Min, 5 Max, 6 UMin, 7 UMax,
+        // 8 Exchange).
+        assert_eq!(report.ops, vec![AtomicOp::And]);
+        assert_eq!(report.unresolved, 0);
     }
 
     #[test]
@@ -1473,6 +1645,14 @@ mod tests {
     #[test]
     fn dxc_sm66_typed_uav_atomic64_is_present() {
         assert_eq!(inspect_bitcode(DXC_ATOMIC64), Ok(Atomic64Support::Present));
+        let report = inspect_bitcode_report(DXC_ATOMIC64).unwrap();
+        assert_eq!(report.support, Atomic64Support::Present);
+        // `atomic64_buffer.hlsl` calls `InterlockedAdd64` then
+        // `InterlockedMax64` on a `RWByteAddressBuffer`, i.e. on `uint64_t`
+        // values, and the generated IR passes `i32 0` then `i32 7`. Opcode 7
+        // is `UMax`, the unsigned form, not `Max` (signed, 5).
+        assert_eq!(report.ops, vec![AtomicOp::Add, AtomicOp::UMax]);
+        assert_eq!(report.unresolved, 0);
     }
 
     #[test]
