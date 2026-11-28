@@ -6,6 +6,7 @@ members = [
     "launcher/crates/bx-runtime",
     "shader-transpiler/crates/d3dmetal-harness",
     "shader-transpiler/crates/dxbc-accc",
+    "shader-transpiler/crates/dxil-wave32",
 ]
 exclude = ["legacy-native"]
 resolver = "3"
