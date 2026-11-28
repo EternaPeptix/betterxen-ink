@@ -469,8 +469,10 @@ static void test_copies() {
 }
 
 static void test_swizzle_placeholder() {
-    /* SW_64KB_S is implemented (32 bpp + the BC family); only D and R remain
-     * E_NOTIMPL for every tiled query. */
+    /* SW_64KB_S is implemented (32 bpp + the BC family) and SW_64KB_D at
+     * 32 bpp. R remains E_NOTIMPL for every tiled query, and so does D at
+     * every element size other than 32 bpp. This loop uses BC7 (16 bpp), so
+     * both modes must still refuse it. */
     const uint32_t modes[] = {BX_XG_LAYOUT_SW_64KB_D, BX_XG_LAYOUT_SW_64KB_R};
     for (uint32_t mode : modes) {
         bx_xg_resource_desc desc = desc_2d(DXGI_FORMAT_BC7_UNORM, 32, 32, 1, 0, mode);
@@ -624,16 +626,52 @@ static void test_sw64kb_s_32bpp() {
 
     release_computer(computer);
 
-    /* The modes and shapes that stay unimplemented must still say so. */
-    bx_xg_resource_desc d_desc = desc_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 128, 128, 1, 1, BX_XG_LAYOUT_SW_64KB_D);
-    void* d_object = nullptr;
-    check_hr("s64 D create", XGCreateTextureComputer(&d_desc, &d_object), S_OK);
-    auto* d_computer = static_cast<bx_xg_texture_computer*>(d_object);
-    if (d_computer) {
-        uint64_t d_offset = 0;
-        check_hr("s64 D still notimpl",
-                 d_computer->lpVtbl->GetTexelElementOffsetBytes(d_computer, 0, 0, 0, 0, 0, &d_offset), E_NOTIMPL);
-        release_computer(d_computer);
+    /* SW_64KB_D at 32 bpp. AddrLib's nibble01 index 39 replaces S's index 2,
+     * which swaps address bits 6 and 7; the expected offsets are re-derived
+     * here from S's public D3D12 masks with that one swap, independent of the
+     * shim. No other element size is claimed for D, and R stays E_NOTIMPL. */
+    {
+        bx_xg_resource_desc d_desc =
+            desc_2d(DXGI_FORMAT_R8G8B8A8_UNORM, 128, 128, 1, 1, BX_XG_LAYOUT_SW_64KB_D);
+        void* d_object = nullptr;
+        check_hr("s64 D create", XGCreateTextureComputer(&d_desc, &d_object), S_OK);
+        auto* d_computer = static_cast<bx_xg_texture_computer*>(d_object);
+        if (d_computer) {
+            const uint32_t points[][2] = {{0, 0}, {1, 0}, {0, 1}, {3, 5}, {64, 64}, {127, 127}};
+            for (const auto& point : points) {
+                uint64_t offset = 0;
+                check_hr("s64 D texel",
+                         d_computer->lpVtbl->GetTexelElementOffsetBytes(
+                             d_computer, 0, 0, point[0], point[1], 0, &offset),
+                         S_OK);
+                /* S offset from the public D3D12 masks, then swap address bits
+                 * 6 and 7 to get D. Deriving D from the same public S offset
+                 * keeps one expectation for both modes. */
+                const uint64_t s_offset = expected_sw64kb_s_32bpp(point[0], point[1]);
+                const uint64_t expected = (s_offset & ~0xC0ull) | ((s_offset & 0x40ull) << 1) |
+                                           ((s_offset & 0x80ull) >> 1);
+                check(offset == expected, "s64 D texel offset is the bit-6/7 swap of the S offset");
+            }
+            uint64_t offset = 0;
+            check_hr("s64 D x out of tile",
+                     d_computer->lpVtbl->GetTexelElementOffsetBytes(d_computer, 0, 0, 128, 0, 0, &offset),
+                     E_INVALIDARG);
+            release_computer(d_computer);
+        }
+
+        /* D at 16 bpp (BC7) is not claimed: it must still say E_NOTIMPL. */
+        bx_xg_resource_desc dbc = desc_2d(DXGI_FORMAT_BC7_UNORM, 32, 32, 1, 0, BX_XG_LAYOUT_SW_64KB_D);
+        void* dbc_object = nullptr;
+        check_hr("s64 D bc7 create", XGCreateTextureComputer(&dbc, &dbc_object), S_OK);
+        auto* dbc_computer = static_cast<bx_xg_texture_computer*>(dbc_object);
+        if (dbc_computer) {
+            uint64_t dbc_offset = 0;
+            check_hr("s64 D bc7 still notimpl",
+                     dbc_computer->lpVtbl->GetTexelElementOffsetBytes(dbc_computer, 0, 0, 0, 0, 0,
+                                                                      &dbc_offset),
+                     E_NOTIMPL);
+            release_computer(dbc_computer);
+        }
     }
 
     check(XGSuggestSwizzleMode(BX_XG_DIMENSION_TEXTURE2D, DXGI_FORMAT_R8G8B8A8_UNORM, 128, 128, 1, 0, 1, 0) ==
