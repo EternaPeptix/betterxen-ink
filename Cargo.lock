@@ -40,6 +40,13 @@ name = "dxbc-accc"
 version = "0.2.0"
 
 [[package]]
+name = "dxil-atomic64"
+version = "0.2.0"
+dependencies = [
+ "dxbc-accc",
+]
+
+[[package]]
 name = "dxil-wave32"
 version = "0.2.0"
 dependencies = [
