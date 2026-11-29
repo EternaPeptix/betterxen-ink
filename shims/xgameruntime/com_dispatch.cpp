@@ -751,12 +751,6 @@ BX_HR(gs_files_folder_async, "IXGameSaveImpl2", 30, "XGameSaveFilesGetFolderWith
 BX_HR(gs_files_folder_result, "IXGameSaveImpl2", 31, "XGameSaveFilesGetFolderWithUiResult")
 BX_HR(gs_files_quota, "IXGameSaveImpl2", 32, "XGameSaveFilesGetRemainingQuota")
 
-BX_HR(pk_create_monitor, "IXPackageImpl", 5, "XPackageCreateInstallationMonitor")
-BX_VOID(pk_close_monitor, "IXPackageImpl", 6, "XPackageCloseInstallationMonitorHandle")
-BX_VOID(pk_get_progress, "IXPackageImpl", 7, "XPackageGetInstallationProgress")
-BX_BOOL(pk_update_monitor, "IXPackageImpl", 8, "XPackageUpdateInstallationMonitor")
-BX_HR(pk_reg_progress, "IXPackageImpl", 9, "XPackageRegisterInstallationProgressChanged")
-BX_BOOL(pk_unreg_progress, "IXPackageImpl", 10, "XPackageUnregisterInstallationProgressChanged")
 BX_HR(pk_locale, "IXPackageImpl", 11, "XPackageGetUserLocale")
 BX_HR(pk_find_chunk, "IXPackageImpl", 12, "XPackageFindChunkAvailability")
 BX_HR(pk_enum_chunk, "IXPackageImpl", 13, "XPackageEnumerateChunkAvailability")
@@ -770,20 +764,79 @@ BX_HR(pk_unknown_20, "IXPackageImpl", 20, "unknown")
 BX_HR(pk_unknown_21, "IXPackageImpl", 21, "unknown")
 BX_BOOL(pk_unreg_installed, "IXPackageImpl", 22, "XPackageUnregisterPackageInstalled")
 BX_HR(pk_unknown_27, "IXPackageImpl", 27, "unknown")
-BX_HR(pk_enum_packages, "IXPackageImpl", 28, "XPackageEnumeratePackages")
 BX_HR(pk_reg_installed, "IXPackageImpl", 29, "XPackageRegisterPackageInstalled")
 BX_HR(pk_write_stats, "IXPackageImpl", 30, "XPackageGetWriteStats")
 BX_HR(pk_unknown_31, "IXPackageImpl", 31, "unknown")
 BX_HR(pk_uninstall_uwp, "IXPackageImpl", 32, "XPackageUninstallUWPInstance")
 BX_HR(pk_enum_features, "IXPackageImpl", 33, "XPackageEnumerateFeatures")
 BX_HR(pk_uninstall, "IXPackageImpl", 34, "XPackageUninstallPackage")
-BX_HR(pk_enum_packages_2, "IXPackageImpl2", 35, "XPackageEnumeratePackages")
 BX_HR(pk_reg_installed_2, "IXPackageImpl2", 36, "XPackageRegisterPackageInstalled")
-BX_HR(pk_enum_packages_3, "IXPackageImpl3", 39, "XPackageEnumeratePackages")
 BX_HR(pk_reg_installed_3, "IXPackageImpl3", 40, "XPackageRegisterPackageInstalled")
 #undef BX_HR
 #undef BX_VOID
 #undef BX_BOOL
+
+// Installation monitors (documented XPackage installation-monitor functions). The running
+// package is fully present on local storage, so a monitor always reports it installed,
+// launchable and complete; progress never changes, so a registered callback is never called.
+struct XPackageInstallationProgress {
+    uint64_t totalBytes;
+    uint64_t installedBytes;
+    uint64_t launchBytes;
+    bool launchable;
+    bool completed;
+};
+struct InstallationMonitor {
+    uint32_t magic;
+};
+constexpr uint32_t kMonitorMagic = 0x4D505842u;   // "BXPM"
+
+HRESULT WINAPI pk_create_monitor(void*, const char* package, uint32_t, const void*, uint32_t, void*, void** monitor) {
+    if (!monitor) return E_INVALIDARG;
+    auto* m = new (std::nothrow) InstallationMonitor{kMonitorMagic};
+    if (!m) return E_OUTOFMEMORY;
+    *monitor = m;
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XPackageCreateInstallationMonitor",
+                package ? "monitor for the running package: reported fully installed" : "monitor: reported fully installed");
+    return S_OK;
+}
+void WINAPI pk_close_monitor(void*, void* monitor) {
+    auto* m = static_cast<InstallationMonitor*>(monitor);
+    if (m && m->magic == kMonitorMagic) {
+        m->magic = 0;
+        delete m;
+    }
+}
+void WINAPI pk_get_progress(void*, void*, XPackageInstallationProgress* progress) {
+    if (!progress) return;
+    *progress = {1, 1, 1, true, true};
+}
+bool WINAPI pk_update_monitor(void*, void*) { return false; }   // nothing changed
+HRESULT WINAPI pk_reg_progress(void*, void*, void*, void* callback, uint64_t* token) {
+    if (!callback || !token) return E_INVALIDARG;
+    *token = 1;
+    return S_OK;
+}
+bool WINAPI pk_unreg_progress(void*, void*, uint64_t, bool) { return true; }
+
+// XPackageEnumeratePackages(kind, scope, context, callback): offline, no other package
+// (content or related game) is installed, so the callback is never called.
+HRESULT enumerate_packages(uint32_t kind, uint32_t scope, void* callback) {
+    if (!callback) return E_INVALIDARG;
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "kind=%u scope=%u: no other packages installed (offline)", kind, scope);
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XPackageEnumeratePackages", detail);
+    return S_OK;
+}
+HRESULT WINAPI pk_enum_packages(void*, uint32_t kind, uint32_t scope, void*, void* callback) {
+    return enumerate_packages(kind, scope, callback);
+}
+HRESULT WINAPI pk_enum_packages_2(void*, uint32_t kind, uint32_t scope, void*, void* callback) {
+    return enumerate_packages(kind, scope, callback);
+}
+HRESULT WINAPI pk_enum_packages_3(void*, uint32_t kind, uint32_t scope, void*, void* callback) {
+    return enumerate_packages(kind, scope, callback);
+}
 
 const std::array<const void*, 33> kGameSaveVtbl = [] {
     auto v = make_default_vtbl<33>();

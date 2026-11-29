@@ -396,6 +396,17 @@ std::string utf8(const wchar_t* text) {
     return out;
 }
 
+// The executable's directory in UTF-8, as XPackageGetMountPath reports it: a drive root keeps its
+// separator ("G:\\" when bx-cli maps the package root to G: and launches from there).
+std::string executable_directory_utf8() {
+    wchar_t exe_w[MAX_PATH]{};
+    CHECK(GetModuleFileNameW(nullptr, exe_w, MAX_PATH) > 0);
+    wchar_t* slash = std::wcsrchr(exe_w, L'\\');
+    CHECK(slash != nullptr);
+    slash[slash == exe_w + 2 && exe_w[1] == L':' ? 1 : 0] = L'\0';
+    return utf8(exe_w);
+}
+
 // --- Concurrency ---
 
 constexpr char kShared[] = "shared/race";
@@ -592,10 +603,7 @@ void check_public_dispatch(void* user, void* synthetic_save, void* synthetic_pac
     CHECK(std::strncmp(id, "BXPKG", 5) == 0 && std::strlen(id) == 21);
     uint32_t kind = 99;
     CHECK(slot<GetKindFn>(package, kPkKind)(package, id, &kind) == S_OK && kind == 0);
-    wchar_t exe_w[MAX_PATH]{};
-    CHECK(GetModuleFileNameW(nullptr, exe_w, MAX_PATH) > 0);
-    *std::wcsrchr(exe_w, L'\\') = L'\0';
-    const std::string exe_dir = utf8(exe_w);
+    const std::string exe_dir = executable_directory_utf8();
     void* mount = nullptr;
     CHECK(slot<MountFn>(package, kPkMount)(package, id, &mount) == S_OK && mount);
     size_t path_size = 0;
@@ -995,10 +1003,7 @@ int main() {
     CHECK(slot<GetKindFn>(package, kGetKind)(package, "BXPKG0000000000000000", &kind) == kNotFound);
 
     // The mount path is the executable's directory in UTF-8 (W API, so non-ASCII paths work).
-    wchar_t exe_w[MAX_PATH]{};
-    CHECK(GetModuleFileNameW(nullptr, exe_w, MAX_PATH) > 0);
-    *std::wcsrchr(exe_w, L'\\') = L'\0';
-    const std::string exe_dir = utf8(exe_w);
+    const std::string exe_dir = executable_directory_utf8();
     void* mount = nullptr;
     CHECK(slot<MountFn>(package, kMount)(package, "BXPKG0000000000000000", &mount) == kNotFound && !mount);
     CHECK(slot<MountFn>(package, kMount)(package, id, &mount) == S_OK && mount);
