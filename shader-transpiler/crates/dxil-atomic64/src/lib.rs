@@ -52,23 +52,33 @@
 //! It **does** rewrite the bitcode: [`rewrite_atomic64_operation`] changes
 //! **which** 64-bit atomic operation the kernel performs by patching the
 //! `CST_CODE_INTEGER` constant in the `METADATA`/constants block. The
-//! rewrite is length-preserving: the `DXBC` container is rebuilt with the
-//! patched bitstream spliced back into the `DXIL` chunk, and the container's
-//! own size/offset fields and the `DxilProgramHeader`'s `SizeInUint32` are
-//! **verified unchanged**, which is correct because the rewrite never
-//! changes a length. The 16-byte DXBC digest at bytes 4..20 is **left stale**; the
+//! two byte-writing paths have different size behavior:
+//! [`rewrite_atomic64_operation`] is length-preserving, so its size fields
+//! and chunk offsets are verified unchanged.
+//!
+//! [`edit_dxil_bitstream`] accepts a bitstream-level edit such as
+//! [`Bitstream::insert_record`]. An edit that fits existing padding keeps
+//! the byte layout unchanged. If it does grow, this path rebuilds the DXIL
+//! program and DXBC container, updates `SizeInUint32`, `BitcodeSize`, the
+//! DXIL chunk size, total size and all displaced chunk offsets. The 16-byte
+//! DXBC digest at bytes 4..20 is **left stale** by both paths; the
 //! tree does not document what it covers, so recomputing it would be a
 //! guess (`dxil-wave32` documents the same limitation).
 //!
 //! It does **not** yet emit the lock sequence. Replacing the
 //! `dx.op.atomicBinOp` call with the bounded-lock emulation requires
-//! inserting new records, growing VBR fields, re-flowing block word counts,
-//! and renumbering relative value IDs — none of which the length-preserving
-//! bitstream writer can do today. The [`LockPlan`] still describes the
+//! inserting the full sequence and renumbering relative value IDs.
+//! `Bitstream::insert_record` can insert a record that defines no value, and
+//! [`edit_dxil_bitstream`] carries that edit through a container, but neither
+//! constructs the lock sequence. The [`LockPlan`] still describes the
 //! emulation the caller must emit.
 //!
 //! Running a lowered pipeline requires CrossOver + D3DMetal, which is not
 //! on this host. No runtime GPU claim is made here.
+
+mod container;
+
+pub use container::{ContainerEdit, ContainerEditError, edit_dxil_bitstream};
 
 use std::fmt;
 
@@ -260,8 +270,8 @@ impl fmt::Display for Lowering {
 ///
 /// This rewrites **which** 64-bit atomic operation the kernel performs by
 /// patching the `CST_CODE_INTEGER` constant in the `METADATA`/constants
-/// block. It does **not** yet emit the lock sequence, which needs record
-/// insertion.
+/// block. It does **not** yet emit the lock sequence. Use
+/// [`edit_dxil_bitstream`] for a record insertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rewrite {
     /// The container was rewritten. `bytes` is the new `DXBC` container;
@@ -491,8 +501,8 @@ pub fn lower_atomic64_to_32(
             // `Lowering` describes a plan, not bytes: the caller still emits the
             // emulation. Rewriting *which* operation a kernel performs is
             // separate — see [`rewrite_atomic64_operation`]. Emitting the lock
-            // sequence itself needs record insertion, which the length-preserving
-            // bitstream writer cannot do yet.
+            // sequence needs more than the single value-free insertion
+            // supported by the growing edit path.
             Lowering::Lowerable(LockPlan::new(op, target, cap))
         }
     }
@@ -892,11 +902,11 @@ fn fourcc(bytes: &[u8; 4]) -> [u8; 4] {
 /// the same limitation).
 ///
 /// This rewrites **which** operation the kernel performs. It does **not** yet
-/// emit the lock sequence, which needs record insertion: replacing the
-/// `dx.op.atomicBinOp` call with the bounded-lock emulation requires inserting
-/// records, growing VBR fields, re-flowing block word counts and renumbering
-/// relative value IDs, none of which the length-preserving bitstream writer
-/// supports today. [`LockPlan`] still describes that emulation.
+/// emit the lock sequence. [`edit_dxil_bitstream`] supports carrying a
+/// single value-free record insertion through the container, but replacing the
+/// `dx.op.atomicBinOp` call with the bounded-lock emulation still requires
+/// the sequence and relative value-ID work outside these byte-writing APIs.
+/// [`LockPlan`] describes that emulation; it is not emitted by either path.
 ///
 /// A module whose resolved operations are mixed (one plan cannot cover both)
 /// or whose operation constant cannot be isolated is
@@ -984,7 +994,7 @@ mod tests {
         bytes
     }
 
-    fn fixture(name: &str) -> Vec<u8> {
+    pub(crate) fn fixture(name: &str) -> Vec<u8> {
         let path = format!(
             "{}/../dxbc-accc/tests/fixtures/{name}.bc",
             env!("CARGO_MANIFEST_DIR")
@@ -1004,7 +1014,7 @@ mod tests {
     /// [20..24] BitcodeSize
     /// [24..]   the bitcode
     /// ```
-    fn dxil_program(bitcode: &[u8]) -> Vec<u8> {
+    pub(crate) fn dxil_program(bitcode: &[u8]) -> Vec<u8> {
         let total = 24 + bitcode.len();
         assert_eq!(total % 4, 0, "bitcode is 32-bit aligned");
         let mut payload = Vec::with_capacity(total);
@@ -1022,7 +1032,7 @@ mod tests {
     /// Build a real `DXBC` container whose `DXIL` chunk is a
     /// `DxilProgramHeader` (not bare bitcode), with a nonzero digest so a
     /// stale digest is observable.
-    fn real_container_with_dxil(bitcode: &[u8]) -> Vec<u8> {
+    pub(crate) fn real_container_with_dxil(bitcode: &[u8]) -> Vec<u8> {
         let dxil = dxil_program(bitcode);
         let chunk_count = 1u32;
         let table_end = 32 + (chunk_count as usize) * 4;
