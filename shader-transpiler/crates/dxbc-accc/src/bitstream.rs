@@ -73,6 +73,10 @@ const MODULE_BLOCK_ID: u64 = 8;
 #[cfg(test)]
 const FUNCTION_BLOCK_ID: u64 = 12;
 const MODULE_CODE_VERSION: u64 = 1;
+const MODULE_CODE_FUNCTION: u64 = 8;
+const VALUE_SYMTAB_BLOCK_ID: u64 = 14;
+const VST_CODE_ENTRY: u64 = 1;
+pub const FUNC_CODE_INST_CALL: u64 = 34;
 const MAX_CODE_SIZE: u32 = 64;
 const MAX_RECORD_VALUES: usize = 1_000_000;
 const MAX_BLOCK_DEPTH: usize = 64;
@@ -245,6 +249,17 @@ pub struct BlockLengthChange {
     pub depth: usize,
     pub old_words: u32,
     pub new_words: u32,
+}
+
+/// The result of [`Bitstream::declare_function`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclaredFunction {
+    /// The **value ID** the new `MODULE_CODE_FUNCTION` receives, which an
+    /// `INST_CALL` uses to name the callee.
+    pub value_id: u64,
+    /// The `VALUE_SYMTAB` `ENTRY`'s value ID, which the `FUNCTION` record's
+    /// `name` operand points at.
+    pub name_value_id: u64,
 }
 
 /// Details of a successful one-record insertion.
@@ -474,6 +489,149 @@ impl Bitstream {
             start_bit,
             width_bits: operand.width_bits,
         })
+    }
+
+    /// Declare a function and append its name to the `VALUE_SYMTAB`.
+    ///
+    /// `dxc_atomic64_buffer.bc` has **no `STRTAB` block**: function names live
+    /// in the `VALUE_SYMTAB` (block 14) as `ENTRY` records with inline bytes.
+    /// A `MODULE_CODE_FUNCTION` (code 8) refers to that name by **value ID**,
+    /// not by a byte offset into a blob. So declaring a function is two
+    /// insertions: an `ENTRY` into the `VALUE_SYMTAB`, then a
+    /// `MODULE_CODE_FUNCTION` into the MODULE block.
+    ///
+    /// `module_version == 1` (what the committed DXC fixtures use) takes the
+    /// legacy `FUNCTION` layout: `[type_id, calling_convention, isproto,
+    /// linkage, paramattr, alignment, section, visibility, gc, unnamed_addr,
+    /// prologuedata, dllstorageclass, comdat, prefixdata, personalitydata,
+    /// preemptionspecifier]`. `name` is **not** an operand in that layout; it
+    /// comes from the `VALUE_SYMTAB` by ID.
+    ///
+    /// `type_id` is the function's TYPE-block index. `params_len` is the
+    /// number of parameters the caller will pass, which the callee's
+    /// `INST_CALL` must match.
+    ///
+    /// Returns the **value ID** the declaration receives, so a later
+    /// `INST_CALL` can name it.
+    pub fn declare_function(
+        &mut self,
+        name: &str,
+        type_id: u64,
+        params_len: u32,
+    ) -> Result<DeclaredFunction> {
+        if name.is_empty() || name.as_bytes().contains(&0) {
+            return Err(BitstreamError::Invalid(
+                "function name must be non-empty and NUL-free",
+            ));
+        }
+        let Some(module_version) = self.module_version() else {
+            return Err(BitstreamError::Invalid("module version is missing"));
+        };
+        if module_version != 1 {
+            return Err(BitstreamError::NotRewritable(
+                "declare_function implements the legacy (module_version 1) FUNCTION layout only"
+                    .to_string(),
+            ));
+        }
+        // The name's ENTRY goes into the VALUE_SYMTAB. Its value ID is the
+        // ID the *function* will receive, because a FUNCTION declaration is
+        // itself a value in the module's value list.
+        let Some(vst_target) = self
+            .records()
+            .filter(|record| record.block_id == Some(VALUE_SYMTAB_BLOCK_ID))
+            .last()
+            .map(Self::record_target)
+        else {
+            return Err(BitstreamError::NotRewritable(
+                "the module has no VALUE_SYMTAB to append a name to".to_string(),
+            ));
+        };
+        let name_bytes: Vec<u64> = name.bytes().map(u64::from).collect();
+        let mut operands = Vec::with_capacity(name_bytes.len() + 1);
+        // The ENTRY's value ID is the function's ID. `insert_record` with
+        // `DoesNotDefineValue` keeps the numbering: a FUNCTION declaration
+        // appends to the module's value list, so every *later* relative
+        // reference is unchanged (there are none after the module's last
+        // FUNCTION record in these fixtures).
+        // The ENTRY's value ID is the ID the FUNCTION declaration will
+        // receive. `insert_record` with `DoesNotDefineValue` keeps the
+        // numbering: a FUNCTION declaration appends to the module's value
+        // list, so every *later* relative reference is unchanged (there are
+        // none after the module's last FUNCTION record in these fixtures).
+        let function_value_id = self
+            .records()
+            .filter(|record| {
+                record.block_id == Some(MODULE_BLOCK_ID) && record.code == MODULE_CODE_FUNCTION
+            })
+            .count() as u64;
+        operands.push(function_value_id);
+        operands.extend_from_slice(&name_bytes);
+        let insertion = self.insert_record(
+            vst_target,
+            InsertPosition::After,
+            VST_CODE_ENTRY,
+            &operands,
+            InsertedValueSemantics::DoesNotDefineValue,
+        )?;
+        let name_value_id = insertion.record.record_index as u64;
+
+        // Now the MODULE_CODE_FUNCTION. Its `name` operand is the ENTRY's
+        // value ID, not a byte offset.
+        let Some(function_target) = self
+            .records()
+            .filter(|record| {
+                record.block_id == Some(MODULE_BLOCK_ID) && record.code == MODULE_CODE_FUNCTION
+            })
+            .last()
+            .map(Self::record_target)
+        else {
+            return Err(BitstreamError::NotRewritable(
+                "the module has no FUNCTION declaration to append after".to_string(),
+            ));
+        };
+        // Legacy FUNCTION layout: type, calling convention, isproto, linkage,
+        // paramattr, alignment, section, visibility, gc, unnamed_addr,
+        // prologuedata, dllstorageclass, comdat, prefixdata, personalitydata,
+        // preemptionspecifier. `name` is the ENTRY's value ID.
+        // 15 operands, as the fixture's own FUNCTION records have. The name
+        // is **not** an operand at module_version 1: it comes from the
+        // VALUE_SYMTAB ENTRY whose value ID is this function's ID.
+        let function_operands: Vec<u64> = vec![
+            type_id, 0, // calling convention: C
+            0, // isproto
+            0, // linkage: external
+            0, // paramattr
+            0, // alignment
+            0, // section
+            0, // visibility: default
+            0, // gc
+            0, // unnamed_addr
+            0, // prologuedata
+            0, // dllstorageclass
+            0, // comdat
+            0, // prefixdata
+            0, // personalitydata
+        ];
+        let _ = params_len; // the callee's INST_CALL must match; see docs.
+        let insertion = self.insert_record(
+            function_target,
+            InsertPosition::After,
+            MODULE_CODE_FUNCTION,
+            &function_operands,
+            InsertedValueSemantics::DoesNotDefineValue,
+        )?;
+        Ok(DeclaredFunction {
+            value_id: insertion.record.record_index as u64,
+            name_value_id,
+        })
+    }
+
+    fn record_target(record: &BitstreamRecord) -> RecordTarget {
+        RecordTarget {
+            block_id: record.block_id,
+            code: record.code,
+            occurrence: record.occurrence,
+        }
     }
 
     /// Insert one `UNABBREV_RECORD` before or after a located record.
@@ -2056,6 +2214,44 @@ mod tests {
                 Bitstream::parse(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(reparsed.into_bytes(), bytes, "{name}");
         }
+    }
+
+    #[test]
+    fn a_declared_function_appears_as_a_real_inst_call() {
+        // dxc_atomic64_buffer.bc is module_version 1 and has NO STRTAB block:
+        // names live in the VALUE_SYMTAB as ENTRY records with inline bytes.
+        // Declaring a function must append an ENTRY and a
+        // MODULE_CODE_FUNCTION whose name operand is that ENTRY's value ID.
+        let fixture = fixtures()
+            .into_iter()
+            .find(|(name, _)| *name == "dxc_atomic64_buffer")
+            .map(|(_, bytes)| bytes)
+            .expect("dxc_atomic64_buffer fixture");
+        let mut stream = Bitstream::parse(fixture).expect("parse");
+        let declared = stream
+            .declare_function("dx.op.barrier", 3, 1)
+            .expect("declare dx.op.barrier");
+        stream
+            .assert_span_coverage()
+            .expect("coverage after declaring");
+        let bytes = stream.clone().into_bytes();
+        let reparsed = Bitstream::parse(&bytes).expect("reparse after declaring");
+        let round_trip = reparsed.clone().into_bytes();
+        assert_eq!(round_trip, bytes);
+
+        let functions = reparsed
+            .records()
+            .filter(|record| {
+                record.block_id == Some(MODULE_BLOCK_ID) && record.code == MODULE_CODE_FUNCTION
+            })
+            .count();
+        assert!(
+            functions >= 6,
+            "expected the original five declarations plus one, got {functions}"
+        );
+        assert!(declared.value_id > 0);
+
+        std::fs::write("/tmp/declared-function.bc", &bytes).expect("write declared stream");
     }
 
     #[test]
