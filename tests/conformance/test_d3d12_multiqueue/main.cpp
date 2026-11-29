@@ -13,7 +13,9 @@
 // differ from the expected image; if it matches, ordering was not enforced
 // and the control fails. The normal run requires byte-exact agreement.
 //
-// Exit: 0 pass, 1 verification failed, 2 no D3D12 device, 3 API/usage error.
+// Exit, per tests/conformance/README.md: 0 pass, 1 verification failed,
+// 77 unavailable (no D3D12 device; a `SKIP: <reason>` line is printed),
+// 3 API/usage error.
 #ifndef WIDL_EXPLICIT_AGGREGATE_RETURNS
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #endif
@@ -233,7 +235,10 @@ int main(int argc, char **argv) {
 
     HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
         __uuidof(ID3D12Device), (void **)&device);
-    if (FAILED(hr)) { printf("NO DEVICE hr=0x%08lx\n", (unsigned long)hr); return 2; }
+    if (FAILED(hr)) {
+        printf("SKIP: no D3D12 device (D3D12CreateDevice hr=0x%08lx)\n", (unsigned long)hr);
+        return 77;
+    }
 
     D3D12_COMMAND_QUEUE_DESC qd = {};
     qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
