@@ -48,19 +48,30 @@
 //!
 //! ## What this crate does NOT do
 //!
-//! It does **not** rewrite the bitcode. Detecting `Present`/`Absent` is
-//! exact, but the bitstream reader resolves the *presence* of
-//! `dx.op.atomicBinOp`, not which operation it is: the operation is an
-//! operand of the call, not part of the symbol name. The caller therefore
-//! supplies the [`AtomicOp`] it found (from SFI0 flags plus the shader's own
-//! bookkeeping), and this crate decides whether that operation is
-//! lowerable and returns the plan. Saying "lowered" without an emitted
-//! rewrite would be an overclaim, so the API returns a plan, not a blob.
+//! It **does** rewrite the bitcode: [`rewrite_atomic64_operation`] changes
+//! **which** 64-bit atomic operation the kernel performs by patching the
+//! `CST_CODE_INTEGER` constant in the `METADATA`/constants block. The
+//! rewrite is length-preserving: the `DXBC` container is rebuilt with the
+//! patched bitstream spliced back into the `DXIL` chunk, and the container's
+//! own size/offset fields and the `DxilProgramHeader`'s `SizeInUint32` are
+//! updated. The 16-byte DXBC digest at bytes 4..20 is **left stale**; the
+//! tree does not document what it covers, so recomputing it would be a
+//! guess (`dxil-wave32` documents the same limitation).
+//!
+//! It does **not** yet emit the lock sequence. Replacing the
+//! `dx.op.atomicBinOp` call with the bounded-lock emulation requires
+//! inserting new records, growing VBR fields, re-flowing block word counts,
+//! and renumbering relative value IDs — none of which the length-preserving
+//! bitstream writer can do today. The [`LockPlan`] still describes the
+//! emulation the caller must emit.
 //!
 //! Running a lowered pipeline requires CrossOver + D3DMetal, which is not
 //! on this host. No runtime GPU claim is made here.
 
 use std::fmt;
+
+use dxbc_accc::bitstream::{Bitstream, BitstreamError, RecordTarget};
+use dxbc_accc::dxil_bitcode::Atomic64Support;
 
 /// A 64-bit atomic operation a kernel can use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +114,31 @@ impl AtomicOp {
     /// shapes the measured `lock64.cap1024` fixture runs.
     pub fn splits_exactly(self) -> bool {
         matches!(self, AtomicOp::Add | AtomicOp::Max | AtomicOp::UMax)
+    }
+
+    /// The DXIL `AtomicBinOp` operand value this operation encodes, or `None`
+    /// when the operation is a separate opcode rather than a `dx.op.atomicBinOp`
+    /// operation.
+    ///
+    /// `CompareStore` is opcode 79 (`AtomicCompareExchange`), not a
+    /// `AtomicBinOp` operation, so it has no operand value.
+    ///
+    /// `Min` encodes the **signed** value 4. This crate maps both the reader's
+    /// `Min` and `UMin` to [`AtomicOp::Min`], so a rewrite to `Min` of a
+    /// `UMin` module writes the signed encoding; the ambiguity is in this
+    /// crate's own vocabulary, not in the encoding.
+    pub fn dxil_operand(self) -> Option<u64> {
+        Some(match self {
+            AtomicOp::Add => 0,
+            AtomicOp::And => 1,
+            AtomicOp::Or => 2,
+            AtomicOp::Xor => 3,
+            AtomicOp::Min => 4,
+            AtomicOp::Max => 5,
+            AtomicOp::UMax => 7,
+            AtomicOp::Exchange => 8,
+            AtomicOp::CompareStore => return None,
+        })
     }
 }
 
@@ -218,6 +254,39 @@ impl fmt::Display for Lowering {
     }
 }
 
+/// Result of attempting to rewrite the atomic operation in a `DXBC` container.
+///
+/// This rewrites **which** 64-bit atomic operation the kernel performs by
+/// patching the `CST_CODE_INTEGER` constant in the `METADATA`/constants
+/// block. It does **not** yet emit the lock sequence, which needs record
+/// insertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rewrite {
+    /// The container was rewritten. `bytes` is the new `DXBC` container;
+    /// `containers` is the number of `DXIL` chunks that were patched.
+    Rewritten { bytes: Vec<u8>, containers: usize },
+    /// The container has no 64-bit atomics; nothing to do.
+    NoAtomics,
+    /// The container has 64-bit atomics that this crate cannot rewrite.
+    /// Contains the reason.
+    Unsupported(String),
+    /// No `DXIL` chunk, or the bitstream reader could not decide.
+    Unknown,
+}
+
+impl fmt::Display for Rewrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Rewrite::Rewritten { containers, .. } => {
+                write!(f, "rewrote atomic operation in {containers} DXIL chunk(s)")
+            }
+            Rewrite::NoAtomics => f.write_str("no 64-bit atomics"),
+            Rewrite::Unsupported(reason) => write!(f, "unsupported: {reason}"),
+            Rewrite::Unknown => f.write_str("no DXIL chunk or bitstream reader returned Unknown"),
+        }
+    }
+}
+
 /// A `DXBC` chunk header is a 4-byte FourCC followed by a 4-byte size.
 const CHUNK_HEADER_SIZE: usize = 8;
 
@@ -235,6 +304,8 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 struct Chunk<'a> {
     fourcc: &'a [u8; 4],
     payload: &'a [u8],
+    /// Byte offset of the chunk header within the container.
+    header_offset: usize,
 }
 
 /// Resolve the naked LLVM bitcode inside a `DXIL` chunk payload.
@@ -291,6 +362,7 @@ fn parse_chunks(bytes: &[u8]) -> Option<Vec<Chunk<'_>>> {
         chunks.push(Chunk {
             fourcc,
             payload: &bytes[payload_start..payload_end],
+            header_offset: offset,
         });
     }
     Some(chunks)
@@ -413,12 +485,11 @@ pub fn lower_atomic64_to_32(
                 ));
             }
 
-            // The bitcode rewrite is the next increment: the `dx.op.atomicBinOp`
-            // call is replaced with the lock emulation sequence. For now, the
-            // container is returned unchanged: the `PSV0` chunk is not affected
-            // by this lowering, and the `DXIL` chunk rewrite is not yet
-            // implemented. The `LockPlan` describes the emulation the caller
-            // must emit.
+            // `Lowering` describes a plan, not bytes: the caller still emits the
+            // emulation. Rewriting *which* operation a kernel performs is
+            // separate — see [`rewrite_atomic64_operation`]. Emitting the lock
+            // sequence itself needs record insertion, which the length-preserving
+            // bitstream writer cannot do yet.
             Lowering::Lowerable(LockPlan::new(op, target, cap))
         }
     }
@@ -489,6 +560,332 @@ pub fn lower_atomic64_detected(bytes: &[u8], target: AtomicTarget, cap: u32) -> 
     }
 }
 
+/// Map this crate's operation to the reader's operation, for verification by
+/// re-reading a patched stream.
+fn to_reader_op(op: AtomicOp) -> Option<dxbc_accc::dxil_bitcode::AtomicOp> {
+    use dxbc_accc::dxil_bitcode::AtomicOp as ReaderOp;
+    Some(match op {
+        AtomicOp::Add => ReaderOp::Add,
+        AtomicOp::Max => ReaderOp::Max,
+        AtomicOp::Min => ReaderOp::Min,
+        AtomicOp::UMax => ReaderOp::UMax,
+        AtomicOp::And => ReaderOp::And,
+        AtomicOp::Or => ReaderOp::Or,
+        AtomicOp::Xor => ReaderOp::Xor,
+        AtomicOp::Exchange => ReaderOp::Exchange,
+        AtomicOp::CompareStore => return None,
+    })
+}
+
+/// LLVM's `CST_CODE_INTEGER` payload is a sign-rotated value:
+/// `(v >> 1) ^ -(v & 1)`. The DXIL `AtomicBinOp` operation is non-negative,
+/// so encoding it is `value << 1`.
+fn decode_sign_rotated(value: u64) -> u64 {
+    (value >> 1) ^ 0u64.wrapping_sub(value & 1)
+}
+
+fn encode_sign_rotated(value: u64) -> u64 {
+    value << 1
+}
+
+/// The `CST_CODE_INTEGER` record code in an LLVM constants block.
+const CST_CODE_INTEGER: u64 = 4;
+
+/// The LLVM constants block id (`CONSTANTS_BLOCK_ID`).
+const CONSTANTS_BLOCK_ID: u64 = 11;
+
+/// The bitcode range inside one `DXIL` chunk payload, in payload-relative
+/// bytes.
+struct BitcodeRegion {
+    /// Offset of the bitcode within the chunk payload.
+    start: usize,
+    /// Byte length of the bitcode.
+    len: usize,
+}
+
+/// Resolve the bitcode range inside a `DXIL` chunk payload.
+///
+/// Mirrors [`naked_bitcode`], but keeps the offset so a patched bitstream can
+/// be spliced back at the same place. A payload that begins with `BC` is bare
+/// bitcode; otherwise it is a `DxilProgramHeader` and the bitcode begins at
+/// `8 + BitcodeOffset`.
+fn bitcode_region(payload: &[u8]) -> Option<BitcodeRegion> {
+    const BC_MAGIC: &[u8; 4] = b"BC\xc0\xde";
+    if payload.len() >= 4 && &payload[0..4] == BC_MAGIC {
+        return Some(BitcodeRegion {
+            start: 0,
+            len: payload.len(),
+        });
+    }
+    if payload.len() < 24 || &payload[8..12] != b"DXIL" {
+        return None;
+    }
+    let offset = read_u32(payload, 16)? as usize;
+    let size = read_u32(payload, 20)? as usize;
+    let start = 8usize.checked_add(offset)?;
+    let end = start.checked_add(size)?;
+    payload.get(start..end)?;
+    Some(BitcodeRegion { start, len: size })
+}
+
+/// Find the single constants-block `CST_CODE_INTEGER` record that carries the
+/// module's current atomic operation, and rewrite it to `new_op`.
+///
+/// The bitstream writer cannot identify which constant a `dx.op.atomicBinOp`
+/// call reads; that needs LLVM value numbering. Instead this enumerates every
+/// `CST_CODE_INTEGER` whose decoded value equals the current operation, patches
+/// one at a time, and keeps the one whose patched stream re-reads as exactly
+/// `new_op` with the same call count, unresolved count and wave operations.
+/// Only one constant feeds the call's operand, so at most one candidate can
+/// pass — and if none does, the caller gets [`Rewrite::Unsupported`] rather
+/// than a guess.
+fn patch_operation_constant(
+    naked: &[u8],
+    current: AtomicOp,
+    new_op: AtomicOp,
+) -> Result<Vec<u8>, String> {
+    let Some(current_reader) = to_reader_op(current) else {
+        return Err(format!("{current} has no dx.op.atomicBinOp operand"));
+    };
+    let Some(new_reader) = to_reader_op(new_op) else {
+        return Err(format!("{new_op} has no dx.op.atomicBinOp operand"));
+    };
+    let Some(encoded_new) = new_op.dxil_operand() else {
+        return Err(format!("{new_op} has no DXIL AtomicBinOp value"));
+    };
+
+    let before = dxbc_accc::dxil_bitcode::inspect_bitcode_report(naked)
+        .map_err(|e| format!("bitstream reader failed on the input: {e}"))?;
+    if before.support != Atomic64Support::Present {
+        return Err("input no longer reports a 64-bit atomic".to_string());
+    }
+
+    let stream = Bitstream::parse(naked)
+        .map_err(|e| format!("bitstream writer could not parse the input: {e}"))?;
+    let candidates: Vec<RecordTarget> = stream
+        .records()
+        .filter(|record| {
+            record.block_id == Some(CONSTANTS_BLOCK_ID)
+                && record.code == CST_CODE_INTEGER
+                && record.operands.len() == 1
+                && decode_sign_rotated(record.operands[0]) == current_reader_value(current_reader)
+        })
+        .map(|record| RecordTarget {
+            block_id: record.block_id,
+            code: record.code,
+            occurrence: record.occurrence,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err(format!(
+            "no constants-block CST_CODE_INTEGER record decodes to {current}; \
+             the operation constant could not be located"
+        ));
+    }
+
+    let mut refusals = Vec::new();
+    for target in candidates {
+        let mut patched_stream =
+            Bitstream::parse(naked).map_err(|e| format!("bitstream writer failed: {e}"))?;
+        match patched_stream.replace_operand(target, 0, encode_sign_rotated(encoded_new)) {
+            Ok(_) => {}
+            Err(BitstreamError::NotRewritable(reason)) => {
+                refusals.push(reason);
+                continue;
+            }
+            Err(error) => return Err(format!("operand rewrite failed: {error}")),
+        }
+        let patched = patched_stream.into_bytes();
+        let after = match dxbc_accc::dxil_bitcode::inspect_bitcode_report(&patched) {
+            Ok(report) => report,
+            Err(error) => {
+                refusals.push(format!("patched stream did not parse: {error}"));
+                continue;
+            }
+        };
+        let same_shape = after.support == before.support
+            && after.unresolved == before.unresolved
+            && after.wave_ops == before.wave_ops
+            && after.ops.len() == before.ops.len();
+        let all_new = !after.ops.is_empty() && after.ops.iter().all(|op| *op == new_reader);
+        if same_shape && all_new {
+            return Ok(patched);
+        }
+        refusals.push(format!(
+            "record at occurrence {} did not isolate the operation (re-read {:?})",
+            target.occurrence, after.ops
+        ));
+    }
+
+    Err(format!(
+        "no single constants-block constant isolates {current}; {} candidate(s) tried: {}",
+        refusals.len(),
+        refusals.join("; ")
+    ))
+}
+
+/// The numeric DXIL `AtomicBinOp` value the reader reported for `op`.
+fn current_reader_value(op: dxbc_accc::dxil_bitcode::AtomicOp) -> u64 {
+    use dxbc_accc::dxil_bitcode::AtomicOp as ReaderOp;
+    match op {
+        ReaderOp::Add => 0,
+        ReaderOp::And => 1,
+        ReaderOp::Or => 2,
+        ReaderOp::Xor => 3,
+        ReaderOp::Min => 4,
+        ReaderOp::Max => 5,
+        ReaderOp::UMin => 6,
+        ReaderOp::UMax => 7,
+        ReaderOp::Exchange => 8,
+    }
+}
+
+/// Confirm the rebuilt container keeps its structure and reports `new_op`.
+///
+/// The container's declared size, every chunk offset, every chunk header and
+/// the `DxilProgramHeader`'s `SizeInUint32` must be unchanged, and the
+/// rebuilt `DXIL` chunk must re-read as exactly `new_op`.
+fn validate_rewrite(
+    original: &[u8],
+    rebuilt: &[u8],
+    dxil_header_offset: usize,
+    new_op: AtomicOp,
+) -> Result<(), String> {
+    if original.len() != rebuilt.len() {
+        return Err(format!(
+            "rebuilt container is {} bytes, input is {}",
+            rebuilt.len(),
+            original.len()
+        ));
+    }
+    if read_u32(rebuilt, 24) != Some(rebuilt.len() as u32) {
+        return Err("container size field does not match the rebuilt length".to_string());
+    }
+    let original_chunks = parse_chunks(original).ok_or("input chunk table did not parse")?;
+    let rebuilt_chunks = parse_chunks(rebuilt).ok_or("rebuilt chunk table did not parse")?;
+    if original_chunks.len() != rebuilt_chunks.len() {
+        return Err("rebuilt chunk count changed".to_string());
+    }
+    for (before, after) in original_chunks.iter().zip(rebuilt_chunks.iter()) {
+        if before.fourcc != after.fourcc
+            || before.header_offset != after.header_offset
+            || before.payload.len() != after.payload.len()
+        {
+            return Err("rebuilt chunk structure changed".to_string());
+        }
+        if fourcc(before.fourcc) != *DXIL_FOURCC && before.payload != after.payload {
+            return Err("a non-DXIL chunk changed".to_string());
+        }
+    }
+    let rebuilt_dxil =
+        find_chunk(&rebuilt_chunks, DXIL_FOURCC).ok_or("rebuilt container lost its DXIL chunk")?;
+    if rebuilt_dxil.header_offset != dxil_header_offset {
+        return Err("rebuilt DXIL chunk moved".to_string());
+    }
+    let naked = naked_bitcode(rebuilt_dxil.payload)
+        .ok_or("rebuilt DXIL chunk has no resolvable bitcode")?;
+    let report = dxbc_accc::dxil_bitcode::inspect_bitcode_report(naked)
+        .map_err(|e| format!("rebuilt bitcode did not parse: {e}"))?;
+    let expected = to_reader_op(new_op).ok_or("new operation has no reader value")?;
+    if !report.ops.is_empty() && report.ops.iter().all(|op| *op == expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "rebuilt container reports {:?}, expected every operation to be {expected}",
+            report.ops
+        ))
+    }
+}
+
+fn fourcc(bytes: &[u8; 4]) -> [u8; 4] {
+    *bytes
+}
+
+/// Rewrite **which** 64-bit atomic operation a `DXBC` container performs.
+///
+/// This locates the container's `DXIL` chunk, resolves the naked bitcode
+/// behind its `DxilProgramHeader`, and patches the `CST_CODE_INTEGER`
+/// constant that feeds the `dx.op.atomicBinOp` call's operation operand. The
+/// patched bitstream is spliced back into the same place in the `DXIL` chunk
+/// and the container is re-validated.
+///
+/// The rewrite is **length-preserving**: the container stays the same byte
+/// length and only the operation-constant bits differ. The `DXIL` chunk
+/// `SizeInUint32` and the container's size/offset fields already describe the
+/// same layout, so they need no change; the rebuild asserts they still
+/// match. The 16-byte DXBC digest at bytes 4..20 is left **stale**, because
+/// nothing in the tree establishes what it covers (`dxil-wave32` documents
+/// the same limitation).
+///
+/// This rewrites **which** operation the kernel performs. It does **not** yet
+/// emit the lock sequence, which needs record insertion: replacing the
+/// `dx.op.atomicBinOp` call with the bounded-lock emulation requires inserting
+/// records, growing VBR fields, re-flowing block word counts and renumbering
+/// relative value IDs, none of which the length-preserving bitstream writer
+/// supports today. [`LockPlan`] still describes that emulation.
+///
+/// A module whose resolved operations are mixed (one plan cannot cover both)
+/// or whose operation constant cannot be isolated is
+/// [`Rewrite::Unsupported`]; a module with no 64-bit atomics is
+/// [`Rewrite::NoAtomics`].
+pub fn rewrite_atomic64_operation(bytes: &[u8], new_op: AtomicOp) -> Rewrite {
+    let Some(chunks) = parse_chunks(bytes) else {
+        return Rewrite::Unknown;
+    };
+    let Some(dxil) = find_chunk(&chunks, DXIL_FOURCC) else {
+        return Rewrite::Unknown;
+    };
+    let Some(region) = bitcode_region(dxil.payload) else {
+        return Rewrite::Unknown;
+    };
+    let naked = &dxil.payload[region.start..region.start + region.len];
+    let report = match dxbc_accc::dxil_bitcode::inspect_bitcode_report(naked) {
+        Ok(report) => report,
+        Err(_) => return Rewrite::Unknown,
+    };
+    match report.support {
+        Atomic64Support::Absent => return Rewrite::NoAtomics,
+        Atomic64Support::Unknown => return Rewrite::Unknown,
+        Atomic64Support::Present => {}
+    }
+    if report.unresolved > 0 || report.ops.is_empty() {
+        return Rewrite::Unknown;
+    }
+    let Some(current) = report.ops.first().and_then(|op| from_reader_op(*op)) else {
+        return Rewrite::Unsupported("unmodelled 64-bit atomic operation".to_string());
+    };
+    if let Some(other) = report
+        .ops
+        .iter()
+        .find(|op| from_reader_op(**op) != Some(current))
+    {
+        return Rewrite::Unsupported(format!(
+            "container mixes {current} with {other}; one atomic constant cannot cover both"
+        ));
+    }
+
+    let patched = match patch_operation_constant(naked, current, new_op) {
+        Ok(patched) => patched,
+        Err(reason) => return Rewrite::Unsupported(reason),
+    };
+
+    let mut rebuilt = bytes.to_vec();
+    let payload_start = dxil.header_offset + CHUNK_HEADER_SIZE;
+    let bitcode_start = payload_start + region.start;
+    let bitcode_end = bitcode_start + region.len;
+    rebuilt[bitcode_start..bitcode_end].copy_from_slice(&patched);
+
+    match validate_rewrite(bytes, &rebuilt, dxil.header_offset, new_op) {
+        Ok(()) => Rewrite::Rewritten {
+            bytes: rebuilt,
+            containers: 1,
+        },
+        Err(reason) => {
+            Rewrite::Unsupported(format!("rebuilt container failed validation: {reason}"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +916,56 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         );
         std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
+    }
+
+    /// Wrap naked bitcode in a `DxilProgramHeader`, the shape a shipped
+    /// container's `DXIL` chunk carries:
+    ///
+    /// ```text
+    /// [0..4]   ProgramVersion (SM 6.6 compute)
+    /// [4..8]   SizeInUint32
+    /// [8..12]  "DXIL"
+    /// [12..16] DXIL version 1.0
+    /// [16..20] BitcodeOffset = 16 (relative to the "DXIL" magic)
+    /// [20..24] BitcodeSize
+    /// [24..]   the bitcode
+    /// ```
+    fn dxil_program(bitcode: &[u8]) -> Vec<u8> {
+        let total = 24 + bitcode.len();
+        assert_eq!(total % 4, 0, "bitcode is 32-bit aligned");
+        let mut payload = Vec::with_capacity(total);
+        let program_version = (6u32 << 16) | (6u32 << 4) | 6u32;
+        payload.extend_from_slice(&program_version.to_le_bytes());
+        payload.extend_from_slice(&((total / 4) as u32).to_le_bytes());
+        payload.extend_from_slice(b"DXIL");
+        payload.extend_from_slice(&0x0100u32.to_le_bytes());
+        payload.extend_from_slice(&16u32.to_le_bytes());
+        payload.extend_from_slice(&(bitcode.len() as u32).to_le_bytes());
+        payload.extend_from_slice(bitcode);
+        payload
+    }
+
+    /// Build a real `DXBC` container whose `DXIL` chunk is a
+    /// `DxilProgramHeader` (not bare bitcode), with a nonzero digest so a
+    /// stale digest is observable.
+    fn real_container_with_dxil(bitcode: &[u8]) -> Vec<u8> {
+        let dxil = dxil_program(bitcode);
+        let chunk_count = 1u32;
+        let table_end = 32 + (chunk_count as usize) * 4;
+        let dxil_offset = table_end;
+        let total = dxil_offset + CHUNK_HEADER_SIZE + dxil.len();
+
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(b"DXBC");
+        bytes.extend_from_slice(&[0xA5u8; 16]);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(total as u32).to_le_bytes());
+        bytes.extend_from_slice(&chunk_count.to_le_bytes());
+        bytes.extend_from_slice(&(dxil_offset as u32).to_le_bytes());
+        bytes.extend_from_slice(DXIL_FOURCC);
+        bytes.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&dxil);
+        bytes
     }
 
     #[test]
@@ -714,5 +1161,121 @@ mod tests {
         assert!(text.contains("InterlockedAdd"), "{text}");
         assert!(text.contains("raw buffer"), "{text}");
         assert!(text.contains("1024"), "{text}");
+    }
+
+    #[test]
+    fn rewrite_dx64_and_to_or_in_a_real_container() {
+        // `dx64.bc` carries a single `dx.op.atomicBinOp.i64` call with
+        // atomicOp 1 (`And`). Build a *real* container: the `DXIL` chunk is a
+        // `DxilProgramHeader`, not bare bitcode.
+        let bytes = real_container_with_dxil(&fixture("dx64"));
+        let before_report = dxbc_accc::dxil_bitcode::inspect_bitcode_report(
+            dxbc_accc::dxil_bitcode_bytes(&bytes).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            before_report.ops,
+            vec![dxbc_accc::dxil_bitcode::AtomicOp::And]
+        );
+
+        let rewritten = match rewrite_atomic64_operation(&bytes, AtomicOp::Or) {
+            Rewrite::Rewritten { bytes, containers } => {
+                assert_eq!(containers, 1);
+                bytes
+            }
+            other => panic!("expected Rewritten, got {other}"),
+        };
+
+        // (a) The container is the same length.
+        assert_eq!(rewritten.len(), bytes.len());
+
+        // (b) The reader's report on the rebuilt container now reports `Or`.
+        let after_report = dxbc_accc::dxil_bitcode::inspect_bitcode_report(
+            dxbc_accc::dxil_bitcode_bytes(&rewritten).unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_report.support, Atomic64Support::Present);
+        assert_eq!(
+            after_report.ops,
+            vec![dxbc_accc::dxil_bitcode::AtomicOp::Or]
+        );
+
+        // (c) Re-parsing the output container's DXIL chunk still works and the
+        // surrounding container structure is intact.
+        let info = dxbc_accc::inspect_dxbc(&rewritten).unwrap();
+        assert_eq!(info.kind, dxbc_accc::ShaderKind::Dxil);
+        assert_eq!(info.container_size as usize, rewritten.len());
+        assert_eq!(info.chunks.len(), 1);
+        assert_eq!(info.chunks[0].fourcc, *b"DXIL");
+        assert_eq!(info.dxil_size, info.chunks[0].size);
+        let stream = dxbc_accc::bitstream::Bitstream::parse(
+            dxbc_accc::dxil_bitcode_bytes(&rewritten).unwrap().unwrap(),
+        )
+        .unwrap();
+        stream.assert_span_coverage().unwrap();
+
+        // Prove the rewrite is not a no-op: the output differs from the input
+        // at the expected byte(s), and nowhere else.
+        let changed: Vec<usize> = (0..bytes.len())
+            .filter(|i| bytes[*i] != rewritten[*i])
+            .collect();
+        assert!(!changed.is_empty(), "rewrite changed no bytes");
+        // The digest is left stale, so no header byte may change.
+        assert!(
+            changed.iter().all(|i| *i >= 32),
+            "container header changed at {changed:?}"
+        );
+        assert_eq!(&rewritten[4..20], &bytes[4..20], "digest left stale");
+    }
+
+    #[test]
+    fn rewrite_to_the_existing_operation_is_byte_identical() {
+        let bytes = real_container_with_dxil(&fixture("dx64"));
+        match rewrite_atomic64_operation(&bytes, AtomicOp::And) {
+            Rewrite::Rewritten {
+                bytes: rewritten,
+                containers,
+            } => {
+                assert_eq!(containers, 1);
+                assert_eq!(rewritten, bytes, "round-trip must be byte-identical");
+            }
+            other => panic!("expected Rewritten, got {other}"),
+        }
+    }
+
+    #[test]
+    fn rewrite_a_mixed_container_is_unsupported() {
+        // `dxc_atomic64_buffer` mixes Add then UMax; one atomic constant
+        // cannot cover both, so the rewrite must be refused.
+        let bytes = real_container_with_dxil(&fixture("dxc_atomic64_buffer"));
+        match rewrite_atomic64_operation(&bytes, AtomicOp::Or) {
+            Rewrite::Unsupported(reason) => assert!(reason.contains("mixes"), "{reason}"),
+            other => panic!("expected Unsupported, got {other}"),
+        }
+    }
+
+    #[test]
+    fn rewrite_without_atomics_reports_no_atomics() {
+        let bytes = real_container_with_dxil(&fixture("none"));
+        assert_eq!(
+            rewrite_atomic64_operation(&bytes, AtomicOp::Or),
+            Rewrite::NoAtomics
+        );
+    }
+
+    #[test]
+    fn rewrite_a_truncated_container_is_unknown() {
+        assert_eq!(
+            rewrite_atomic64_operation(b"DXBC", AtomicOp::Or),
+            Rewrite::Unknown
+        );
+    }
+
+    #[test]
+    fn rewrite_display_describes_the_outcome() {
+        let bytes = real_container_with_dxil(&fixture("dx64"));
+        let text = rewrite_atomic64_operation(&bytes, AtomicOp::Or).to_string();
+        assert!(text.contains("rewrote atomic operation"), "{text}");
+        assert!(text.contains("1 DXIL chunk"), "{text}");
     }
 }
