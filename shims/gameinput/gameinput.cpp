@@ -7,16 +7,19 @@
 #include <unordered_map>
 
 #include "bx_log.h"
+#include "keyboard_gamepad.h"
 
 namespace {
 // GameInputCreate @1 exposes the legacy v0 COM layout.
 constexpr GUID game_input_v0 = {0x11be2a7e, 0x4254, 0x445a,
                                 {0x9c, 0x09, 0xff, 0xc4, 0x0f, 0x00, 0x69, 0x18}};
 using Callback = void (WINAPI*)();
+using DeviceCallback = void (WINAPI*)(uint64_t, void*, IUnknown*, uint64_t, uint32_t, uint32_t);
 
 // GameInputEnumerationKind values from Microsoft's public GDK GameInput (v0) reference:
 // 0 = GameInputNoEnumeration, 1 = GameInputAsyncEnumeration, 2 = GameInputBlockingEnumeration.
-constexpr uint32_t kMaxEnumerationKind = 2;
+constexpr uint32_t kAsyncEnumeration = 1;
+constexpr uint32_t kBlockingEnumeration = 2;
 
 struct SrwExclusiveLock {
     explicit SrwExclusiveLock(SRWLOCK& lock) : lock_(lock) { AcquireSRWLockExclusive(&lock_); }
@@ -34,7 +37,7 @@ struct RegisteredDeviceCallback {
     uint32_t status_filter = 0;
     uint32_t enumeration_kind = 0;
     void* context = nullptr;
-    Callback callback = nullptr;
+    DeviceCallback callback = nullptr;
     bool stopped = false;
 };
 
@@ -91,9 +94,15 @@ public:
     virtual uint64_t WINAPI GetCurrentTimestamp() {
         return GetTickCount64() * 1000;
     }
-    virtual HRESULT WINAPI GetCurrentReading(uint32_t, void*, void** out) {
-        BX_VTABLE_STUB_LOG("IGameInput", 4, "GetCurrentReading");
-        return unavailable(out);
+    virtual HRESULT WINAPI GetCurrentReading(uint32_t kind, void* device, void** out) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!(kind & keyboard_gamepad::input_kind)) {
+            BX_VTABLE_STUB_LOG("IGameInput", 4, "GetCurrentReading(non-gamepad)");
+            return E_NOTIMPL;
+        }
+        if (device && device != keyboard_gamepad::device()) return keyboard_gamepad::device_not_found;
+        return keyboard_gamepad::read(out);
     }
     virtual HRESULT WINAPI GetNextReading(void*, uint32_t, void*, void** out) {
         BX_VTABLE_STUB_LOG("IGameInput", 5, "GetNextReading");
@@ -117,25 +126,45 @@ public:
         uint32_t status_filter,
         uint32_t enumeration_kind,
         void* context,
-        Callback callback,
+        DeviceCallback callback,
         uint64_t* out_token
     ) {
         if (out_token) *out_token = 0;
-        if (!callback || input_kind == 0 || status_filter == 0 || enumeration_kind > kMaxEnumerationKind) {
+        if (!callback || input_kind == 0 || status_filter == 0 || enumeration_kind > kBlockingEnumeration) {
             return E_INVALIDARG;
         }
-        SrwExclusiveLock guard(callback_lock_);
-        const uint64_t token = next_token_++;
-        callbacks_.emplace(token, RegisteredDeviceCallback{
-            device,
-            input_kind,
-            status_filter,
-            enumeration_kind,
-            context,
-            callback,
-            false,
-        });
+        uint64_t token;
+        {
+            SrwExclusiveLock guard(callback_lock_);
+            token = next_token_++;
+            callbacks_.emplace(token, RegisteredDeviceCallback{
+                device,
+                input_kind,
+                status_filter,
+                enumeration_kind,
+                context,
+                callback,
+                false,
+            });
+        }
         if (out_token) *out_token = token;
+
+        auto* pad = keyboard_gamepad::device();
+        const bool matches = (!device || device == pad) &&
+            (input_kind & keyboard_gamepad::input_kind) &&
+            (status_filter & keyboard_gamepad::device_status);
+        if (matches && enumeration_kind == kBlockingEnumeration) {
+            // The title requests blocking enumeration. The callback may reenter
+            // GameInput, so never call it under the registration lock.
+            static std::atomic_flag reported;
+            if (!reported.test_and_set(std::memory_order_relaxed)) {
+                bx_log_emit(BX_LOG_INFO, "gameinput", "keyboard_gamepad_connected",
+                            "keyboard gamepad announced through v0 device enumeration");
+            }
+            callback(token, context, pad, GetCurrentTimestamp(), keyboard_gamepad::device_status, 0);
+        } else if (matches && enumeration_kind == kAsyncEnumeration) {
+            BX_VTABLE_STUB_LOG("IGameInput", 9, "RegisterDeviceCallback(async gamepad enumeration)");
+        }
         return S_OK;
     }
     virtual HRESULT WINAPI RegisterSystemButtonCallback(void*, uint32_t, void*, Callback, uint64_t* out) {
@@ -166,9 +195,15 @@ public:
         BX_VTABLE_STUB_LOG("IGameInput", 15, "CreateAggregateDevice");
         return unavailable(out);
     }
-    virtual HRESULT WINAPI FindDeviceFromId(const void*, void** out) {
-        BX_VTABLE_STUB_LOG("IGameInput", 16, "FindDeviceFromId");
-        return unavailable(out);
+    virtual HRESULT WINAPI FindDeviceFromId(const void* id, void** out) {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!id) return E_INVALIDARG;
+        if (!keyboard_gamepad::has_id(id)) return keyboard_gamepad::device_not_found;
+        auto* pad = keyboard_gamepad::device();
+        pad->AddRef();
+        *out = pad;
+        return S_OK;
     }
     virtual HRESULT WINAPI FindDeviceFromObject(IUnknown*, void** out) {
         BX_VTABLE_STUB_LOG("IGameInput", 17, "FindDeviceFromObject");
