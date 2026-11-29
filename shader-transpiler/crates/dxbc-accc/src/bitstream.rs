@@ -69,7 +69,7 @@ const DEFINE_ABBREV: u64 = 2;
 const UNABBREV_RECORD: u64 = 3;
 const FIRST_APPLICATION_ABBREV: u64 = 4;
 const BLOCKINFO_BLOCK_ID: u64 = 0;
-const MODULE_BLOCK_ID: u64 = 8;
+pub const MODULE_BLOCK_ID: u64 = 8;
 const CONSTANTS_BLOCK_ID: u64 = 11;
 const FUNCTION_BLOCK_ID: u64 = 12;
 const MODULE_CODE_VERSION: u64 = 1;
@@ -861,7 +861,13 @@ impl Bitstream {
     /// Count the module's values: every `MODULE_CODE_FUNCTION` and every
     /// module-level constants-block record except `SETTYPE`. This matches the
     /// DXIL reader's `module_value_count` (`values.len()` at function entry).
-    fn module_value_count(&self) -> u64 {
+    ///
+    /// This is the `inst_num` the first function body's back-relative
+    /// operands are measured against, so it is also the value ID the *next*
+    /// module value receives. A caller declaring a function can use it to
+    /// learn the callee's value ID, which
+    /// [`Bitstream::declare_function`]'s returned record index is **not**.
+    pub fn module_value_count(&self) -> u64 {
         let mut count = 0u64;
         for record in self.records() {
             match record.block_id {
@@ -879,6 +885,40 @@ impl Bitstream {
             }
         }
         count
+    }
+
+    /// The `inst_num` the record at `record_index` is decoded against: the
+    /// number of values defined before it. `module_version >= 1` resolves a
+    /// back-relative operand in that record as `value_id = inst_num - raw`.
+    ///
+    /// Counting starts at [`Bitstream::module_value_count`] and advances with
+    /// the same per-record model the renumbering pass uses, so a caller can
+    /// compute a correct `raw` for a record it is about to insert before
+    /// `record_index` without re-deriving the model.
+    pub fn inst_num_at(&self, record_index: usize) -> Option<u64> {
+        let mut next_value = self.module_value_count();
+        let mut in_function = false;
+        for (index, record) in self.records.iter().enumerate() {
+            if index == record_index {
+                return Some(next_value);
+            }
+            match record.block_id {
+                Some(FUNCTION_BLOCK_ID) => {
+                    in_function = true;
+                    // DECLAREBLOCKS defines no value; the other instruction
+                    // codes follow `function_record_value_count`.
+                    next_value += u64::from(function_record_value_count(record));
+                }
+                // A function-level CONSTANTS_BLOCK is a *nested* block, so its
+                // records carry block id 11 and describe function-local
+                // constants. They define values too.
+                Some(CONSTANTS_BLOCK_ID) if in_function => {
+                    next_value += u64::from(function_record_value_count(record));
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn record_target(record: &BitstreamRecord) -> RecordTarget {
@@ -3167,5 +3207,69 @@ mod tests {
         let byte = length_span.start_bit / 8;
         bytes[byte] ^= 0x01;
         assert!(Bitstream::parse(&bytes).is_err());
+    }
+}
+
+#[cfg(test)]
+mod zz_mvc {
+    use super::*;
+    #[test]
+    fn probe_module_value_count() {
+        let fx = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
+        let s = Bitstream::parse(fx).unwrap();
+        println!("MVC={} (expect 16)", s.module_value_count());
+    }
+}
+
+#[cfg(test)]
+mod tests_inst_num {
+    use super::*;
+
+    const DXC_ATOMIC64: &[u8] = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
+
+    #[test]
+    fn module_value_count_matches_the_readers_first_inst_num() {
+        // 6 FUNCTION declarations + 11 module-level constants records that are
+        // not SETTYPE. The reader's `next_value` at the first function body is
+        // the same number, which is why it is the base for a back-relative
+        // reference in the function body.
+        let stream = Bitstream::parse(DXC_ATOMIC64).expect("parse");
+        assert_eq!(stream.module_value_count(), 17);
+    }
+
+    #[test]
+    fn inst_num_at_the_first_call_matches_the_reader() {
+        // The reader decodes the module's first `INST_CALL` at `next_value`
+        // 35 and the last at 54 (measured with an instrumented reader). The
+        // writer's own value model must agree, or a computed `raw` would name
+        // the wrong value.
+        let stream = Bitstream::parse(DXC_ATOMIC64).expect("parse");
+        let calls: Vec<usize> = stream
+            .records()
+            .enumerate()
+            .filter(|(_, record)| record.block_id == Some(12) && record.code == 34)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(calls.len(), 8, "fixture has eight INST_CALLs");
+        assert_eq!(stream.inst_num_at(calls[0]), Some(35));
+        assert_eq!(stream.inst_num_at(calls[7]), Some(54));
+    }
+
+    #[test]
+    fn a_second_function_declaration_is_refused() {
+        // Measured limit: the appended FUNCTION raises every later operand by
+        // one, and the second declaration needs a VBR field one chunk wider
+        // than the fixture uses. The writer refuses rather than re-encoding.
+        // This is why `emit_lock_sequence` cannot declare all three intrinsics
+        // yet; it is pinned here so the limit cannot silently change.
+        let mut stream = Bitstream::parse(DXC_ATOMIC64).expect("parse");
+        stream
+            .declare_function("dx.op.barrier", 1, 0)
+            .expect("first declaration succeeds");
+        let second = stream.declare_function("dx.op.barrier", 1, 0);
+        assert!(
+            matches!(second, Err(BitstreamError::NotRewritable(_))),
+            "the second declaration must be refused, got {second:?}"
+        );
     }
 }
