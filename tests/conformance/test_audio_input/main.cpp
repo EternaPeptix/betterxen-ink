@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <unknwn.h>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -132,11 +133,27 @@ int main() {
     }
     const uint64_t log_start = log_file_size(dispatcher_log_path);
 
+    // IAcpHal is not a COM interface (authorized GDK documentation): slots Connect(numCommands,
+    // numMessages), Disconnect(), SubmitCommand(command, id, audioFrame, data, notification),
+    // PopMessage(message), GetNumMessages() and Release(). BetterXen has no ACP: commands are
+    // accepted and no message arrives.
     void* object = nullptr;
     CHECK(AcpHalCreate(&object) == S_OK && object);
-    auto* hal = static_cast<IUnknown*>(object);
-    CHECK(hal->QueryInterface(IID_IUnknown, &object) == S_OK && object == hal);
-    CHECK(hal->Release() == 1);
+    void* hal = object;
+    const void* const* acp = *static_cast<const void* const* const*>(hal);
+    using ConnectFn = HRESULT(WINAPI*)(void*, uint32_t, uint32_t);
+    using DisconnectFn = HRESULT(WINAPI*)(void*);
+    using SubmitFn = HRESULT(WINAPI*)(void*, uint32_t, uint64_t, uint32_t, const void*, uint32_t);
+    using PopFn = bool(WINAPI*)(void*, void*);
+    using CountFn = uint32_t(WINAPI*)(void*);
+    using ReleaseFn = void(WINAPI*)(void*);
+    CHECK(reinterpret_cast<SubmitFn>(acp[2])(hal, 2, 1, 0, nullptr, 0) == E_UNEXPECTED);   // before Connect
+    CHECK(reinterpret_cast<ConnectFn>(acp[0])(hal, 0x1000, 0x1000) == S_OK);
+    CHECK(FAILED(reinterpret_cast<ConnectFn>(acp[0])(hal, 0x1000, 0x1000)));
+    CHECK(reinterpret_cast<SubmitFn>(acp[2])(hal, 2, 1, 0, nullptr, 0) == S_OK);
+    unsigned char message[64]{};
+    CHECK(!reinterpret_cast<PopFn>(acp[3])(hal, message) && reinterpret_cast<CountFn>(acp[4])(hal) == 0);
+    CHECK(reinterpret_cast<DisconnectFn>(acp[1])(hal) == S_OK);
     void *va = nullptr, *second = nullptr;
     uint32_t base = 0, other = 0;
     CHECK(ApuAlloc(&va, &base, 64, 64) == E_OUTOFMEMORY && !va && !base);
@@ -165,20 +182,42 @@ int main() {
     CHECK(ApuFree(tail) == E_INVALIDARG);
     CHECK(ApuFree(va) == S_OK && !ApuMapApuAddress(base) && !ApuMapVirtualAddress(va));
     CHECK(ApuFree(va) == E_INVALIDARG && ApuMapApuAddress(other) == second);
-    CHECK(ApuFree(second) == S_OK && hal->Release() == 0);
+    CHECK(ApuFree(second) == S_OK);
+    reinterpret_cast<ReleaseFn>(acp[5])(hal);
 
-    // AcpHal shape-context stubs: NDA-gated contract, so BetterXen returns
-    // E_NOTIMPL and logs the symbol. Null and sentinel pointers must not crash.
-    CHECK(AcpHalAllocateShapeContexts(nullptr) == E_NOTIMPL);
-    CHECK(AcpHalAllocateShapeContexts(reinterpret_cast<void*>(uintptr_t{0xDEADBEEF})) == E_NOTIMPL);
-    CHECK(AcpHalReleaseShapeContexts() == E_NOTIMPL);
-    CHECK(AcpHalReleaseShapeContexts() == E_NOTIMPL);
+    // AcpHalAllocateShapeContexts(SHAPE_CONTEXTS*) (authorized GDK documentation): six counts in
+    // (SRC, EQ/Comp, Filt/Vol, DMA, XMA, PCM), six CPU pointers and six APU addresses out, the
+    // arrays from the APU heap (XMA elements are 64 bytes). A second allocation without a release
+    // fails with ACP_E_ALREADY_ALLOCATED (0x8AC80001).
+    struct ShapeContexts {
+        uint32_t counts[6];
+        void* arrays[6];
+        uint32_t apu[6];
+    };
+    static_assert(sizeof(ShapeContexts) == 96 && offsetof(ShapeContexts, arrays) == 24 &&
+                      offsetof(ShapeContexts, apu) == 72,
+                  "SHAPE_CONTEXTS layout");
+    constexpr HRESULT kAlreadyAllocated = static_cast<HRESULT>(0x8AC80001);
+    CHECK(AcpHalAllocateShapeContexts(nullptr) == E_INVALIDARG);
+    CHECK(AcpHalReleaseShapeContexts() == S_OK);   // nothing allocated
+    ShapeContexts shape{};
+    shape.counts[4] = 2;   // two XMA contexts: 128 bytes, the whole 64 + 64 heap
+    CHECK(AcpHalAllocateShapeContexts(&shape) == S_OK);
+    CHECK(shape.arrays[4] && shape.apu[4] && ApuMapApuAddress(shape.apu[4]) == shape.arrays[4]);
+    CHECK(!shape.arrays[0] && !shape.arrays[5] && !shape.apu[0]);
+    CHECK(static_cast<const unsigned char*>(shape.arrays[4])[127] == 0);   // zero-filled
+    ShapeContexts again{};
+    again.counts[4] = 1;
+    CHECK(AcpHalAllocateShapeContexts(&again) == kAlreadyAllocated);
+    CHECK(AcpHalReleaseShapeContexts() == S_OK && !ApuMapApuAddress(shape.apu[4]));
+    CHECK(AcpHalAllocateShapeContexts(&again) == S_OK && again.arrays[4]);
+    CHECK(AcpHalReleaseShapeContexts() == S_OK);
 
     char log_path[MAX_PATH];
     DWORD log_len = GetEnvironmentVariableA("BX_LOG_FILE", log_path, sizeof(log_path));
     if (log_len > 0 && log_len < sizeof(log_path)) {
-        CHECK(file_contains(log_path, log_start, "\"event\":\"unimpl_api\"", "AcpHal.dll!AcpHalAllocateShapeContexts"));
-        CHECK(file_contains(log_path, log_start, "\"event\":\"unimpl_api\"", "AcpHal.dll!AcpHalReleaseShapeContexts"));
+        CHECK(file_contains(log_path, log_start, "\"event\":\"shape_contexts_allocated\"", "xma=2"));
+        CHECK(file_contains(log_path, log_start, "\"event\":\"connect\"", "commands=4096"));
     } else {
         // Unreachable under `bx-cli run --log`. A SKIP that still exits 0 would
         // contradict the exit-77 protocol, so a missing log is a failure.
