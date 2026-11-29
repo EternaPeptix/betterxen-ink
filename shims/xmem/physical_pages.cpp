@@ -54,7 +54,12 @@ ULONG_PTR next_tag = 1;
 
 // XMemAllocatePhysicalPages flags (authorized GDK documentation): 2 MB clusters, and the four
 // memory-bandwidth values, which only the Series X Advanced memory mode uses.
+// XMEM_2MB_CLUSTERS is MEM_2MB_PAGES; MEM_64K_PAGES is MEM_2MB_PAGES | MEM_PHYSICAL (authorized GDK
+// headers). Public samples pass MEM_64K_PAGES for 64 KB pages, so both bits together mean 64 KB
+// pages, and the 2 MB bit alone means 2 MB clusters.
 constexpr uint64_t xmem_2mb_clusters = 0x20000000;
+constexpr uint64_t mem_physical = 0x00400000;
+constexpr uint64_t mem_64k_pages = xmem_2mb_clusters | mem_physical;
 constexpr uint64_t xmem_bandwidth_bits = 0x380;
 
 struct Lock {
@@ -423,6 +428,7 @@ PVOID reserve_mappable(PVOID address, SIZE_T size, SIZE_T page, DWORD protect, b
 // PageArray), in 64 KB pages. XMEM_2MB_CLUSTERS is not implemented.
 extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_pages,
                                                PULONG_PTR page_array) {
+    if ((flags & mem_64k_pages) == mem_64k_pages) flags &= ~mem_64k_pages;   // 64 KB pages: the default
     if ((flags & ~(xmem_2mb_clusters | xmem_bandwidth_bits)) != 0 || !num_pages || !page_array
         || !valid_span(nullptr, *num_pages, small_page)) {
         SetLastError(ERROR_INVALID_PARAMETER);

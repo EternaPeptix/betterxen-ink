@@ -189,6 +189,22 @@ bool check_physical_pages() {
     CHECK(XMemFreePhysicalPages(2, part_pages));
     CHECK(state_of(part) == MEM_RESERVE);
 
+    // The public samples' shape: physical pages allocated with MEM_64K_PAGES (MEM_2MB_PAGES |
+    // MEM_PHYSICAL, so it is not XMEM_2MB_CLUSTERS) mapped into a mappable reservation made with
+    // PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_GRAPHICS_READWRITE (0x2404).
+    auto* sample = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, kPage, MEM_RESERVE | kMem64KPages, kXMemMappable,
+                                                       PAGE_READWRITE | PAGE_WRITECOMBINE | kPageGraphicsReadWrite));
+    CHECK(sample != nullptr);
+    ULONG_PTR one_64k = 1;
+    ULONG_PTR page_64k[1]{};
+    CHECK(XMemAllocatePhysicalPages(kMem64KPages, &one_64k, page_64k) && page_64k[0]);
+    CHECK(sample && XMemMapPhysicalPages(sample, 1, page_64k) == sample);
+    if (sample) {
+        sample[kPage - 1] = 0x5d;
+        CHECK(sample[kPage - 1] == 0x5d && state_of(sample) == MEM_COMMIT);
+    }
+    CHECK(XMemFreePhysicalPages(1, page_64k));
+
     // BetterXen extension: a NULL address picks a span; unmapping it frees it.
     auto* picked = static_cast<BYTE*>(XMemMapPhysicalPages(nullptr, 1, page));
     CHECK(picked && reinterpret_cast<uintptr_t>(picked) % kPage == 0);
