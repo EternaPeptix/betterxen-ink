@@ -69,6 +69,11 @@ bool check_physical_pages() {
     CHECK(XMemAllocatePhysicalPages(kXMemGpuOptimalBandwidthRequired, &count, pages));
     CHECK(count == 4 && pages[0] && pages[1] && pages[2] && pages[3]);
     CHECK(pages[0] != pages[1] && pages[1] != pages[2] && pages[2] != pages[3]);
+    // Page numbers count 4 KiB frames, so a 64 KiB page's number is a multiple of 16 (target-build
+    // observation: callers keep number >> 4 and rebuild it with << 4). Distinct pages must stay
+    // distinct after that shift: consecutive numbers collapsed 16 pages into one.
+    for (int i = 0; i < 4; ++i) CHECK(pages[i] % 16 == 0 && ((pages[i] >> 4) << 4) == pages[i]);
+    CHECK((pages[0] >> 4) != (pages[1] >> 4) && (pages[1] >> 4) != (pages[2] >> 4) && (pages[2] >> 4) != (pages[3] >> 4));
     bx_xmem_get_internal_stats(&stats);
     CHECK(stats.allocated_physical_bytes == 4 * kPage);
     bx_xmem_stats_t ws_stats{};

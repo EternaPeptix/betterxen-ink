@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <new>
 
@@ -15,27 +16,47 @@ struct PageBlock;
 
 struct Page {
     PageBlock* block;
-    HANDLE section;
+    bool allocated;
     bool releasing;
 };
 
+// One XMemAllocatePhysicalPages call: a single pagefile-backed section holding all its pages,
+// page i at offset i * 64 KB. One section per call, not per page, keeps a title that asks for
+// gigabytes at once (about 100,000 pages) within the host's open-file limit. A freed page stays
+// backed by the section until every page of its block is freed.
 struct PageBlock {
     ULONG_PTR first_tag;
     SIZE_T count;
     SIZE_T size;
     SIZE_T live;
+    HANDLE section;
     Page* entries;
     PageBlock* next;
 };
 
+ULONG64 page_offset(const Page* page) {
+    return static_cast<ULONG64>(page - page->block->entries) * small_page;
+}
+
+// A run of `pages` consecutive pages of one block (offsets page..page+pages-1), mapped as one view
+// at `address`. A title maps its page pool in long runs; one view per run keeps the number of
+// placeholder splits and MapViewOfFile3 calls (each a Wine server round trip) proportional to the
+// runs, not the pages. Unmapping part of a run unmaps the view and maps the remaining sub-runs again.
 struct View {
     Page* page;
+    SIZE_T pages;
     BYTE* address;
     View* next;
     // Mapped into an XMEM_MAPPABLE reservation: unmapping restores the placeholder so the
     // range stays reserved and can be mapped again.
     bool preserve;
 };
+
+uintptr_t view_begin(const View* view) { return reinterpret_cast<uintptr_t>(view->address); }
+uintptr_t view_end(const View* view) { return view_begin(view) + view->pages * small_page; }
+bool follows(const Page* before, const Page* after) {
+    return after->block == before->block && after == before + 1;
+}
 
 // An XMemVirtualAlloc(MEM_RESERVE, XMEM_MAPPABLE) range, held as a placeholder.
 struct Reservation {
@@ -50,7 +71,16 @@ SRWLOCK memory_lock = SRWLOCK_INIT;
 PageBlock* blocks = nullptr;
 View* views = nullptr;
 Reservation* reservations = nullptr;
-ULONG_PTR next_tag = 1;
+// Page tags are physical page numbers, which count 4 KiB frames: a 64 KiB page's number is a
+// multiple of 16. Titles rely on that: the target build keeps a page as the 21-bit `number >> 4`
+// and rebuilds it with `<< 4`, so consecutive numbers per 64 KiB page made sixteen pages collapse
+// into one. Each allocation also starts on a kTagAlignment boundary, so a title rounding its first
+// number down to a large page stays inside it; 0 stays unused, and every number fits the 25 bits
+// (21 + 4) the title keeps.
+constexpr ULONG_PTR kFramesPerPage = small_page / 4096;   // 16
+constexpr ULONG_PTR kTagAlignment = 0x1000;              // 256 pages = 16 MB, in frames
+constexpr ULONG_PTR kTagLimit = ULONG_PTR{1} << 25;
+ULONG_PTR next_tag = kTagAlignment;
 
 // XMemAllocatePhysicalPages flags (authorized GDK documentation): 2 MB clusters, and the four
 // memory-bandwidth values, which only the Series X Advanced memory mode uses.
@@ -100,22 +130,21 @@ Reservation* find_reservation(uintptr_t begin, uintptr_t end) {
 
 Page* find_page(ULONG_PTR tag) {
     for (PageBlock* block = blocks; block; block = block->next) {
-        if (tag >= block->first_tag && tag - block->first_tag < block->count) {
-            Page* page = &block->entries[tag - block->first_tag];
-            return page->section ? page : nullptr;
+        if (tag >= block->first_tag && (tag - block->first_tag) % kFramesPerPage == 0 &&
+            (tag - block->first_tag) / kFramesPerPage < block->count) {
+            Page* page = &block->entries[(tag - block->first_tag) / kFramesPerPage];
+            return page->allocated ? page : nullptr;
         }
     }
     return nullptr;
 }
 
 ULONG_PTR page_tag(const Page* page) {
-    return page->block->first_tag + (page - page->block->entries);
+    return page->block->first_tag + static_cast<ULONG_PTR>(page - page->block->entries) * kFramesPerPage;
 }
 
 void delete_block(PageBlock* block) {
-    for (SIZE_T i = 0; i < block->count; ++i) {
-        if (block->entries[i].section) CloseHandle(block->entries[i].section);
-    }
+    if (block->section) CloseHandle(block->section);
     delete[] block->entries;
     delete block;
 }
@@ -159,9 +188,8 @@ PVOID unmap_span(BYTE* base, SIZE_T count, SIZE_T size) {
 
     SIZE_T matched = 0;
     for (const View* view = views; view; view = view->next) {
-        const auto address = reinterpret_cast<uintptr_t>(view->address);
-        if (address >= begin && address < end && view->page->block->size == size) {
-            ++matched;
+        if (view_begin(view) >= begin && view_end(view) <= end && view->page->block->size == size) {
+            matched += view->pages;
         }
     }
     if (matched != count) {
@@ -171,8 +199,7 @@ PVOID unmap_span(BYTE* base, SIZE_T count, SIZE_T size) {
 
     for (View** link = &views; *link;) {
         View* view = *link;
-        const auto address = reinterpret_cast<uintptr_t>(view->address);
-        if (address >= begin && address < end && view->page->block->size == size) {
+        if (view_begin(view) >= begin && view_end(view) <= end && view->page->block->size == size) {
             if (!remove_view(link)) return nullptr;
         } else {
             link = &view->next;
@@ -192,7 +219,7 @@ bool build_views(const ULONG_PTR* tags, SIZE_T count, bool preserve, View** out)
             SetLastError(ERROR_INVALID_PARAMETER);
             return false;
         }
-        auto* view = new (std::nothrow) View{page, nullptr, nullptr, preserve};
+        auto* view = new (std::nothrow) View{page, 1, nullptr, nullptr, preserve};
         if (!view) {
             destroy_views(first);
             SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -205,32 +232,6 @@ bool build_views(const ULONG_PTR* tags, SIZE_T count, bool preserve, View** out)
     return true;
 }
 
-// Removes every view that starts in [begin, end). Views in a reservation keep its placeholder.
-bool unmap_range(uintptr_t begin, uintptr_t end) {
-    for (View** link = &views; *link;) {
-        const auto address = reinterpret_cast<uintptr_t>((*link)->address);
-        if (address >= begin && address < end) {
-            if (!remove_view(link)) return false;
-        } else {
-            link = &(*link)->next;
-        }
-    }
-    return true;
-}
-
-// Maps `view`'s page at `address` inside a reservation: splits the 64 KB slot out of the
-// placeholder (a slot that is already its own placeholder needs no split) and replaces it.
-bool map_into_placeholder(View* view, BYTE* address, DWORD protect) {
-    const PlaceholderApi& api = placeholder_api();
-    VirtualFree(address, small_page, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-    if (!api.replace(view->page->section, GetCurrentProcess(), address, 0, small_page,
-                     MEM_REPLACE_PLACEHOLDER, protect, nullptr, 0)) {
-        return false;
-    }
-    view->address = address;
-    return true;
-}
-
 void publish(View* pending) {
     while (pending) {
         View* next = pending->next;
@@ -238,6 +239,146 @@ void publish(View* pending) {
         views = pending;
         pending = next;
     }
+}
+
+// Maps the run [first, first + pages) at `address` inside a reservation. The range may cover one
+// placeholder or several (left by earlier mappings); each placeholder piece inside it is split out
+// where it extends past the range and replaced with one view, so a range inside one placeholder
+// becomes one view. Returns the unlinked chain of views (through `next`) and its tail in *tail,
+// or nullptr with the error set and nothing mapped.
+View* map_run(Page* first, SIZE_T pages, BYTE* address, DWORD protect, View** tail = nullptr) {
+    const PlaceholderApi& api = placeholder_api();
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(address);
+    const uintptr_t end = begin + pages * small_page;
+    View* head = nullptr;
+    View** link = &head;
+    View* last = nullptr;
+    for (uintptr_t at = begin; at < end;) {
+        MEMORY_BASIC_INFORMATION region{};
+        uintptr_t piece_end = end;
+        if (VirtualQuery(reinterpret_cast<void*>(at), &region, sizeof(region)) && region.State == MEM_RESERVE) {
+            const uintptr_t region_end = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+            if (region_end < piece_end) piece_end = region_end;
+        }
+        const SIZE_T piece_pages = (piece_end - at) / small_page;
+        Page* piece_first = first + (at - begin) / small_page;
+        auto* view = new (std::nothrow) View{piece_first, piece_pages, reinterpret_cast<BYTE*>(at), nullptr, true};
+        if (!view) SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        if (view) VirtualFree(reinterpret_cast<void*>(at), piece_end - at, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+        if (!view || !api.replace(first->block->section, GetCurrentProcess(), reinterpret_cast<void*>(at),
+                                  page_offset(piece_first), piece_end - at, MEM_REPLACE_PLACEHOLDER, protect,
+                                  nullptr, 0)) {
+            const DWORD error = GetLastError();
+            delete view;
+            while (head) {
+                View* next = head->next;
+                api.unmap(GetCurrentProcess(), head->address, MEM_PRESERVE_PLACEHOLDER);
+                delete head;
+                head = next;
+            }
+            SetLastError(error);
+            return nullptr;
+        }
+        *link = view;
+        link = &view->next;
+        last = view;
+        at = piece_end;
+    }
+    if (tail) *tail = last;
+    return head;
+}
+
+// The protection of the reservation holding `view` (the view was mapped with it).
+DWORD view_protect(const View* view) {
+    const Reservation* r = find_reservation(view_begin(view), view_end(view));
+    return r ? r->protect : PAGE_READWRITE;
+}
+
+// Unmaps the pages of *link for which removed(page, page_address) is true. A view losing every
+// page is removed; one losing some (only in a reservation) is unmapped and its remaining sub-runs
+// are mapped again in its place. On return *link is the first view after the ones handled.
+template <class Removed>
+bool drop_pages(View**& link, Removed removed) {
+    View* view = *link;
+    SIZE_T gone = 0;
+    for (SIZE_T i = 0; i < view->pages; ++i) gone += removed(view->page + i, view_begin(view) + i * small_page);
+    if (gone == 0) {
+        link = &view->next;
+        return true;
+    }
+    if (gone == view->pages) return remove_view(link);
+    if (!view->preserve) {   // a span mapped without a reservation is unmapped as a whole
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const DWORD protect = view_protect(view);
+    Page* first = view->page;
+    const SIZE_T pages = view->pages;
+    BYTE* address = view->address;
+    if (!remove_view(link)) return false;
+    for (SIZE_T i = 0; i < pages;) {
+        if (removed(first + i, reinterpret_cast<uintptr_t>(address) + i * small_page)) {
+            ++i;
+            continue;
+        }
+        SIZE_T j = i + 1;
+        while (j < pages && !removed(first + j, reinterpret_cast<uintptr_t>(address) + j * small_page)) ++j;
+        View* kept_tail = nullptr;
+        View* kept = map_run(first + i, j - i, address + i * small_page, protect, &kept_tail);
+        if (!kept) {
+            char detail[128];
+            std::snprintf(detail, sizeof(detail), "remapping %llu kept pages after a partial unmap failed error=%lu",
+                          static_cast<unsigned long long>(j - i), static_cast<unsigned long>(GetLastError()));
+            bx_log_emit(BX_LOG_ERROR, "xmem", "physical_remap_failed", detail);
+            return false;
+        }
+        kept_tail->next = *link;
+        *link = kept;
+        link = &kept_tail->next;
+        i = j;
+    }
+    return true;
+}
+
+// Unmaps every mapped page in [begin, end). Views in a reservation keep its placeholder.
+bool unmap_range(uintptr_t begin, uintptr_t end) {
+    for (View** link = &views; *link;) {
+        View* view = *link;
+        if (view_end(view) <= begin || view_begin(view) >= end) {
+            link = &view->next;
+            continue;
+        }
+        if (!drop_pages(link, [&](const Page*, uintptr_t at) { return at >= begin && at < end; })) return false;
+    }
+    return true;
+}
+
+// Maps `count` pages (any order, duplicates allowed) at consecutive slots from `address`, one view
+// per run of consecutive pages of one block. On failure nothing stays mapped and the error is set.
+bool map_pages(Page* const* pages, SIZE_T count, BYTE* address, DWORD protect) {
+    View* done = nullptr;
+    for (SIZE_T i = 0; i < count;) {
+        SIZE_T j = i + 1;
+        while (j < count && follows(pages[j - 1], pages[j])) ++j;
+        View* view_tail = nullptr;
+        View* view = map_run(pages[i], j - i, address + i * small_page, protect, &view_tail);
+        if (!view) {
+            const DWORD error = GetLastError();
+            while (done) {
+                View* next = done->next;
+                placeholder_api().unmap(GetCurrentProcess(), done->address, MEM_PRESERVE_PLACEHOLDER);
+                delete done;
+                done = next;
+            }
+            SetLastError(error);
+            return false;
+        }
+        view_tail->next = done;
+        done = view;
+        i = j;
+    }
+    publish(done);
+    return true;
 }
 
 // XMemMapPhysicalPages into an XMEM_MAPPABLE reservation. Pages already mapped in the range are
@@ -249,27 +390,37 @@ PVOID map_reserved(Reservation* reservation, BYTE* base, SIZE_T count, const ULO
         return nullptr;
     }
     const auto begin = reinterpret_cast<uintptr_t>(base);
-    View* pending = nullptr;
-    if (tags && !build_views(tags, count, true, &pending)) return nullptr;
+    Page** pages = nullptr;
+    if (tags) {
+        pages = new (std::nothrow) Page*[count];
+        if (!pages) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        for (SIZE_T i = 0; i < count; ++i) {
+            pages[i] = find_page(tags[i]);
+            if (!pages[i]) {
+                delete[] pages;
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return nullptr;
+            }
+        }
+    }
     if (!unmap_range(begin, begin + count * small_page)) {
         const DWORD error = GetLastError();
-        destroy_views(pending);
+        delete[] pages;
         SetLastError(error);
         return nullptr;
     }
-    BYTE* cursor = base;
-    for (View* view = pending; view; view = view->next, cursor += small_page) {
-        if (!map_into_placeholder(view, cursor, reservation->protect)) {
-            const DWORD error = GetLastError();
-            for (View* done = pending; done != view; done = done->next) {
-                placeholder_api().unmap(GetCurrentProcess(), done->address, MEM_PRESERVE_PLACEHOLDER);
-            }
-            destroy_views(pending);
+    if (pages) {
+        const bool mapped = map_pages(pages, count, base, reservation->protect);
+        const DWORD error = GetLastError();
+        delete[] pages;
+        if (!mapped) {
             SetLastError(error);
             return nullptr;
         }
     }
-    publish(pending);
     return base;
 }
 
@@ -300,7 +451,7 @@ PVOID map_unreserved(SIZE_T count, const ULONG_PTR* tags) {
     for (; view; view = view->next, cursor += small_page, --remaining) {
         const bool split = remaining > 1;
         if (split && !VirtualFree(cursor, small_page, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) break;
-        if (!api.replace(view->page->section, GetCurrentProcess(), cursor, 0, small_page,
+        if (!api.replace(view->page->block->section, GetCurrentProcess(), cursor, page_offset(view->page), small_page,
                          MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
             const DWORD error = GetLastError();
             if (split) VirtualFree(cursor + small_page, 0, MEM_RELEASE);
@@ -424,6 +575,27 @@ PVOID reserve_mappable(PVOID address, SIZE_T size, SIZE_T page, DWORD protect, b
 
 } // namespace bx_xmem
 
+// Diagnostics (off unless BX_XMEM_TRACE=1): one line per map call (address, count, first and last
+// tag; Scatter: first and last slot too), up to 4000 calls.
+bool xmem_trace_on() {
+    static const bool on = [] {
+        char v[4];
+        const DWORD n = GetEnvironmentVariableA("BX_XMEM_TRACE", v, sizeof(v));
+        return n > 0 && n < sizeof(v) && v[0] == '1';
+    }();
+    return on;
+}
+void trace_map(const char* kind, const void* first_address, const void* last_address, ULONG_PTR count,
+               const ULONG_PTR* tags) {
+    static LONG traced = 0;
+    if (!xmem_trace_on() || InterlockedIncrement(&traced) > 4000) return;
+    char detail[200];
+    std::snprintf(detail, sizeof(detail), "%s va=%p..%p count=%llu tags=%llx..%llx", kind, first_address, last_address,
+                  static_cast<unsigned long long>(count), tags ? static_cast<unsigned long long>(tags[0]) : 0ull,
+                  tags ? static_cast<unsigned long long>(tags[count - 1]) : 0ull);
+    bx_log_emit(BX_LOG_INFO, "xmem", "map_trace", detail);
+}
+
 // Authorized GDK documentation: XMemAllocatePhysicalPages(XMemFlags, NumberOfPages,
 // PageArray), in 64 KB pages. XMEM_2MB_CLUSTERS is not implemented.
 extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_pages,
@@ -443,7 +615,7 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
 
     Lock lock;
     const SIZE_T count = *num_pages;
-    if (count > std::numeric_limits<ULONG_PTR>::max() - next_tag
+    if (count > (kTagLimit - next_tag) / kFramesPerPage
         || count > std::numeric_limits<SIZE_T>::max() / sizeof(Page)
         || count > std::numeric_limits<uint64_t>::max() / size) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -451,6 +623,10 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
     }
     const uint64_t total_bytes = static_cast<uint64_t>(count) * size;
     if (!bx_xmem::try_reserve_physical(total_bytes)) {
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "XMemAllocatePhysicalPages flags=0x%llx pages=%llu exceeds the physical budget",
+                      static_cast<unsigned long long>(flags), static_cast<unsigned long long>(count));
+        bx_log_emit(BX_LOG_WARN, "xmem", "physical_budget_exceeded", detail);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
@@ -461,36 +637,54 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    auto* block = new (std::nothrow) PageBlock{next_tag, count, size, count, entries, blocks};
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                              static_cast<DWORD>(total_bytes >> 32),
+                                              static_cast<DWORD>(total_bytes & 0xFFFFFFFFu), nullptr);
+    if (!section) {
+        const DWORD error = GetLastError();
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "CreateFileMappingW for %llu pages failed error=%lu",
+                      static_cast<unsigned long long>(count), static_cast<unsigned long>(error));
+        bx_log_emit(BX_LOG_WARN, "xmem", "physical_pages_failed", detail);
+        delete[] entries;
+        bx_xmem::release_physical(total_bytes);
+        SetLastError(error);
+        return FALSE;
+    }
+    auto* block = new (std::nothrow) PageBlock{next_tag, count, size, count, section, entries, blocks};
     if (!block) {
+        CloseHandle(section);
         delete[] entries;
         bx_xmem::release_physical(total_bytes);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-
-    for (SIZE_T i = 0; i < count; ++i) {
-        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                            0, static_cast<DWORD>(size), nullptr);
-        if (!section) {
-            const DWORD error = GetLastError();
-            delete_block(block);
-            bx_xmem::release_physical(total_bytes);
-            SetLastError(error);
-            return FALSE;
-        }
-        entries[i] = {block, section, false};
-    }
+    for (SIZE_T i = 0; i < count; ++i) entries[i] = {block, true, false};
 
     blocks = block;
-    for (SIZE_T i = 0; i < count; ++i) page_array[i] = next_tag + i;
-    next_tag += count;
+    for (SIZE_T i = 0; i < count; ++i) page_array[i] = next_tag + i * kFramesPerPage;
+    if (xmem_trace_on()) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "allocate flags=0x%llx count=%llu tags=%llx..%llx",
+                      static_cast<unsigned long long>(flags), static_cast<unsigned long long>(count),
+                      static_cast<unsigned long long>(next_tag),
+                      static_cast<unsigned long long>(next_tag + (count - 1) * kFramesPerPage));
+        bx_log_emit(BX_LOG_INFO, "xmem", "alloc_trace", detail);
+    }
+    next_tag += count * kFramesPerPage;
+    next_tag = (next_tag + kTagAlignment - 1) & ~(kTagAlignment - 1);
     return TRUE;
 }
 
 // XMemFreePhysicalPages(NumberOfPages, PageArray). Unknown or duplicate tags in `page_array`
 // fail with ERROR_INVALID_PARAMETER without changing `page_array` or live views.
 extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_array) {
+    if (xmem_trace_on() && page_array && count) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "free count=%llu tags=%llx..%llx", static_cast<unsigned long long>(count),
+                      static_cast<unsigned long long>(page_array[0]), static_cast<unsigned long long>(page_array[count - 1]));
+        bx_log_emit(BX_LOG_INFO, "xmem", "free_trace", detail);
+    }
     if (!page_array || !valid_span(nullptr, count, small_page)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -510,22 +704,17 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
     }
 
     for (View** link = &views; *link;) {
-        if ((*link)->page->releasing) {
-            if (!remove_view(link)) {
-                const DWORD error = GetLastError();
-                for (SIZE_T i = 0; i < count; ++i) find_page(page_array[i])->releasing = false;
-                SetLastError(error);
-                return FALSE;
-            }
-        } else {
-            link = &(*link)->next;
+        if (!drop_pages(link, [](const Page* page, uintptr_t) { return page->releasing; })) {
+            const DWORD error = GetLastError();
+            for (SIZE_T i = 0; i < count; ++i) find_page(page_array[i])->releasing = false;
+            SetLastError(error);
+            return FALSE;
         }
     }
 
     for (SIZE_T i = 0; i < count; ++i) {
         Page* page = find_page(page_array[i]);
-        CloseHandle(page->section);
-        page->section = nullptr;
+        page->allocated = false;
         --page->block->live;
         page_array[i] = 0;
     }
@@ -546,6 +735,7 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
 // XMemVirtualAlloc(MEM_RESERVE | MEM_64K_PAGES, XMEM_MAPPABLE) reservation. A NULL address is a
 // BetterXen extension (see map_unreserved); a span mapped that way is unmapped as a whole.
 extern "C" PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, PULONG_PTR page_array) {
+    if (count) trace_map("map", address, static_cast<BYTE*>(address) + (count - 1) * small_page, count, page_array);
     if (!valid_span(address, count, small_page)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
@@ -572,8 +762,38 @@ extern "C" PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, PUL
 // XMemMapPhysicalPagesScatter(VirtualAddressArray, NumberOfPages, PageArray): parallel arrays of
 // 64 KB slots in XMEM_MAPPABLE reservations and page tags. A NULL `page_array`, or a 0 tag,
 // unmaps the slot. All entries are checked before any is changed.
+static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_array);
+
 extern "C" BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count,
                                                   PULONG_PTR page_array) {
+    const BOOL ok = scatter_impl(addresses, count, page_array);
+    if (!ok) {
+        const DWORD error = GetLastError();
+        static LONG logged = 0;
+        if (InterlockedIncrement(&logged) <= 32) {
+            // The first entry that is not a mappable 64 KB slot or names an unknown page.
+            ULONG_PTR bad = count;
+            for (ULONG_PTR k = 0; addresses && k < count; ++k) {
+                const auto slot = reinterpret_cast<uintptr_t>(addresses[k]);
+                Lock lock;
+                const bool slot_ok = slot % small_page == 0 && find_reservation(slot, slot + small_page);
+                const bool page_ok = !page_array || !page_array[k] || find_page(page_array[k]);
+                if (!slot_ok || !page_ok) { bad = k; break; }
+            }
+            char detail[200];
+            std::snprintf(detail, sizeof(detail), "scatter of %llu slots failed error=%lu; first bad entry %llu: slot %p tag 0x%llx",
+                          static_cast<unsigned long long>(count), static_cast<unsigned long>(error),
+                          static_cast<unsigned long long>(bad), bad < count ? addresses[bad] : nullptr,
+                          bad < count && page_array ? static_cast<unsigned long long>(page_array[bad]) : 0ull);
+            bx_log_emit(BX_LOG_WARN, "xmem", "scatter_failed", detail);
+        }
+        SetLastError(error);
+    }
+    return ok;
+}
+
+static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_array) {
+    if (addresses && count) trace_map("scatter", addresses[0], addresses[count - 1], count, page_array);
     if (!addresses || !count) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -593,21 +813,27 @@ extern "C" BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR c
             return FALSE;
         }
     }
-    for (ULONG_PTR i = 0; i < count; ++i) {
+    // Entries whose slots and pages both advance by one form a run, unmapped and mapped at once.
+    for (ULONG_PTR i = 0; i < count;) {
         auto* slot = static_cast<BYTE*>(addresses[i]);
         const auto begin = reinterpret_cast<uintptr_t>(slot);
-        if (!unmap_range(begin, begin + small_page)) return FALSE;
-        if (!page_array || !page_array[i]) continue;
-        View* view = nullptr;
-        if (!build_views(&page_array[i], 1, true, &view)) return FALSE;
-        if (!map_into_placeholder(view, slot,
-                                  find_reservation(begin, begin + small_page)->protect)) {
-            const DWORD error = GetLastError();
-            destroy_views(view);
-            SetLastError(error);
-            return FALSE;
+        const ULONG_PTR tag = page_array ? page_array[i] : 0;
+        const Reservation* reservation = find_reservation(begin, begin + small_page);
+        ULONG_PTR j = i + 1;
+        while (j < count && reinterpret_cast<uintptr_t>(addresses[j]) == begin + (j - i) * small_page &&
+               find_reservation(begin, begin + (j - i + 1) * small_page) == reservation &&
+               (tag ? page_array[j] == tag + (j - i) * kFramesPerPage && find_page(page_array[j]) &&
+                          follows(find_page(page_array[j - 1]), find_page(page_array[j]))
+                    : !(page_array && page_array[j]))) {
+            ++j;
         }
-        publish(view);
+        if (!unmap_range(begin, begin + (j - i) * small_page)) return FALSE;
+        if (tag) {
+            View* view = map_run(find_page(tag), j - i, slot, reservation->protect);
+            if (!view) return FALSE;
+            publish(view);
+        }
+        i = j;
     }
     return TRUE;
 }
@@ -617,15 +843,17 @@ extern "C" int bx_xmem_query_region(uint64_t va, bx_xmem_region_info_t* out_info
 
     Lock lock;
     for (const View* view = views; view; view = view->next) {
-        const auto base = reinterpret_cast<uintptr_t>(view->address);
-        const SIZE_T size = view->page->block->size;
-        if (va >= base && va - base < size) {
+        if (va >= view_begin(view) && va < view_end(view)) {
+            // Reported per 64 KB page, as when every page had its own view.
+            const SIZE_T index = (va - view_begin(view)) / small_page;
+            const uintptr_t base = view_begin(view) + index * small_page;
+            const SIZE_T size = view->page->block->size;
             MEMORY_BASIC_INFORMATION region{};
-            if (!VirtualQuery(view->address, &region, sizeof(region))
+            if (!VirtualQuery(reinterpret_cast<void*>(base), &region, sizeof(region))
                 || region.AllocationBase != view->address || region.Type != MEM_MAPPED) {
                 return 0;
             }
-            *out_info = {base, size, size, region.Protect, region.Type, page_tag(view->page)};
+            *out_info = {base, size, size, region.Protect, region.Type, page_tag(view->page + index)};
             return 1;
         }
     }
