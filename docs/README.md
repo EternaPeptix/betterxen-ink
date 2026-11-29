@@ -20,6 +20,7 @@
 ## Research, Testing & Licensing
 
 - [Hybrid Workloads & Measurement Protocol](testing/hybrid-workloads.md) — Original Windows workloads, receipt fields, timing conventions, and negative controls.
+- [M3 Acceptance Runner](testing/m3-acceptance.md) — One command that runs the whole M3 exit-gate fixture set on a CrossOver host and writes a receipt, with exit 2 for UNAVAILABLE.
 - [D3D12 Multi-Queue Conformance](testing/d3d12-multiqueue.md) — COPY → COMPUTE → DIRECT fence ordering, byte-exact readback, and missing-wait control.
 - [CrossOver Licensing & Redistribution Boundaries](research/crossover-licensing.md) — Per-component license review for CrossOver, Wine, DXMT, DXVK, VKD3D-Proton, MoltenVK, D3DMetal, and Rosetta 2.
 - [Upstream Research Registry](research/upstream-registry.md) & [Component Reuse Matrix](research/component-reuse-matrix.md) — Public upstream evaluation and provenance screening.
