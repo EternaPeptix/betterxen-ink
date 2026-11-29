@@ -356,6 +356,36 @@ int check_gdeflate(Factory* factory) {
     std::memset(unchanged, 0x3C, sizeof(unchanged));
     CHECK(bytes_match(bad_out, unchanged, 64, "gdeflate-bad"));
     CHECK(bad_queue->Close() == S_OK);
+
+    // A stream whose header claims a full 64 KiB tile while its only page
+    // decodes to 64 bytes must be refused. libdeflate's decompress_ex accepts
+    // a page that decodes short and reports no per-page length, so without the
+    // explicit check the destination would be left 65472 bytes untouched and
+    // the caller would see success.
+    unsigned char short_stream[sizeof(kStoredPage)];
+    std::memcpy(short_stream, kStoredPage, sizeof(short_stream));
+    short_stream[4] = 0x01;  // tileSizeIdx = 1
+    short_stream[5] = 0x00;  // lastTileSize = 0 -> header implies a full 64 KiB tile
+    short_stream[6] = 0x00;
+    short_stream[7] = 0x00;
+    std::array<unsigned char, 65536> short_out{};
+    std::memset(short_out.data(), 0x3C, short_out.size());
+    Com<Status> short_status;
+    CHECK(factory->CreateStatusArray(1, status_iid, short_status.out()) == S_OK);
+    Com<Queue> short_queue;
+    CHECK(factory->CreateQueue(4, queue_iid, short_queue.out()) == S_OK);
+    Event short_event;
+    CHECK(short_event.handle);
+    Request short_req{nullptr, 0, short_stream, short_out.data(), sizeof(short_stream),
+                      compression_gdeflate};
+    short_req.uncompressed_size = short_out.size();
+    CHECK(short_queue->EnqueueRequest(&short_req) == S_OK);
+    CHECK(short_queue->EnqueueStatus(short_status.value, 0) == S_OK);
+    CHECK(short_queue->EnqueueSetEvent(short_event.handle) == S_OK);
+    CHECK(short_queue->Submit() == S_OK);
+    CHECK(WaitForSingleObject(short_event.handle, 5000) == WAIT_OBJECT_0);
+    CHECK(short_status->GetResult(0) == E_DSTORAGE_DECOMPRESSION_ERROR);
+    CHECK(short_queue->Close() == S_OK);
     return 0;
 }
 

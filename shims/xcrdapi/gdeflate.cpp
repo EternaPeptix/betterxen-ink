@@ -106,13 +106,24 @@ bool decompress(const unsigned char* input, std::size_t input_size,
 
     Decompressor decompressor;
     if (!decompressor) return false;
-    // decompress_ex bounds every page by its own output slice ({data, nbytes}).
-    // Note: libdeflate does **not** require a page to fill its slice exactly —
-    // a page that decodes short is accepted, and it does not bound reads by
-    // the declared input page length. The header/offset validation above is
-    // therefore the only guard against a malformed stream.
-    return libdeflate_gdeflate_decompress_ex(decompressor.value, pages.in.get(), pages.out.get(), num_tiles)
-        == LIBDEFLATE_SUCCESS;
+    // `decompress_ex` does **not** report how many bytes each page produced and
+    // does not require a page to fill its output slice, so a page that decodes
+    // short would silently leave the rest of the destination untouched. Decompress
+    // one page at a time through the form that returns the produced length, and
+    // require it to match the slice exactly. That total is also the only check
+    // that the stream really fills `expected_output_size`.
+    std::size_t produced_total = 0;
+    for (std::uint32_t i = 0; i < num_tiles; ++i) {
+        std::size_t produced = 0;
+        if (libdeflate_gdeflate_decompress(decompressor.value, &pages.in[i], 1, pages.out[i].data,
+                                          pages.out[i].nbytes, &produced)
+            != LIBDEFLATE_SUCCESS) {
+            return false;
+        }
+        if (produced != pages.out[i].nbytes) return false;
+        produced_total += produced;
+    }
+    return produced_total == expected_output_size;
 }
 
 } // namespace bx::gdeflate
