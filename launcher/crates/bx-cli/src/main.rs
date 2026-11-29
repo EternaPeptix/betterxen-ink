@@ -41,6 +41,21 @@ const HOST_ENV_ALLOWLIST: &[&str] = &[
     "XPC_SERVICE_NAME",
 ];
 
+/// Opt-in `bx_runtime_veh.dll` diagnostic switches. They carry addresses and counts, never
+/// credentials, so the isolated guest environment lets them through by name; every other
+/// variable is still stripped.
+const DIAGNOSTIC_ENV_ALLOWLIST: &[&str] = &[
+    "BX_VEH_AV_CONTEXT",
+    "BX_VEH_AV_ALL",
+    "BX_VEH_WATCH",
+    "BX_VEH_WATCH_RANGE",
+    "BX_VEH_WATCH_RANGE_MAX",
+    "BX_VEH_HIT",
+    "BX_VEH_HIT_ALL",
+    "BX_VEH_HIT_RDX",
+    "BX_VEH_SAMPLE",
+];
+
 fn usage_text() -> &'static str {
     "BetterXen Hybrid CLI (bx-cli)\n\
      \n\
@@ -428,7 +443,7 @@ where
 {
     let mut env_map = BTreeMap::new();
     env_map.insert("PATH".to_string(), SAFE_CHILD_PATH.to_string());
-    for &key in HOST_ENV_ALLOWLIST {
+    for &key in HOST_ENV_ALLOWLIST.iter().chain(DIAGNOSTIC_ENV_ALLOWLIST) {
         if let Some(val) = lookup(key) {
             env_map.insert(key.to_string(), val);
         }
@@ -1708,6 +1723,26 @@ sub setup_bottle_wineprefix {
         assert!(!child.contains_key("GH_TOKEN"));
         assert!(!child.contains_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!child.contains_key("CX_GRAPHICS_BACKEND"));
+    }
+
+    #[test]
+    fn isolated_env_passes_only_the_named_veh_diagnostics() {
+        let host = BTreeMap::from([
+            ("BX_VEH_AV_CONTEXT", "1"),
+            ("BX_VEH_SAMPLE", "5"),
+            ("BX_VEH_UNKNOWN", "x"),
+            ("BX_LOG_FILE", "/tmp/elsewhere.jsonl"),
+            ("GH_TOKEN", "secret_token"),
+        ]);
+        let child = collect_isolated_host_env(|k| host.get(k).map(|s| (*s).to_string()));
+        assert_eq!(
+            child.get("BX_VEH_AV_CONTEXT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(child.get("BX_VEH_SAMPLE").map(String::as_str), Some("5"));
+        assert!(!child.contains_key("BX_VEH_UNKNOWN"));
+        assert!(!child.contains_key("BX_LOG_FILE"));
+        assert!(!child.contains_key("GH_TOKEN"));
     }
 
     #[test]

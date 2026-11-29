@@ -2,9 +2,11 @@
 #include <tlhelp32.h>
 #include <atomic>
 #include <cstdio>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <initializer_list>
 #include <intrin.h>
 
 #include "bx_config.h"
@@ -423,27 +425,104 @@ bool readable_bytes(uintptr_t address, size_t size) {
     return address + size <= reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
 }
 
+// A JSONL line built with bounded appends: an append that does not fit is dropped and marks the
+// line truncated, so the length never passes the buffer. Four bytes stay reserved for the closing
+// "\"}\n". Text from the environment or module names goes through add_escaped.
+class LineBuf {
+public:
+    LineBuf(char* p, size_t cap) : p_(p), cap_(cap - 4) { p_[0] = '\0'; }
+    void add(const char* fmt, ...) {
+        if (truncated_) return;
+        va_list ap;
+        va_start(ap, fmt);
+        const int n = std::vsnprintf(p_ + len_, cap_ - len_, fmt, ap);
+        va_end(ap);
+        if (n < 0 || static_cast<size_t>(n) >= cap_ - len_) {
+            p_[len_] = '\0';   // drop the partial append
+            truncated_ = true;
+            return;
+        }
+        len_ += static_cast<size_t>(n);
+    }
+    // JSON string escaping for " \ and control characters; other bytes (UTF-8) pass through.
+    void add_escaped(const char* text, size_t max) {
+        for (size_t i = 0; text[i] && i < max && !truncated_; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(text[i]);
+            if (ch == '"' || ch == '\\') add("\\%c", ch);
+            else if (ch < 0x20) add("\\u%04x", ch);
+            else add("%c", ch);
+        }
+    }
+    bool room(size_t n) const { return !truncated_ && cap_ - len_ > n; }
+    // Closes the JSON string and object and writes the line.
+    void finish() {
+        std::memcpy(p_ + len_, "\"}\n", 4);
+        write_log_line(p_, len_ + 3);
+    }
+
+private:
+    char* p_;
+    size_t cap_;
+    size_t len_ = 0;
+    bool truncated_ = false;
+};
+
+// A module's file name (without the directory) in UTF-8, or "?" when it cannot be read.
+void module_name_utf8(uintptr_t base, char* out, size_t size) {
+    wchar_t path[MAX_PATH];
+    const DWORD n = base ? GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH) : 0;
+    if (n == 0 || n >= MAX_PATH) {
+        std::snprintf(out, size, "?");
+        return;
+    }
+    const wchar_t* slash = std::wcsrchr(path, L'\\');
+    const wchar_t* name = slash ? slash + 1 : path;
+    if (WideCharToMultiByte(CP_UTF8, 0, name, -1, out, static_cast<int>(size), nullptr, nullptr) == 0) {
+        std::snprintf(out, size, "?");
+    }
+}
+
+// BX_VEH_AV_CONTEXT and BX_VEH_AV_ALL, read once when runtime_veh attaches. With the context
+// switch unset the access-violation path does nothing at all.
+char g_av_spec[512];
+bool g_av_context_on = false;
+bool g_av_all = false;
+
+void read_av_switches() {
+    const DWORD n = GetEnvironmentVariableA("BX_VEH_AV_CONTEXT", g_av_spec, sizeof(g_av_spec));
+    g_av_context_on = n > 0 && n < sizeof(g_av_spec);
+    char v[4];
+    const DWORD k = GetEnvironmentVariableA("BX_VEH_AV_ALL", v, sizeof(v));
+    g_av_all = k > 0 && k < sizeof(v) && v[0] == '1';
+}
+
 void log_av_context(const EXCEPTION_POINTERS& ep) {
     static std::atomic<uint32_t> logged{0};
-    char spec[512];
-    const DWORD n = GetEnvironmentVariableA("BX_VEH_AV_CONTEXT", spec, sizeof(spec));
-    if (n == 0 || n >= sizeof(spec) || logged.fetch_add(1) >= 16) return;
+    if (!g_av_context_on || logged.fetch_add(1) >= 16) return;
     const CONTEXT& c = *ep.ContextRecord;
     char line[1600];
-    int len = std::snprintf(line, sizeof(line),
-                            "{\"ts_ms\":%llu,\"tid\":%lu,\"level\":\"WARN\",\"sub\":\"runtime_veh\",\"event\":\"av_context\","
-                            "\"detail\":\"rip=%llx fault=%llx rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx "
-                            "rsp=%llx r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx",
-                            static_cast<unsigned long long>(GetTickCount64()), GetCurrentThreadId(),
-                            (unsigned long long)c.Rip, (unsigned long long)ep.ExceptionRecord->ExceptionInformation[1],
-                            (unsigned long long)c.Rax, (unsigned long long)c.Rbx, (unsigned long long)c.Rcx,
-                            (unsigned long long)c.Rdx, (unsigned long long)c.Rsi, (unsigned long long)c.Rdi,
-                            (unsigned long long)c.Rbp, (unsigned long long)c.Rsp, (unsigned long long)c.R8,
-                            (unsigned long long)c.R9, (unsigned long long)c.R10, (unsigned long long)c.R11,
-                            (unsigned long long)c.R12, (unsigned long long)c.R13, (unsigned long long)c.R14,
-                            (unsigned long long)c.R15);
-    for (char* item = std::strtok(spec, ","); item && len > 0 && len < static_cast<int>(sizeof(line)) - 220;
-         item = std::strtok(nullptr, ",")) {
+    LineBuf out(line, sizeof(line));
+    out.add("{\"ts_ms\":%llu,\"tid\":%lu,\"level\":\"WARN\",\"sub\":\"runtime_veh\",\"event\":\"av_context\","
+            "\"detail\":\"rip=%llx fault=%llx rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx "
+            "rsp=%llx r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx",
+            static_cast<unsigned long long>(GetTickCount64()), GetCurrentThreadId(),
+            (unsigned long long)c.Rip,
+            (unsigned long long)(ep.ExceptionRecord->NumberParameters >= 2 ? ep.ExceptionRecord->ExceptionInformation[1] : 0),
+            (unsigned long long)c.Rax, (unsigned long long)c.Rbx, (unsigned long long)c.Rcx,
+            (unsigned long long)c.Rdx, (unsigned long long)c.Rsi, (unsigned long long)c.Rdi,
+            (unsigned long long)c.Rbp, (unsigned long long)c.Rsp, (unsigned long long)c.R8,
+            (unsigned long long)c.R9, (unsigned long long)c.R10, (unsigned long long)c.R11,
+            (unsigned long long)c.R12, (unsigned long long)c.R13, (unsigned long long)c.R14,
+            (unsigned long long)c.R15);
+    // The comma-separated spec, scanned without shared state (several threads can fault at once).
+    for (const char* cursor = g_av_spec; *cursor && out.room(220);) {
+        const char* comma = std::strchr(cursor, ',');
+        const size_t length = comma ? static_cast<size_t>(comma - cursor) : std::strlen(cursor);
+        char item[64];
+        const size_t take = length < sizeof(item) - 1 ? length : sizeof(item) - 1;
+        std::memcpy(item, cursor, take);
+        item[take] = '\0';
+        cursor += length + (comma ? 1 : 0);
         // "*A+O": dump at [A]+O.  "**A+O1+O2": dump at [[A]+O1]+O2.
         const int derefs = item[0] == '*' ? (item[1] == '*' ? 2 : 1) : 0;
         char* rest = nullptr;
@@ -455,40 +534,41 @@ void log_av_context(const EXCEPTION_POINTERS& ep) {
             ok = readable_bytes(address, 8);
             if (ok) address = *reinterpret_cast<const uintptr_t*>(address) + offsets[k];
         }
-        if (!ok) continue;
+        out.add(" | ");
+        out.add_escaped(item, sizeof(item));
+        if (!ok) {
+            out.add(" unresolved");
+            continue;
+        }
         if (derefs == 0) address += offsets[0];
-        len += std::snprintf(line + len, sizeof(line) - len, " | %s @%llx:", item, (unsigned long long)address);
+        out.add(" @%llx:", (unsigned long long)address);
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi))) {
-            len += std::snprintf(line + len, sizeof(line) - len, " [type=%lx prot=%lx alloc=%llx region=%llx+%llx]",
-                                 static_cast<unsigned long>(mbi.Type), static_cast<unsigned long>(mbi.Protect),
-                                 (unsigned long long)reinterpret_cast<uintptr_t>(mbi.AllocationBase),
-                                 (unsigned long long)reinterpret_cast<uintptr_t>(mbi.BaseAddress),
-                                 (unsigned long long)mbi.RegionSize);
+            out.add(" [type=%lx prot=%lx alloc=%llx region=%llx+%llx]", static_cast<unsigned long>(mbi.Type),
+                    static_cast<unsigned long>(mbi.Protect), (unsigned long long)reinterpret_cast<uintptr_t>(mbi.AllocationBase),
+                    (unsigned long long)reinterpret_cast<uintptr_t>(mbi.BaseAddress), (unsigned long long)mbi.RegionSize);
         }
         if (!readable_bytes(address, 64)) {
-            len += std::snprintf(line + len, sizeof(line) - len, " unreadable");
+            out.add(" unreadable");
             continue;
         }
         const auto* q = reinterpret_cast<const uint64_t*>(address);
-        for (int i = 0; i < 8 && len < static_cast<int>(sizeof(line)) - 24; ++i) {
-            len += std::snprintf(line + len, sizeof(line) - len, " %llx", (unsigned long long)q[i]);
-        }
+        for (int i = 0; i < 8; ++i) out.add(" %llx", (unsigned long long)q[i]);
     }
     // The faulting thread's stack: up to eight frames, unwound from its context, as module+offset.
-    if (len > 0 && len < static_cast<int>(sizeof(line)) - 64) len += std::snprintf(line + len, sizeof(line) - len, " | stack:");
+    out.add(" | stack:");
     CONTEXT walk = c;
-    for (int i = 0; i < 8 && walk.Rip && len > 0 && len < static_cast<int>(sizeof(line)) - 64; ++i) {
+    for (int i = 0; i < 8 && walk.Rip && out.room(64); ++i) {
         MEMORY_BASIC_INFORMATION region{};
         uintptr_t base = 0;
         if (VirtualQuery(reinterpret_cast<void*>(walk.Rip), &region, sizeof(region)) && region.Type == MEM_IMAGE) {
             base = reinterpret_cast<uintptr_t>(region.AllocationBase);
         }
-        char path[MAX_PATH] = "anon";
-        if (base) GetModuleFileNameA(reinterpret_cast<HMODULE>(base), path, sizeof(path));
-        const char* name = std::strrchr(path, '\\') ? std::strrchr(path, '\\') + 1 : path;
-        len += std::snprintf(line + len, sizeof(line) - len, " %.24s+%llx", name,
-                             (unsigned long long)(walk.Rip - base));
+        char name[96] = "anon";
+        if (base) module_name_utf8(base, name, sizeof(name));
+        out.add(" ");
+        out.add_escaped(name, 24);
+        out.add("+%llx", (unsigned long long)(walk.Rip - base));
         DWORD64 image = 0;
         PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(walk.Rip, &image, nullptr);
         if (!fn) {
@@ -501,11 +581,23 @@ void log_av_context(const EXCEPTION_POINTERS& ep) {
         DWORD64 frame = 0;
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, walk.Rip, fn, &walk, &handler_data, &frame, nullptr);
     }
-    if (len > 0 && len < static_cast<int>(sizeof(line)) - 4) {
-        len += std::snprintf(line + len, sizeof(line) - len, "\"}\n");
-        write_log_line(line, static_cast<size_t>(len));
-    }
+    out.finish();
 }
+
+// A diagnostic that had to stop (a protection change failed): logged once per kind.
+void log_disarmed(const char* what, uintptr_t address) {
+    char line[256];
+    const int len = std::snprintf(line, sizeof(line),
+                                  "{\"ts_ms\":%llu,\"tid\":%lu,\"level\":\"WARN\",\"sub\":\"runtime_veh\",\"event\":\"diagnostic_disarmed\","
+                                  "\"detail\":\"%s address=%llx error=%lu\"}\n",
+                                  static_cast<unsigned long long>(GetTickCount64()), GetCurrentThreadId(), what,
+                                  (unsigned long long)address, GetLastError());
+    if (len > 0 && len < static_cast<int>(sizeof(line))) write_log_line(line, static_cast<size_t>(len));
+}
+
+// Set when runtime_veh detaches: helper threads stop at their next step and log nothing more.
+std::atomic<bool> g_diag_stop{false};
+std::atomic<int> g_diag_threads{0};
 
 // Diagnostics (off unless BX_VEH_WATCH=ADDR:LEN, hex): a software write watch. A helper thread
 // makes the page holding [ADDR, ADDR+LEN) read-only as soon as that page is committed. Each
@@ -538,7 +630,7 @@ bool resolve_watch(uintptr_t* out) {
 }
 
 DWORD WINAPI watch_arm_thread(LPVOID) {
-    for (int i = 0; i < 600000 && !g_watch_armed.load(); ++i) {
+    for (int i = 0; i < 600000 && !g_watch_armed.load() && !g_diag_stop.load(); ++i) {
         uintptr_t begin = 0;
         DWORD old = 0;
         if (resolve_watch(&begin) && readable_bytes(begin, g_watch_length)) {
@@ -557,7 +649,11 @@ DWORD WINAPI watch_arm_thread(LPVOID) {
             }
             len += std::snprintf(line + len, sizeof(line) - len, "\"}\n");
             if (len > 0 && len < static_cast<int>(sizeof(line))) write_log_line(line, static_cast<size_t>(len));
-            if (VirtualProtect(reinterpret_cast<void*>(g_watch_page), 4096, PAGE_READONLY, &old)) g_watch_armed = true;
+            if (VirtualProtect(reinterpret_cast<void*>(g_watch_page), 4096, PAGE_READONLY, &old)) {
+                g_watch_armed = true;
+            } else {
+                log_disarmed("watch: could not protect the page", g_watch_page);
+            }
             break;
         }
         Sleep(1);
@@ -575,7 +671,11 @@ void start_write_watch() {
     for (int k = 0; k < 2 && rest && *rest == '+'; ++k) g_watch_offsets[k] = static_cast<uintptr_t>(std::strtoull(rest + 1, &rest, 16));
     if (rest && *rest == ':') g_watch_length = static_cast<uintptr_t>(std::strtoull(rest + 1, nullptr, 16));
     g_watch_tls = TlsAlloc();
-    if (HANDLE t = CreateThread(nullptr, 0, watch_arm_thread, nullptr, 0, nullptr)) CloseHandle(t);
+    if (g_watch_tls == TLS_OUT_OF_INDEXES) return;
+    if (HANDLE t = CreateThread(nullptr, 0, watch_arm_thread, nullptr, 0, nullptr)) {
+        ++g_diag_threads;
+        CloseHandle(t);
+    }
 }
 
 void log_watched_write(uintptr_t rip, uintptr_t address, uint64_t value) {
@@ -603,7 +703,12 @@ bool handle_write_watch(PEXCEPTION_POINTERS ep) {
         const uintptr_t address = static_cast<uintptr_t>(r.ExceptionInformation[1]);
         if ((address & ~static_cast<uintptr_t>(4095)) != g_watch_page) return false;
         DWORD old = 0;
-        VirtualProtect(reinterpret_cast<void*>(g_watch_page), 4096, PAGE_READWRITE, &old);
+        if (!VirtualProtect(reinterpret_cast<void*>(g_watch_page), 4096, PAGE_READWRITE, &old)) {
+            // Fail open: the write cannot be allowed, so the guest gets its access violation.
+            g_watch_armed = false;
+            log_disarmed("watch: could not unprotect the page", g_watch_page);
+            return false;
+        }
         // Remember the write for the single-step that follows it (+1 so 0 means "none").
         TlsSetValue(g_watch_tls, reinterpret_cast<void*>(address + 1));
         ep->ContextRecord->EFlags |= 0x100;
@@ -620,7 +725,9 @@ bool handle_write_watch(PEXCEPTION_POINTERS ep) {
                               *reinterpret_cast<const uint64_t*>(slot));
         }
         DWORD old = 0;
-        VirtualProtect(reinterpret_cast<void*>(g_watch_page), 4096, PAGE_READONLY, &old);
+        if (!g_watch_armed.load() || !VirtualProtect(reinterpret_cast<void*>(g_watch_page), 4096, PAGE_READONLY, &old)) {
+            if (g_watch_armed.exchange(false)) log_disarmed("watch: could not re-protect the page", g_watch_page);
+        }
         return true;
     }
     return false;
@@ -655,6 +762,7 @@ uintptr_t g_rw_root = 0, g_rw_offset = 0, g_rw_length = 0;
 DWORD WINAPI range_watch_thread(LPVOID) {
     if (g_rw_root) {
         for (int i = 0; i < 600000; ++i) {
+            if (g_diag_stop.load()) return 0;
             if (readable_bytes(g_rw_root, 8) && *reinterpret_cast<const uintptr_t*>(g_rw_root)) break;
             Sleep(1);
         }
@@ -671,7 +779,7 @@ DWORD WINAPI range_watch_thread(LPVOID) {
         if (len > 0 && len < static_cast<int>(sizeof(line))) write_log_line(line, static_cast<size_t>(len));
     }
     const size_t pages = (g_rw_end - g_rw_begin) / 4096;
-    for (int round = 0; round < 600000 && g_rw_on.load(); ++round) {
+    for (int round = 0; round < 600000 && g_rw_on.load() && !g_diag_stop.load(); ++round) {
         bool all = true;
         for (size_t i = 0; i < pages && g_rw_on.load(); ++i) {
             if (g_rw_armed[i].load()) continue;
@@ -713,7 +821,10 @@ void start_range_watch() {
         g_rw_end = (g_rw_begin + length + 4095) & ~static_cast<uintptr_t>(4095);
     }
     g_rw_on = true;
-    if (HANDLE t = CreateThread(nullptr, 0, range_watch_thread, nullptr, 0, nullptr)) CloseHandle(t);
+    if (HANDLE t = CreateThread(nullptr, 0, range_watch_thread, nullptr, 0, nullptr)) {
+        ++g_diag_threads;
+        CloseHandle(t);
+    }
 }
 
 void log_range_write(const CONTEXT& c, uintptr_t address) {
@@ -766,7 +877,11 @@ bool handle_range_watch(PEXCEPTION_POINTERS ep) {
         const size_t index = (address - g_rw_begin) / 4096;
         if (!g_rw_armed[index].load()) return false;
         DWORD old = 0;
-        VirtualProtect(reinterpret_cast<void*>(g_rw_begin + index * 4096), 4096, PAGE_READWRITE, &old);
+        if (!VirtualProtect(reinterpret_cast<void*>(g_rw_begin + index * 4096), 4096, PAGE_READWRITE, &old)) {
+            g_rw_armed[index] = 0;   // fail open: the guest gets its access violation
+            log_disarmed("range watch: could not unprotect a page", g_rw_begin + index * 4096);
+            return false;
+        }
         TlsSetValue(g_rw_tls, reinterpret_cast<void*>(address + 1));
         ep->ContextRecord->EFlags |= 0x100;
         return true;
@@ -789,7 +904,11 @@ bool handle_range_watch(PEXCEPTION_POINTERS ep) {
         } else if (g_rw_on.load()) {
             DWORD old = 0;
             const size_t index = (address - g_rw_begin) / 4096;
-            if (g_rw_armed[index].load()) VirtualProtect(reinterpret_cast<void*>(g_rw_begin + index * 4096), 4096, PAGE_READONLY, &old);
+            if (g_rw_armed[index].load() &&
+                !VirtualProtect(reinterpret_cast<void*>(g_rw_begin + index * 4096), 4096, PAGE_READONLY, &old)) {
+                g_rw_armed[index] = 0;
+                log_disarmed("range watch: could not re-protect a page", g_rw_begin + index * 4096);
+            }
         }
         return true;
     }
@@ -810,12 +929,16 @@ CodeHit g_code_hits[8];
 int g_code_hit_count = 0;
 DWORD g_code_hit_tls = TLS_OUT_OF_INDEXES;
 
+// False when the byte could not be written. A failure to restore the page's original protection
+// is logged: the page then stays writable, which the log record makes visible.
 bool write_code_byte(uintptr_t address, uint8_t value) {
     DWORD old = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(address), 1, PAGE_EXECUTE_READWRITE, &old)) return false;
     *reinterpret_cast<volatile uint8_t*>(address) = value;
     DWORD unused = 0;
-    VirtualProtect(reinterpret_cast<void*>(address), 1, old, &unused);
+    if (!VirtualProtect(reinterpret_cast<void*>(address), 1, old, &unused)) {
+        log_disarmed("code hit: could not restore the page protection", address);
+    }
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(address), 1);
     return true;
 }
@@ -875,32 +998,30 @@ void sample_thread(DWORD tid) {
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, walk.Rip, fn, &walk, &handler_data, &frame, nullptr);
     }
     char line[760];
-    int len = std::snprintf(line, sizeof(line),
-                            "{\"ts_ms\":%llu,\"tid\":%lu,\"level\":\"INFO\",\"sub\":\"runtime_veh\",\"event\":\"sample\",\"detail\":\"thread=%lu",
-                            static_cast<unsigned long long>(GetTickCount64()), GetCurrentThreadId(), tid);
-    for (int i = 0; i < count && len < static_cast<int>(sizeof(line)) - 64; ++i) {
+    LineBuf out(line, sizeof(line));
+    out.add("{\"ts_ms\":%llu,\"tid\":%lu,\"level\":\"INFO\",\"sub\":\"runtime_veh\",\"event\":\"sample\",\"detail\":\"thread=%lu",
+            static_cast<unsigned long long>(GetTickCount64()), GetCurrentThreadId(), tid);
+    for (int i = 0; i < count && out.room(64); ++i) {
         MEMORY_BASIC_INFORMATION region{};
         uintptr_t base = 0;
         if (VirtualQuery(reinterpret_cast<void*>(frames[i]), &region, sizeof(region)) && region.Type == MEM_IMAGE) {
             base = reinterpret_cast<uintptr_t>(region.AllocationBase);
         }
-        // The thread runs again, so the loader lock taken by GetModuleFileNameA cannot be held by it.
-        char path[MAX_PATH] = "?";
-        if (base) GetModuleFileNameA(reinterpret_cast<HMODULE>(base), path, sizeof(path));
-        const char* name = std::strrchr(path, '\\') ? std::strrchr(path, '\\') + 1 : path;
-        len += std::snprintf(line + len, sizeof(line) - len, " %.24s+%llx", base ? name : "anon",
-                             (unsigned long long)(frames[i] - base));
+        // The thread runs again, so the loader lock taken by GetModuleFileNameW cannot be held by it.
+        char name[96] = "anon";
+        if (base) module_name_utf8(base, name, sizeof(name));
+        out.add(" ");
+        out.add_escaped(name, 24);
+        out.add("+%llx", (unsigned long long)(frames[i] - base));
     }
-    if (len > 0 && len < static_cast<int>(sizeof(line)) - 4) {
-        len += std::snprintf(line + len, sizeof(line) - len, "\"}\n");
-        write_log_line(line, static_cast<size_t>(len));
-    }
+    if (!g_diag_stop.load()) out.finish();
 }
 
 DWORD WINAPI sampler_main(LPVOID) {
     const DWORD pid = GetCurrentProcessId();
-    for (int logged = 0; logged < 20000;) {
+    for (int logged = 0; logged < 20000 && !g_diag_stop.load();) {
         Sleep(g_sample_interval);
+        if (g_diag_stop.load()) break;
         DWORD tids[256];
         int n = 0;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -922,7 +1043,10 @@ void start_sampler() {
     if (n == 0 || n >= sizeof(spec)) return;
     g_sample_interval = static_cast<DWORD>(std::strtoul(spec, nullptr, 10));
     if (g_sample_interval == 0) return;
-    if (HANDLE t = CreateThread(nullptr, 0, sampler_main, nullptr, 0, &g_sample_self)) CloseHandle(t);
+    if (HANDLE t = CreateThread(nullptr, 0, sampler_main, nullptr, 0, &g_sample_self)) {
+        ++g_diag_threads;
+        CloseHandle(t);
+    }
 }
 
 void start_code_hits() {
@@ -931,8 +1055,11 @@ void start_code_hits() {
     if (n == 0 || n >= sizeof(spec)) return;
     g_code_hit_tls = TlsAlloc();
     if (g_code_hit_tls == TLS_OUT_OF_INDEXES) return;
-    for (char* item = std::strtok(spec, ","); item && g_code_hit_count < 8; item = std::strtok(nullptr, ",")) {
-        const uintptr_t address = static_cast<uintptr_t>(std::strtoull(item, nullptr, 16));
+    for (const char* item = spec; *item && g_code_hit_count < 8;) {
+        char* end = nullptr;
+        const uintptr_t address = static_cast<uintptr_t>(std::strtoull(item, &end, 16));
+        const char* comma = std::strchr(item, ',');
+        item = comma ? comma + 1 : item + std::strlen(item);
         MEMORY_BASIC_INFORMATION region{};
         if (!address || !VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region)) ||
             region.Type != MEM_IMAGE || region.State != MEM_COMMIT) {
@@ -1026,7 +1153,13 @@ bool handle_code_hit(PEXCEPTION_POINTERS ep) {
                 return n > 0 && n < sizeof(v) && v[0] == '1';
             }();
             if (count <= 16 || count % 256 == 0 || (every && count <= 20000)) log_code_hit(hit, count, c);
-            write_code_byte(hit.address, hit.original);
+            if (!write_code_byte(hit.address, hit.original)) {
+                // The original instruction cannot be put back: stop handling this address and let
+                // the breakpoint reach the guest instead of looping on it.
+                log_disarmed("code hit: could not restore the original byte", hit.address);
+                hit.address = 0;
+                return false;
+            }
             c.Rip = hit.address;
             c.EFlags |= 0x100;
             TlsSetValue(g_code_hit_tls, reinterpret_cast<void*>(static_cast<uintptr_t>(i + 1)));
@@ -1038,10 +1171,36 @@ bool handle_code_hit(PEXCEPTION_POINTERS ep) {
         const uintptr_t pending = reinterpret_cast<uintptr_t>(TlsGetValue(g_code_hit_tls));
         if (!pending) return false;
         TlsSetValue(g_code_hit_tls, nullptr);
-        write_code_byte(g_code_hits[pending - 1].address, 0xCC);
+        CodeHit& hit = g_code_hits[pending - 1];
+        if (hit.address && !g_diag_stop.load() && !write_code_byte(hit.address, 0xCC)) {
+            log_disarmed("code hit: could not re-insert the breakpoint", hit.address);
+            hit.address = 0;
+        }
         return true;
     }
     return false;
+}
+
+// Restores every page and code byte the diagnostics changed (used at detach).
+void disarm_diagnostics() {
+    if (g_watch_armed.exchange(false)) {
+        DWORD old = 0;
+        VirtualProtect(reinterpret_cast<void*>(g_watch_page), 4096, PAGE_READWRITE, &old);
+    }
+    if (g_rw_on.load() || g_rw_begin) range_watch_stop();
+    for (int i = 0; i < g_code_hit_count; ++i) {
+        CodeHit& hit = g_code_hits[i];
+        if (hit.address && *reinterpret_cast<const volatile uint8_t*>(hit.address) == 0xCC) {
+            write_code_byte(hit.address, hit.original);
+        }
+        hit.address = 0;
+    }
+    for (DWORD* tls : {&g_watch_tls, &g_rw_tls, &g_code_hit_tls}) {
+        if (*tls != TLS_OUT_OF_INDEXES) {
+            TlsFree(*tls);
+            *tls = TLS_OUT_OF_INDEXES;
+        }
+    }
 }
 
 LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
@@ -1057,13 +1216,9 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION) {
+        if (!g_av_context_on) return EXCEPTION_CONTINUE_SEARCH;   // diagnostics off: no work at all
         MEMORY_BASIC_INFORMATION region{};
-        static const bool all = [] {
-            char v[4];
-            const DWORD n = GetEnvironmentVariableA("BX_VEH_AV_ALL", v, sizeof(v));
-            return n > 0 && n < sizeof(v) && v[0] == '1';
-        }();
-        if (all || (VirtualQuery(ep->ExceptionRecord->ExceptionAddress, &region, sizeof(region)) && region.Type == MEM_IMAGE)) {
+        if (g_av_all || (VirtualQuery(ep->ExceptionRecord->ExceptionAddress, &region, sizeof(region)) && region.Type == MEM_IMAGE)) {
             log_av_context(*ep);
         }
         return EXCEPTION_CONTINUE_SEARCH;
@@ -1190,6 +1345,9 @@ int bx_veh_install(void) {
     if (!g_veh_handle) {
         g_veh_handle = AddVectoredExceptionHandler(1, bx_veh_handler);
         if (g_veh_handle) {
+            read_av_switches();
+            // The helper threads below start running only after the loader lock is released; nothing
+            // here waits for them. They check g_diag_stop and stop at detach.
             start_write_watch();
             start_code_hits();
             start_sampler();
@@ -1219,15 +1377,23 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
         if (current_filter != log_unhandled_exception) {
             SetUnhandledExceptionFilter(current_filter);
         }
+        // Stop the diagnostics and take them out of the guest's memory: restore watched pages and
+        // original code bytes. Nothing waits for the helper threads (that would deadlock on the
+        // loader lock); they stop at their next step.
+        g_diag_stop = true;
+        disarm_diagnostics();
         if (g_veh_handle) {
             RemoveVectoredExceptionHandler(g_veh_handle);
             g_veh_handle = nullptr;
         }
-        if (g_log_handle != INVALID_HANDLE_VALUE) {
+        // A helper thread may still be inside write_log_line when this runs. While any helper was
+        // started, the log handle and its lock are left alive (the process is ending, or the DLL is
+        // being unloaded with threads that only touch them); otherwise they are released.
+        if (g_diag_threads.load() == 0 && g_log_handle != INVALID_HANDLE_VALUE) {
             CloseHandle(g_log_handle);
             g_log_handle = INVALID_HANDLE_VALUE;
         }
-        if (g_log_lock_ready) {
+        if (g_diag_threads.load() == 0 && g_log_lock_ready) {
             DeleteCriticalSection(&g_log_lock);
             g_log_lock_ready = false;
         }
