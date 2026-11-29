@@ -497,8 +497,11 @@ CopyResult fulfill(HANDLE file, const Request& request) {
 // Each queue is drained serially, in FIFO order, by a single threadpool work item.
 // A `blocking` queue makes a full enqueue wait for a free slot (submitting what is
 // pending first) instead of failing with ERROR_BUSY. A non-zero `auto_submit`
-// submits once that many entries are waiting. The public DirectStorage queues use
-// both; the BetterXen synthetic queues use neither.
+// submits once that many entries are waiting, and a full queue submits what is
+// pending before it waits. With `auto_submit` 0 (the Xbox
+// DSTORAGE_QUEUE_OPTIONS.AutoSubmitDisabled option) nothing runs before Submit.
+// The public DirectStorage queues use both; the BetterXen synthetic queues use
+// neither.
 class WorkQueue final : public Object<Queue, queue_iid> {
 public:
     WorkQueue(Entry* entries, UINT capacity, bool blocking = false, UINT auto_submit = 0)
@@ -669,7 +672,12 @@ private:
             if (closed_) return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
             if (size_ < capacity_) return S_OK;
             if (!blocking_) return HRESULT_FROM_WIN32(ERROR_BUSY);
-            if (submitted_ < size_) submit();
+            // A full queue submits what is pending before waiting **only** when
+            // auto-submit is on. With AutoSubmitDisabled (auto_submit_ 0) nothing
+            // runs before the caller's Submit, so the enqueuer waits for another
+            // thread to Submit and the drain to free a slot, as
+            // DSTORAGE_QUEUE_OPTIONS documents.
+            if (auto_submit_ && submitted_ < size_) submit();
             SleepConditionVariableSRW(&space_, &mutex_, INFINITE, 0);
         }
     }
@@ -1713,7 +1721,13 @@ public:
         const UINT slots = desc->capacity - 1u;
         auto* entries = new (std::nothrow) Entry[slots];
         if (!entries) return E_OUTOFMEMORY;
-        auto* queue = new (std::nothrow) WorkQueue(entries, slots, true, desc->capacity / 2u);
+        // desc->flags is DSTORAGE_QUEUE_OPTIONS (authorized GDK documentation): bit 0,
+        // AutoSubmitDisabled, makes the queue wait for Submit. A title maps a request's
+        // destination pages after enqueueing it and before submitting, so starting work at
+        // half capacity wrote into pages that were not mapped yet.
+        constexpr UINT64 kAutoSubmitDisabled = 1;
+        const UINT auto_submit = (desc->flags & kAutoSubmitDisabled) ? 0u : desc->capacity / 2u;
+        auto* queue = new (std::nothrow) WorkQueue(entries, slots, true, auto_submit);
         if (!queue) {
             delete[] entries;
             return E_OUTOFMEMORY;
