@@ -93,10 +93,15 @@ Churn (fork vs upstream, from the merge-base):
 
 ### P1 — merge/port, not cherry-pick
 
-5. **Port `1b04d6e2`** (D3D12 public dimension limits: 16384 1D/2D, 2048
-   3D/array, 64-bit buffer bound, 3D subresource bounds, per-dimension
-   `GetResourceTiling`) into a **merged XG that retains our `SW_64KB_D`**.
-   Depends on upstream's `xg_xbox.cpp`.
+5. **Port `1b04d6e2`** — **PARTIALLY ALREADY PRESENT.** Our
+   `shims/xg_xs/xg_texture.h` already caps at the **public D3D12 limits**
+   (`BX_XG_MAX_TEXTURE_EDGE 16384`, `BX_XG_MAX_ARRAY_SLICES 2048`), and
+   `CopyInto/FromSubresource` already rejects an out-of-range
+   `array_slice`/`mip_level` (`xg_xs.cpp:1116, 1149`). The part we lack is
+   upstream's **per-dimension `GetResourceTiling`** (D3D12 standard 3D tile
+   shapes with depth tiles, a 64 KiB element row for 1D, 64 KiB for
+   buffers), which depends on upstream's replacement `xg_xbox.cpp` and
+   would need a **merged XG that retains our `SW_64KB_D`**.
 6. **Merge PR #655's zlib decoder** (`6cfade83`) — **DONE**, PR #47.
    `zlib_inflate.cpp/.h` (RFC1950/1951, no third-party code) is compiled
    alongside our vendored libdeflate GDeflate decoder. One
