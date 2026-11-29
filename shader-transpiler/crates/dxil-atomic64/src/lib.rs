@@ -46,7 +46,7 @@
 //!   table layout must change. Reported as unsupported with the resource
 //!   kind.
 //!
-//! ## What this crate does NOT do
+//! ## What this crate does and does not do
 //!
 //! It **does** rewrite the bitcode: [`rewrite_atomic64_operation`] changes
 //! **which** 64-bit atomic operation the kernel performs by patching the
@@ -54,7 +54,8 @@
 //! rewrite is length-preserving: the `DXBC` container is rebuilt with the
 //! patched bitstream spliced back into the `DXIL` chunk, and the container's
 //! own size/offset fields and the `DxilProgramHeader`'s `SizeInUint32` are
-//! updated. The 16-byte DXBC digest at bytes 4..20 is **left stale**; the
+//! **verified unchanged**, which is correct because the rewrite never
+//! changes a length. The 16-byte DXBC digest at bytes 4..20 is **left stale**; the
 //! tree does not document what it covers, so recomputing it would be a
 //! guess (`dxil-wave32` documents the same limitation).
 //!
