@@ -1,55 +1,61 @@
-//! Emit the bounded-lock sequence for a raw-buffer `InterlockedAdd` (M3-D3).
+//! Emit a **record-level** bounded-lock skeleton for a raw-buffer
+//! `InterlockedAdd` (M3-D3).
+//!
+//! ## What this actually emits, and what it does not
 //!
 //! D3DMetal creates pipelines that use 64-bit atomics but never runs them
-//! (`docs/research/d3dmetal-gpu-limits.md`). This module replaces an
-//! `dx.op.atomicBinOp.i64` **Add** on a raw buffer with the emulation the
-//! measured `lock64.cap1024` fixture runs and that dropped nothing:
+//! (`docs/research/d3dmetal-gpu-limits.md`). The measured `lock64.cap1024`
+//! fixture (`tests/conformance/test_d3dmetal_gpu_limits/shaders/lock64_image.h`)
+//! shows the emulation D3DMetal does run: a retry loop that takes a 32-bit
+//! lock with `InterlockedCompareExchange`, an acquire `DeviceMemoryBarrier`,
+//! the two 32-bit half updates, a release `DeviceMemoryBarrier`, and an
+//! `InterlockedExchange` unlock.
 //!
-//! 1. take the lock with a 32-bit `InterlockedCompareExchange` 0→1;
-//! 2. acquire `DeviceMemoryBarrier`;
-//! 3. read the two 32-bit halves, add with carry, write them back;
-//! 4. release `DeviceMemoryBarrier`;
-//! 5. free the lock with a 32-bit `InterlockedExchange`;
-//! 6. the critical section sits **inside** the retry loop.
+//! [`emit_lock_sequence`] inserts **three records** before the module's first
+//! raw-buffer `InterlockedAdd`:
 //!
-//! ## Subset, named
+//! 1. a record with code [`DXIL_OPCODE_ATOMIC_COMPARE_EXCHANGE`] (79),
+//! 2. a record with code [`DXIL_OPCODE_BARRIER`] (80),
+//! 3. a record with code [`DXIL_OPCODE_ATOMIC_BIN_OP`] (78) using
+//!    [`ATOMIC_BIN_OP_EXCHANGE`] (8).
 //!
-//! **S1: one `InterlockedAdd` on a `uint64_t` in a raw buffer, where the lock
-//! word is the 32-bit `uint` at byte offset `lock_offset` of the *same* raw
-//! buffer.** Nothing else is emitted. A typed UAV, a wave-using kernel, a
-//! second atomic, or any other operation returns [`Emit::Unsupported`] with
-//! the reason.
+//! **These are FUNCTION-block records whose *record code* is the DXIL opcode,
+//! not `INST_CALL` instructions to the `dx.op.*` intrinsics.** In an LLVM
+//! FUNCTION block, record codes 78/79/80 are unassigned, so
+//! `llvm-bcanalyzer` prints them as `UnknownCode78/79/80`. A DXIL consumer
+//! looking for `dx.op.atomicCompareExchange.i32` will not find it.
 //!
-//! The lock word is the part the measured fixture does differently: it uses a
-//! separate `RWTexture2D<uint>` resource. Putting the lock in the same raw
-//! buffer avoids a descriptor-table change that this crate cannot validate;
-//! the caller owns that offset and must keep it out of the value's own 8 bytes.
+//! Two things block emitting real calls:
 //!
-//! ## Encoding of each emitted record
+//! - **The module declares no `dx.op.barrier` and no
+//!   `dx.op.atomicCompareExchange.i32`.** `dxc_atomic64_buffer.bc` declares
+//!   exactly five intrinsics (`annotateHandle`, `atomicBinOp.i64`,
+//!   `createHandleFromBinding`, `rawBufferStore.i32`, `threadId.i32`). A call
+//!   needs a MODULE-level `FUNCTION` declaration plus a `STRTAB` entry, and
+//!   `insert_record` cannot add either.
+//! - **No SSA.** The sequence is straight-line: no `br`, no `phi`, so there
+//!   is no retry loop, the CAS result is never tested, and the original call
+//!   still executes unconditionally inside the region. `cap` therefore has no
+//!   runtime effect and is reported only as an input was accepted.
 //!
-//! All are `UNABBREV_RECORD`s inserted through
-//! [`dxbc_accc::bitstream::Bitstream::insert_record`]:
+//! ## So what is this useful for?
 //!
-//! | DXIL op | code | operands |
-//! | --- | --- | --- |
-//! | `dx.op.atomicCompareExchange.i32` | 79 | `[79, handle, off0, off1, off2, 0, 1]` |
-//! | `dx.op.barrier` | 80 | `[80, 2]` (device-scope, acquire/release) |
-//! | `dx.op.atomicBinOp.i32` (Exchange) | 78 | `[78, handle, 8, off0, off1, off2, 0]` |
+//! It exercises the whole plumbing — locate the call, take its handle and
+//! offsets, insert records around it, renumber, and rebuild the container with
+//! the new `SizeInUint32` and chunk offsets — on a real module, and LLVM's
+//! `llvm-bcanalyzer` accepts the result. It is **not** a working lowering:
+//! a caller still gets no 32-bit split and D3DMetal still will not run the
+//! atomic.
 //!
-//! The opcodes and operand orders are read from the measured fixture,
-//! `tests/conformance/test_d3dmetal_gpu_limits/shaders/lock64_image.h`.
+//! ## Subset
 //!
-//! ## Honest limits
+//! **S1**: one raw-buffer `InterlockedAdd` (the first atomic). The lock word
+//! is the 32-bit `uint` at `lock_offset` of the **same** raw buffer, chosen so
+//! no descriptor-table change is needed. A typed UAV, a wave-using kernel, a
+//! non-`Add` first atomic, a zero cap, or an unresolved resource kind returns
+//! [`Emit::Unsupported`].
 //!
-//! - **The load/add/store of the two halves is not emitted.** A raw-buffer
-//!   `InterlockedAdd` on `i64` reads and writes one 64-bit location; splitting
-//!   it into two 32-bit `rawBufferLoad`/`rawBufferStore` pairs with a carry
-//!   needs value IDs the inserted records produce, and this module does not
-//!   construct value references. Until that lands, this emission wraps the
-//!   original atomic call in the lock protocol rather than replacing it, so a
-//!   caller gets **lock ordering around the call**, not a 32-bit split.
-//! - The 16-byte `DXBC` digest is left stale, as `dxil-wave32` documents.
-//! - Running it needs CrossOver + D3DMetal, which is not on this host.
+//! The 16-byte `DXBC` digest is left stale, as `dxil-wave32` documents.
 
 use std::fmt;
 
