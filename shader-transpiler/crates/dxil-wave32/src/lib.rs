@@ -26,6 +26,19 @@
 //! detects wave operations in the bitcode's string table. Running the
 //! lowered pipeline requires CrossOver + D3DMetal, which is not on this
 //! host. No runtime GPU claim is made.
+//!
+//! ## The container digest is left stale
+//!
+//! A `DXBC` container carries a 16-byte digest at bytes 4..20. This crate
+//! does not recompute it after rewriting `PSV0`, because nothing in the tree
+//! establishes what the digest covers: `dxbc-accc` reads it but never
+//! verifies it, and `shims/d3d12_xs/proxy.cpp` only bounds-checks the header
+//! around it. A receiver that validates the digest against the chunk bytes
+//! would reject a lowered container. Recomputing it needs a recorded answer
+//! to "what does this digest cover", not a guess.
+//!
+//! `a_lowering_leaves_the_container_digest_untouched` pins that behaviour so
+//! the limitation cannot be forgotten or accidentally mistaken for a fix.
 
 use std::fmt;
 
@@ -355,6 +368,34 @@ mod tests {
                 assert!(joined.contains("wavegetlaneindex"), "{ops:?}");
             }
             other => panic!("expected Unsupported, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_lowering_leaves_the_container_digest_untouched() {
+        // The DXBC header's 16-byte digest (bytes 4..20) is not recomputed
+        // after the PSV0 rewrite. Pin that, so the limitation in the module
+        // docs stays true and a future fix has to update this test.
+        let dxil = fixture("none");
+        let bytes = build_dxbc(64, 64, &dxil);
+        let digest_before = &bytes[4..20];
+        match lower_wave64_to_32(&bytes) {
+            Lowered::Lowered(lowered) => {
+                assert_eq!(
+                    &lowered[4..20],
+                    digest_before,
+                    "digest left stale, not rewritten"
+                );
+                // The PSV0 lane fields really did change, so this is a stale
+                // digest over changed bytes rather than a no-op lowering.
+                let psv0_offset = 32 + 2 * 4;
+                let payload_start = psv0_offset + 8;
+                assert_eq!(
+                    read_u32(&lowered, payload_start + WAVE_LANES_MIN_OFFSET),
+                    Some(32)
+                );
+            }
+            other => panic!("expected Lowered, got {other}"),
         }
     }
 
