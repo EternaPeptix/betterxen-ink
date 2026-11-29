@@ -1,25 +1,63 @@
-//! Length-preserving LLVM bitstream inspection and operand rewriting.
+//! LLVM bitstream inspection, in-place operand rewriting, and record insertion.
 //!
-//! This module is the **prerequisite** for replacing a
+//! This module is a **prerequisite** for replacing a
 //! `dx.op.atomicBinOp` call with the 32-bit lock sequence. It is not that
 //! replacement: it does not understand DXIL value numbering or construct the
-//! lock sequence. It only provides a byte-preserving map of the bitstream
-//! and an in-place rewrite of an existing operand.
+//! lock sequence. It provides a byte-preserving map of the bitstream, an
+//! in-place rewrite of an existing operand, and a deliberately narrow
+//! insertion of one new record.
 //!
-//! The supported mutation is deliberately narrow. Fixed-width and VBR
-//! operands in both `UNABBREV_RECORD` and abbreviated records can be changed
-//! when the replacement has exactly the same encoded width. Array elements
-//! are supported when their element encoding is fixed-width or VBR. The
-//! writer refuses Char6, blob, literal, and record-code operands, and refuses
-//! a VBR value whose canonical encoding needs a different number of chunks.
-//! Every refusal is [`BitstreamError::NotRewritable`].
+//! ## In-place operand rewriting
 //!
-//! The writer does **not** insert or remove records, grow a VBR field,
-//! re-flow block word counts, renumber relative value IDs, or re-encode an
-//! abbreviation. Consequently `into_bytes()` always has the same length as
-//! the input. The span walker records the header, every bitstream element,
-//! blob bytes, and all 32-bit alignment padding. [`Bitstream::assert_span_coverage`]
-//! checks that those spans tile the complete input without gaps or overlaps.
+//! Fixed-width and VBR operands in both `UNABBREV_RECORD` and abbreviated
+//! records can be changed when the replacement has exactly the same encoded
+//! width. Array elements are supported when their element encoding is
+//! fixed-width or VBR. The writer refuses Char6, blob, literal, and
+//! record-code operands, and refuses a VBR value whose canonical encoding
+//! needs a different number of chunks. Every refusal is
+//! [`BitstreamError::NotRewritable`].
+//!
+//! ## Record insertion
+//!
+//! [`Bitstream::insert_record`] inserts **one** record, encoded with the
+//! `UNABBREV_RECORD` code, immediately before or after a record located by
+//! [`RecordTarget`]. It does not choose an abbreviation: an inserted record
+//! is always unabbreviated, even when an application abbreviation would
+//! encode it more compactly. Block contents are re-emitted rather than
+//! spliced, so every bit after the insertion point may move. On exit from
+//! each enclosing block the writer re-pads the block body to a 32-bit
+//! boundary and writes the new word count into that block's 32-bit
+//! `ENTER_SUBBLOCK` length field. Length changes are recorded from the
+//! innermost block outwards in [`Insertion::block_lengths`]. LLVM encodes
+//! block lengths as a fixed 32-bit field, so a new count that does not fit
+//! `u32` is refused with [`BitstreamError::NotRewritable`]; there is no VBR
+//! block-length field to grow in this format.
+//!
+//! Insertion **does not renumber relative value IDs and does not account for
+//! how many values the new record defines.** For a `module_version >= 1`
+//! stream, LLVM value IDs are back-relative: a record that defines a value
+//! shifts every later reference. The caller must therefore declare the
+//! insertion's value semantics through [`InsertedValueSemantics`]. The only
+//! accepted declaration is [`InsertedValueSemantics::DoesNotDefineValue`]:
+//! for that case the value sequence is unchanged, so references before and
+//! after the insertion keep their existing IDs. [`InsertedValueSemantics::
+//! DefinesValue`] and [`InsertedValueSemantics::Unknown`] are refused, even
+//! on a `module_version == 0` stream, because this writer does not renumber
+//! and a silent mis-numbering is worse than a refusal. A target with no
+//! containing block (a top-level record) is refused for the same reason:
+//! there is no block length to re-flow. Every refusal is
+//! [`BitstreamError::NotRewritable`] and leaves the stream unchanged.
+//!
+//! The writer still does **not** remove records, grow a rewritten VBR
+//! operand, re-encode an abbreviation, select an abbreviation for an inserted
+//! record, renumber relative value IDs, or adjust any value-ID-dependent
+//! record. `replace_operand` remains length-preserving; only `insert_record`
+//! changes the stream length. The span walker records the header, every
+//! bitstream element, blob bytes, and all 32-bit alignment padding.
+//! [`Bitstream::assert_span_coverage`] checks that those spans tile the
+//! complete input without gaps or overlaps, and the rebuilt stream is
+//! re-parsed before it is returned, so the same invariant holds after an
+//! insertion.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,6 +69,10 @@ const DEFINE_ABBREV: u64 = 2;
 const UNABBREV_RECORD: u64 = 3;
 const FIRST_APPLICATION_ABBREV: u64 = 4;
 const BLOCKINFO_BLOCK_ID: u64 = 0;
+const MODULE_BLOCK_ID: u64 = 8;
+#[cfg(test)]
+const FUNCTION_BLOCK_ID: u64 = 12;
+const MODULE_CODE_VERSION: u64 = 1;
 const MAX_CODE_SIZE: u32 = 64;
 const MAX_RECORD_VALUES: usize = 1_000_000;
 const MAX_BLOCK_DEPTH: usize = 64;
@@ -163,7 +205,64 @@ pub struct OperandChange {
     pub width_bits: usize,
 }
 
-/// A parsed, byte-preserving LLVM bitstream.
+/// The side on which the new record should be inserted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertPosition {
+    Before,
+    After,
+}
+
+/// The caller's declaration of how the inserted record participates in LLVM
+/// value numbering. The writer does not infer this from the opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertedValueSemantics {
+    /// The record does not add a value to the stream's value-ID sequence.
+    DoesNotDefineValue,
+    /// The record defines at least one value. This writer cannot renumber
+    /// the references that would have to move, so this is refused.
+    DefinesValue,
+    /// The caller cannot establish whether the record defines a value.
+    Unknown,
+}
+
+/// The old and new length, in 32-bit words, of one enclosing block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockLengthChange {
+    pub block_id: u64,
+    /// One for a top-level block, two for a nested block, and so on.
+    pub depth: usize,
+    pub old_words: u32,
+    pub new_words: u32,
+}
+
+/// Details of a successful one-record insertion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Insertion {
+    /// Location of the inserted record in the rebuilt stream.
+    pub record: RecordLocation,
+    pub old_byte_len: usize,
+    pub new_byte_len: usize,
+    /// Every ancestor whose fixed 32-bit word count changed, innermost out.
+    pub block_lengths: Vec<BlockLengthChange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertSide {
+    Before,
+    After,
+}
+
+struct InsertionRequest {
+    target_record_index: usize,
+    target_block_id: u64,
+    position: InsertSide,
+    code: u64,
+    operands: Vec<u64>,
+    emitted: bool,
+}
+
+/// A parsed LLVM bitstream. Parsing is byte-preserving; insertion may grow
+/// the stream, while in-place operand replacement remains length-preserving.
 #[derive(Debug, Clone)]
 pub struct Bitstream {
     bytes: Vec<u8>,
@@ -225,6 +324,19 @@ impl Bitstream {
     /// Iterate over decoded records in stream order.
     pub fn records(&self) -> impl Iterator<Item = &BitstreamRecord> {
         self.records.iter()
+    }
+
+    /// The module's declared value-numbering version, when the stream has a
+    /// module block. `module_version >= 1` uses back-relative value IDs.
+    pub fn module_version(&self) -> Option<u64> {
+        self.records
+            .iter()
+            .find(|record| {
+                record.block_id == Some(MODULE_BLOCK_ID)
+                    && record.code == MODULE_CODE_VERSION
+                    && record.operands.len() == 1
+            })
+            .and_then(|record| record.operands.first().copied())
     }
 
     /// Locate a record without changing the stream.
@@ -345,7 +457,86 @@ impl Bitstream {
         })
     }
 
-    /// Return the patched stream. Its length is exactly the input length.
+    /// Insert one `UNABBREV_RECORD` before or after a located record.
+    ///
+    /// The new record is always unabbreviated. All enclosing block lengths
+    /// and alignment padding are rebuilt. The caller must declare that the
+    /// record defines no value: relative value IDs are not renumbered, and
+    /// `DefinesValue`/`Unknown` are refused. See the module documentation for
+    /// the exact `module_version >= 1` hazard.
+    pub fn insert_record(
+        &mut self,
+        target: RecordTarget,
+        position: InsertPosition,
+        code: u64,
+        operands: &[u64],
+        value_semantics: InsertedValueSemantics,
+    ) -> Result<Insertion> {
+        if value_semantics != InsertedValueSemantics::DoesNotDefineValue {
+            return Err(BitstreamError::NotRewritable(
+                "insertion does not renumber relative value IDs; only a record that defines no value is accepted"
+                    .to_string(),
+            ));
+        }
+        if operands.len() > MAX_RECORD_VALUES {
+            return Err(BitstreamError::NotRewritable(
+                "inserted record has too many operands".to_string(),
+            ));
+        }
+        let location = self
+            .locate(target)
+            .ok_or(BitstreamError::Invalid("record target not found"))?;
+        let target_block_id = location.block_id.ok_or_else(|| {
+            BitstreamError::NotRewritable(
+                "top-level insertion has no enclosing block length to re-flow".to_string(),
+            )
+        })?;
+        let position = match position {
+            InsertPosition::Before => InsertSide::Before,
+            InsertPosition::After => InsertSide::After,
+        };
+        let old_byte_len = self.bytes.len();
+        let request = InsertionRequest {
+            target_record_index: location.record_index,
+            target_block_id,
+            position,
+            code,
+            operands: operands.to_vec(),
+            emitted: false,
+        };
+        let (bytes, block_lengths) = Parser::rewrite(&self.bytes, request)?;
+        let block_lengths: Vec<_> = block_lengths
+            .into_iter()
+            .filter(|change| change.new_words != change.old_words)
+            .collect();
+        let rebuilt = Self::parse(&bytes)?;
+        let inserted_index = location.record_index + usize::from(position == InsertSide::After);
+        let record = rebuilt
+            .records
+            .get(inserted_index)
+            .filter(|record| record.code == code && record.operands == operands)
+            .ok_or(BitstreamError::Invalid(
+                "inserted record is missing after re-parsing",
+            ))?;
+        let insertion = Insertion {
+            record: RecordLocation {
+                record_index: inserted_index,
+                start_bit: record.start_bit,
+                end_bit: record.end_bit,
+                block_id: record.block_id,
+                code: record.code,
+                occurrence: record.occurrence,
+            },
+            old_byte_len,
+            new_byte_len: bytes.len(),
+            block_lengths,
+        };
+        *self = rebuilt;
+        Ok(insertion)
+    }
+
+    /// Return the patched stream. An unchanged stream and an in-place
+    /// operand rewrite retain the input length; insertion may grow it.
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
@@ -380,6 +571,15 @@ struct Scope {
     end_bit: usize,
     parent_code_size: u32,
     parent_abbrevs: Vec<Abbrev>,
+    output_block: Option<OutputBlock>,
+}
+
+struct OutputBlock {
+    block_id: u64,
+    depth: usize,
+    old_words: u32,
+    length_start_bit: usize,
+    body_start_bit: usize,
 }
 
 struct Parser<'a> {
@@ -391,6 +591,8 @@ struct Parser<'a> {
     spans: Vec<Span>,
     records: Vec<BitstreamRecord>,
     occurrences: BTreeMap<(Option<u64>, u64), usize>,
+    insertion: Option<InsertionRequest>,
+    block_lengths: Vec<BlockLengthChange>,
 }
 
 #[derive(Clone, Copy)]
@@ -428,7 +630,87 @@ impl<'a> Parser<'a> {
             spans,
             records: Vec::new(),
             occurrences: BTreeMap::new(),
+            insertion: None,
+            block_lengths: Vec::new(),
         })
+    }
+
+    fn rewrite(
+        bytes: &'a [u8],
+        insertion: InsertionRequest,
+    ) -> Result<(Vec<u8>, Vec<BlockLengthChange>)> {
+        let mut parser = Self::new(bytes)?;
+        parser.bits.enable_output();
+        parser.insertion = Some(insertion);
+        parser.parse_top_level()?;
+        let Some(request) = parser.insertion.take() else {
+            return Err(BitstreamError::Invalid("insertion request was lost"));
+        };
+        if !request.emitted {
+            return Err(BitstreamError::Invalid(
+                "insertion target was not reached during rewrite",
+            ));
+        }
+        let output = parser.bits.take_output().ok_or(BitstreamError::Invalid(
+            "bitstream rewrite produced no bytes",
+        ))?;
+        Ok((output, parser.block_lengths))
+    }
+
+    fn try_insert(&mut self, side: InsertSide, block_id: Option<u64>, depth: usize) -> Result<()> {
+        let should_insert = {
+            let Some(request) = self.insertion.as_ref() else {
+                return Ok(());
+            };
+            !request.emitted
+                && self.records.len()
+                    == request.target_record_index
+                        + usize::from(request.position == InsertSide::After)
+                && request.position == side
+                && block_id == Some(request.target_block_id)
+        };
+        if !should_insert {
+            return Ok(());
+        }
+        if depth == 0 {
+            return Err(BitstreamError::NotRewritable(
+                "record insertion requires an enclosing block".to_string(),
+            ));
+        }
+        let request = self.insertion.as_mut().expect("request checked above");
+        let code = request.code;
+        let operands = request.operands.clone();
+        self.emit_unabbrev_record(code, &operands)?;
+        self.insertion.as_mut().expect("request").emitted = true;
+        Ok(())
+    }
+
+    fn emit_unabbrev_record(&mut self, code: u64, operands: &[u64]) -> Result<()> {
+        if self.code_size == 0
+            || self.code_size > MAX_CODE_SIZE
+            || UNABBREV_RECORD >= 1u64 << self.code_size
+        {
+            return Err(BitstreamError::NotRewritable(
+                "UNABBREV_RECORD does not fit this block's code size".to_string(),
+            ));
+        }
+        if operands.len() > MAX_RECORD_VALUES {
+            return Err(BitstreamError::NotRewritable(
+                "inserted record has too many operands".to_string(),
+            ));
+        }
+        self.bits.write_raw(self.code_size, UNABBREV_RECORD)?;
+        self.bits.write_vbr(6, code)?;
+        self.bits.write_vbr(
+            6,
+            u64::try_from(operands.len()).map_err(|_| {
+                BitstreamError::NotRewritable("operand count does not fit in u64".to_string())
+            })?,
+        )?;
+        for operand in operands {
+            self.bits.write_vbr(6, *operand)?;
+        }
+        Ok(())
     }
 
     fn parse_top_level(&mut self) -> Result<()> {
@@ -437,6 +719,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let start = self.bits.pos;
+            self.try_insert(InsertSide::Before, None, 0)?;
             let id = self.bits.read(self.code_size)?;
             match id {
                 END_BLOCK => {
@@ -456,9 +739,11 @@ impl<'a> Parser<'a> {
                 }
                 UNABBREV_RECORD => {
                     self.read_unabbrev_record(start, None, 0)?;
+                    self.try_insert(InsertSide::After, None, 0)?;
                 }
                 _ => {
                     self.read_abbrev_record(id, start, None, 0)?;
+                    self.try_insert(InsertSide::After, None, 0)?;
                 }
             }
         }
@@ -524,7 +809,9 @@ impl<'a> Parser<'a> {
         self.push_simple_span(enter_kind, start, parent_depth, Some(block_id), None, None);
         self.align32(parent_depth, Some(block_id))?;
         let length_start = self.bits.pos;
+        let output_length_start = self.bits.output_position();
         let words = self.bits.read(32)?;
+        let output_body_start = self.bits.output_position();
         self.push_simple_span(
             SpanKind::BlockLength,
             length_start,
@@ -549,10 +836,22 @@ impl<'a> Parser<'a> {
         let parent_abbrevs = std::mem::take(&mut self.abbrevs);
         self.code_size = code_size as u32;
         self.abbrevs = self.block_info.get(&block_id).cloned().unwrap_or_default();
+        let output_block = match (output_length_start, output_body_start) {
+            (Some(length_start_bit), Some(body_start_bit)) => Some(OutputBlock {
+                block_id,
+                depth: parent_depth,
+                old_words: words as u32,
+                length_start_bit,
+                body_start_bit,
+            }),
+            (None, None) => None,
+            _ => return Err(BitstreamError::Invalid("partial bitstream rewrite state")),
+        };
         self.scopes.push(Scope {
             end_bit,
             parent_code_size,
             parent_abbrevs,
+            output_block,
         });
         let depth = parent_depth + 1;
         let mut blockinfo_bid = None;
@@ -573,6 +872,7 @@ impl<'a> Parser<'a> {
                 return Err(BitstreamError::Invalid("missing END_BLOCK"));
             }
             let start = self.bits.pos;
+            self.try_insert(InsertSide::Before, Some(block_id), depth)?;
             let id = self.bits.read(self.code_size)?;
             match id {
                 END_BLOCK => {
@@ -591,6 +891,9 @@ impl<'a> Parser<'a> {
                         ));
                     }
                     let scope = self.scopes.pop().expect("scope");
+                    if let Some(output_block) = scope.output_block {
+                        self.finish_output_block(output_block)?;
+                    }
                     self.code_size = scope.parent_code_size;
                     self.abbrevs = scope.parent_abbrevs;
                     return Ok(());
@@ -621,6 +924,7 @@ impl<'a> Parser<'a> {
                 UNABBREV_RECORD => {
                     let record_index = self.records.len();
                     let record = self.read_unabbrev_record(start, Some(block_id), depth)?;
+                    self.try_insert(InsertSide::After, Some(block_id), depth)?;
                     if in_blockinfo && record.code == 1 {
                         let Some(&bid) = record.operands.first() else {
                             return Err(BitstreamError::Invalid("empty SETBID"));
@@ -632,6 +936,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     let record_index = self.records.len();
                     let record = self.read_abbrev_record(id, start, Some(block_id), depth)?;
+                    self.try_insert(InsertSide::After, Some(block_id), depth)?;
                     if in_blockinfo && record.code == 1 {
                         let Some(&bid) = record.operands.first() else {
                             return Err(BitstreamError::Invalid("empty SETBID"));
@@ -929,7 +1234,14 @@ impl<'a> Parser<'a> {
             return Err(BitstreamError::Truncated);
         }
         if aligned > start {
-            self.bits.jump(aligned)?;
+            if self.bits.output_position().is_some() {
+                // Source padding belongs to the old layout. Skip it and emit
+                // zero padding for the rebuilt layout instead.
+                self.bits.jump_without_output(aligned)?;
+                self.bits.align_output32()?;
+            } else {
+                self.bits.jump(aligned)?;
+            }
             self.push_simple_span(
                 SpanKind::AlignmentPadding,
                 start,
@@ -938,7 +1250,42 @@ impl<'a> Parser<'a> {
                 None,
                 None,
             );
+        } else {
+            self.bits.align_output32()?;
         }
+        Ok(())
+    }
+
+    fn finish_output_block(&mut self, block: OutputBlock) -> Result<()> {
+        let end_bit = self
+            .bits
+            .output_position()
+            .ok_or(BitstreamError::Invalid("missing rebuilt block"))?;
+        let body_bits =
+            end_bit
+                .checked_sub(block.body_start_bit)
+                .ok_or(BitstreamError::Invalid(
+                    "rebuilt block body moved backwards",
+                ))?;
+        if !body_bits.is_multiple_of(32) {
+            return Err(BitstreamError::Invalid(
+                "rebuilt block body is not 32-bit aligned",
+            ));
+        }
+        let new_words = u32::try_from(body_bits / 32).map_err(|_| {
+            BitstreamError::NotRewritable(format!(
+                "block {} needs more than the fixed 32-bit length field can encode",
+                block.block_id
+            ))
+        })?;
+        self.bits
+            .overwrite_output(block.length_start_bit, 32, u64::from(new_words))?;
+        self.block_lengths.push(BlockLengthChange {
+            block_id: block.block_id,
+            depth: block.depth,
+            old_words: block.old_words,
+            new_words,
+        });
         Ok(())
     }
 
@@ -974,19 +1321,87 @@ impl<'a> Parser<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default)]
+struct BitWriter {
+    bytes: Vec<u8>,
+    pos: usize,
+}
+
+impl BitWriter {
+    fn write(&mut self, width: u32, value: u64) -> Result<()> {
+        if width > 64 {
+            return Err(BitstreamError::Invalid("bit write width"));
+        }
+        for bit in 0..width as usize {
+            let at = self.pos;
+            if at / 8 == self.bytes.len() {
+                self.bytes.push(0);
+            }
+            let mask = 1u8 << (at % 8);
+            if (value >> bit) & 1 != 0 {
+                self.bytes[at / 8] |= mask;
+            } else {
+                self.bytes[at / 8] &= !mask;
+            }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+
+    fn align32(&mut self) -> Result<()> {
+        let aligned = self
+            .pos
+            .checked_add(31)
+            .map(|position| position & !31)
+            .ok_or(BitstreamError::Truncated)?;
+        while self.pos < aligned {
+            self.write(1, 0)?;
+        }
+        Ok(())
+    }
+
+    fn overwrite(&mut self, start_bit: usize, width: u32, value: u64) -> Result<()> {
+        write_bits(&mut self.bytes, start_bit, width, value)
+    }
+}
+
 struct Bits<'a> {
     bytes: &'a [u8],
     pos: usize,
+    output: Option<BitWriter>,
 }
 
 impl<'a> Bits<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            output: None,
+        }
     }
 
     fn len_bits(&self) -> usize {
         self.bytes.len().saturating_mul(8)
+    }
+
+    fn enable_output(&mut self) {
+        if self.output.is_none() {
+            self.output = Some(BitWriter::default());
+            assert_eq!(self.pos, 32, "magic is read before enabling output");
+            self.output
+                .as_mut()
+                .expect("output")
+                .write(32, u64::from(u32::from_le_bytes(BC_MAGIC)))
+                .expect("magic fits in a new output");
+        }
+    }
+
+    fn output_position(&self) -> Option<usize> {
+        self.output.as_ref().map(|output| output.pos)
+    }
+
+    fn take_output(&mut self) -> Option<Vec<u8>> {
+        self.output.take().map(|output| output.bytes)
     }
 
     fn read(&mut self, width: u32) -> Result<u64> {
@@ -1003,12 +1418,14 @@ impl<'a> Bits<'a> {
         if end > self.len_bits() {
             return Err(BitstreamError::Truncated);
         }
+        let start = self.pos;
         let mut value = 0u64;
         for bit in 0..width as usize {
             let at = self.pos + bit;
             value |= u64::from((self.bytes[at / 8] >> (at % 8)) & 1) << bit;
         }
         self.pos = end;
+        self.copy_to_output(start, end)?;
         Ok(value)
     }
 
@@ -1043,6 +1460,15 @@ impl<'a> Bits<'a> {
         if bit > self.len_bits() {
             return Err(BitstreamError::Truncated);
         }
+        let start = self.pos;
+        self.pos = bit;
+        self.copy_to_output(start, bit)
+    }
+
+    fn jump_without_output(&mut self, bit: usize) -> Result<()> {
+        if bit > self.len_bits() {
+            return Err(BitstreamError::Truncated);
+        }
         self.pos = bit;
         Ok(())
     }
@@ -1058,7 +1484,64 @@ impl<'a> Bits<'a> {
             .get(start..end)
             .ok_or(BitstreamError::Truncated)?;
         self.pos = end * 8;
+        self.copy_to_output(self.pos - len * 8, self.pos)?;
         Ok(result)
+    }
+
+    fn write_raw(&mut self, width: u32, value: u64) -> Result<()> {
+        match &mut self.output {
+            Some(output) => output.write(width, value),
+            None => Err(BitstreamError::Invalid(
+                "record insertion requires a rewriting parser",
+            )),
+        }
+    }
+
+    fn write_vbr(&mut self, width: u32, value: u64) -> Result<()> {
+        let chunks = vbr_chunks(value, width)?;
+        let payload = width - 1;
+        let mask = (1u64 << payload) - 1;
+        let mut remaining = value;
+        for index in 0..chunks {
+            let part = remaining & mask;
+            remaining >>= payload;
+            let chunk = part
+                | if index + 1 < chunks {
+                    1u64 << payload
+                } else {
+                    0
+                };
+            self.write_raw(width, chunk)?;
+        }
+        Ok(())
+    }
+
+    fn align_output32(&mut self) -> Result<()> {
+        if let Some(output) = &mut self.output {
+            output.align32()?;
+        }
+        Ok(())
+    }
+
+    fn overwrite_output(&mut self, start_bit: usize, width: u32, value: u64) -> Result<()> {
+        match &mut self.output {
+            Some(output) => output.overwrite(start_bit, width, value),
+            None => Err(BitstreamError::Invalid("missing rebuilt stream")),
+        }
+    }
+
+    fn copy_to_output(&mut self, start: usize, end: usize) -> Result<()> {
+        if start > end || end > self.len_bits() {
+            return Err(BitstreamError::Truncated);
+        }
+        let Some(output) = &mut self.output else {
+            return Ok(());
+        };
+        for at in start..end {
+            let bit = u64::from((self.bytes[at / 8] >> (at % 8)) & 1);
+            output.write(1, bit)?;
+        }
+        Ok(())
     }
 }
 
@@ -1148,6 +1631,149 @@ mod tests {
     const DXC_ATOMIC64: &[u8] = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
     const DXC_WAVE64: &[u8] = include_bytes!("../tests/fixtures/dxc_wave64_lanes.bc");
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordSnapshot {
+        block_id: Option<u64>,
+        code: u64,
+        occurrence: usize,
+        operands: Vec<u64>,
+        blob: Option<Vec<u8>>,
+    }
+
+    fn snapshot(stream: &Bitstream) -> Vec<RecordSnapshot> {
+        stream
+            .records()
+            .map(|record| RecordSnapshot {
+                block_id: record.block_id,
+                code: record.code,
+                occurrence: record.occurrence,
+                operands: record.operands.clone(),
+                blob: record.blob.clone(),
+            })
+            .collect()
+    }
+
+    fn target_for(record: &BitstreamRecord) -> RecordTarget {
+        RecordTarget {
+            block_id: record.block_id,
+            code: record.code,
+            occurrence: record.occurrence,
+        }
+    }
+
+    fn function_edge_target(stream: &Bitstream, last: bool) -> RecordTarget {
+        let mut records = stream
+            .records()
+            .filter(|record| record.block_id == Some(FUNCTION_BLOCK_ID));
+        let record = if last {
+            records.last().expect("function block record")
+        } else {
+            records.next().expect("function block record")
+        };
+        target_for(record)
+    }
+
+    fn declared_block_words(stream: &Bitstream) -> Vec<(u64, usize, u32)> {
+        stream
+            .spans()
+            .iter()
+            .filter(|span| span.kind == SpanKind::BlockLength)
+            .map(|span| {
+                assert_eq!(span.width_bits(), 32);
+                assert_eq!(span.start_bit % 32, 0);
+                let byte = span.start_bit / 8;
+                let words = u32::from_le_bytes(
+                    stream.as_bytes()[byte..byte + 4]
+                        .try_into()
+                        .expect("block length word"),
+                );
+                (span.block_id.expect("block length ID"), span.depth, words)
+            })
+            .collect()
+    }
+
+    fn assert_real_module_insertion(position: InsertPosition) {
+        let before = Bitstream::parse(DXC_ATOMIC64).unwrap();
+        assert_eq!(before.module_version(), Some(1));
+        let target = function_edge_target(&before, position == InsertPosition::After);
+        let before_records = snapshot(&before);
+        let before_lengths = declared_block_words(&before);
+        let mut stream = before.clone();
+        let insertion = stream
+            .insert_record(
+                target,
+                position,
+                62,
+                &[0, 31, 32, 1023],
+                InsertedValueSemantics::DoesNotDefineValue,
+            )
+            .unwrap();
+        assert!(insertion.new_byte_len > insertion.old_byte_len);
+        assert_eq!(insertion.old_byte_len, DXC_ATOMIC64.len());
+        assert_eq!(insertion.new_byte_len, stream.as_bytes().len());
+        assert_eq!(insertion.record.code, 62);
+        assert_eq!(insertion.record.block_id, Some(FUNCTION_BLOCK_ID));
+        assert!(
+            stream
+                .spans()
+                .iter()
+                .filter(|span| span.record_index == Some(insertion.record.record_index))
+                .all(|span| span.kind == SpanKind::UnabbrevRecord)
+        );
+        stream.assert_span_coverage().unwrap();
+
+        let after_records = snapshot(&stream);
+        assert_eq!(after_records.len(), before_records.len() + 1);
+        let inserted = &after_records[insertion.record.record_index];
+        assert_eq!(inserted.code, 62);
+        assert_eq!(inserted.operands, vec![0, 31, 32, 1023]);
+        let mut retained = after_records.clone();
+        retained.remove(insertion.record.record_index);
+        assert_eq!(retained, before_records);
+
+        let after_lengths = declared_block_words(&stream);
+        assert_eq!(after_lengths.len(), before_lengths.len());
+        assert!(!insertion.block_lengths.is_empty());
+        assert_eq!(
+            insertion.block_lengths.last().unwrap().block_id,
+            MODULE_BLOCK_ID
+        );
+        for change in &insertion.block_lengths {
+            assert!(change.new_words > change.old_words);
+            let old = before_lengths
+                .iter()
+                .find(|(id, depth, _)| *id == change.block_id && *depth == change.depth)
+                .expect("old enclosing block");
+            let new = after_lengths
+                .iter()
+                .find(|(id, depth, _)| *id == change.block_id && *depth == change.depth)
+                .expect("new enclosing block");
+            assert_eq!(old.2, change.old_words);
+            assert_eq!(new.2, change.new_words);
+        }
+        let changed_lengths: Vec<_> = before_lengths
+            .iter()
+            .zip(&after_lengths)
+            .filter(|(old, new)| old != new)
+            .map(|(_, new)| (new.0, new.1))
+            .collect();
+        let reported_lengths: Vec<_> = insertion
+            .block_lengths
+            .iter()
+            .map(|change| (change.block_id, change.depth))
+            .collect();
+        assert_eq!(changed_lengths.len(), reported_lengths.len());
+        for change in &reported_lengths {
+            assert!(changed_lengths.contains(change));
+        }
+
+        let bytes = stream.into_bytes();
+        let reparsed = Bitstream::parse(&bytes).unwrap();
+        reparsed.assert_span_coverage().unwrap();
+        assert_eq!(snapshot(&reparsed), after_records);
+        assert_eq!(reparsed.into_bytes(), bytes);
+    }
+
     fn fixtures() -> [(&'static str, &'static [u8]); 7] {
         [
             ("a64", A64),
@@ -1158,6 +1784,89 @@ mod tests {
             ("dxc_atomic64_buffer", DXC_ATOMIC64),
             ("dxc_wave64_lanes", DXC_WAVE64),
         ]
+    }
+
+    #[test]
+    fn unabbrev_record_can_be_inserted_at_function_start_in_a_real_module() {
+        assert_real_module_insertion(InsertPosition::Before);
+    }
+
+    #[test]
+    fn unabbrev_record_can_be_inserted_at_function_end_in_a_real_module() {
+        assert_real_module_insertion(InsertPosition::After);
+    }
+
+    #[test]
+    fn every_fixture_can_insert_a_value_free_record_and_round_trip() {
+        for (name, fixture) in fixtures() {
+            let before =
+                Bitstream::parse(fixture).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let Some(target) = before
+                .records()
+                .find(|record| record.block_id.is_some())
+                .map(target_for)
+            else {
+                panic!("{name}: no record inside a block");
+            };
+            let before_records = snapshot(&before);
+            let mut stream = before.clone();
+            let insertion = stream
+                .insert_record(
+                    target,
+                    InsertPosition::Before,
+                    62,
+                    &[0, 31, 32, 1023],
+                    InsertedValueSemantics::DoesNotDefineValue,
+                )
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(insertion.new_byte_len > insertion.old_byte_len, "{name}");
+            stream
+                .assert_span_coverage()
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let after_records = snapshot(&stream);
+            assert_eq!(after_records.len(), before_records.len() + 1, "{name}");
+            let mut retained = after_records.clone();
+            retained.remove(insertion.record.record_index);
+            assert_eq!(retained, before_records, "{name}");
+            let bytes = stream.into_bytes();
+            let reparsed =
+                Bitstream::parse(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(reparsed.into_bytes(), bytes, "{name}");
+        }
+    }
+
+    #[test]
+    fn inserting_a_value_defining_record_is_refused_without_relative_id_renumbering() {
+        let mut stream = Bitstream::parse(DXC_ATOMIC64).unwrap();
+        assert_eq!(stream.module_version(), Some(1));
+        let target = function_edge_target(&stream, false);
+        let original = stream.as_bytes().to_vec();
+        let result = stream.insert_record(
+            target,
+            InsertPosition::Before,
+            62,
+            &[],
+            InsertedValueSemantics::DefinesValue,
+        );
+        assert!(matches!(result, Err(BitstreamError::NotRewritable(_))));
+        assert_eq!(stream.as_bytes(), original);
+    }
+
+    #[test]
+    fn unchanged_in_place_operand_rewrite_still_emits_identical_bytes() {
+        let mut stream = Bitstream::parse(DX64).unwrap();
+        let target = stream
+            .records()
+            .find(|record| {
+                record.block_id == Some(11)
+                    && record.code == 4
+                    && record.operands.first() == Some(&2)
+            })
+            .map(target_for)
+            .expect("the AtomicBinOp operation constant");
+        let change = stream.replace_operand(target, 0, 2).unwrap();
+        assert_eq!(change.old_value, 2);
+        assert_eq!(stream.into_bytes(), DX64);
     }
 
     #[test]
