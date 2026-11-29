@@ -1,0 +1,64 @@
+// Native harness for shims/xcrdapi/gdeflate.cpp: the same translation unit the
+// shim DLL builds, compiled for the host so the codec can be exercised without
+// Wine. Not part of the CMake build.
+#include "gdeflate.h"
+#include "gdeflate_fixtures.h"
+
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+
+void expect(bool condition, const char* what) {
+    if (!condition) {
+        std::fprintf(stderr, "native gdeflate: FAIL %s\n", what);
+        ++failures;
+    }
+}
+
+bool decodes(const unsigned char* in, std::size_t in_size, unsigned char* out, std::size_t out_size) {
+    return bx::gdeflate::decompress(in, in_size, out, out_size);
+}
+
+} // namespace
+
+int main() {
+    {
+        std::vector<unsigned char> out(64, 0xA5);
+        expect(decodes(kStoredPage, sizeof(kStoredPage), out.data(), out.size()), "64-byte page decodes");
+        bool match = true;
+        for (unsigned i = 0; i < 64; ++i) {
+            if (out[i] != static_cast<unsigned char>(i * 17u + 3u)) match = false;
+        }
+        expect(match, "64-byte page matches i*17+3");
+    }
+    {
+        constexpr std::size_t n = 70000;
+        std::vector<unsigned char> out(n, 0xA5);
+        expect(decodes(kTwoPage, sizeof(kTwoPage), out.data(), out.size()), "two-page stream decodes");
+        bool match = true;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (out[i] != static_cast<unsigned char>(kTwoPageSource[i % kTwoPageSourcePeriod])) match = false;
+        }
+        expect(match, "two-page stream matches the repeating source");
+    }
+    {
+        // Trailing-byte and truncated variants must be refused, not guessed.
+        std::vector<unsigned char> truncated(kStoredPage, kStoredPage + 16);
+        std::vector<unsigned char> out(64, 0);
+        expect(!decodes(truncated.data(), truncated.size(), out.data(), out.size()), "truncated stream refused");
+        expect(!decodes(kStoredPage, sizeof(kStoredPage), out.data(), 32), "declared size mismatch refused");
+        std::vector<unsigned char> wrong(kStoredPage, kStoredPage + sizeof(kStoredPage));
+        wrong[0] = 0x05;
+        expect(!decodes(wrong.data(), wrong.size(), out.data(), out.size()), "bad codec id refused");
+    }
+    if (failures) {
+        std::fprintf(stderr, "native gdeflate: %d failure(s)\n", failures);
+        return 1;
+    }
+    std::puts("native gdeflate: passed");
+    return 0;
+}

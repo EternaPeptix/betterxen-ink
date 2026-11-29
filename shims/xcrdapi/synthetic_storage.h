@@ -55,6 +55,9 @@ struct Request {
     UINT compression;
     ID3D12Resource* resource = nullptr;
     UINT64 resource_offset = 0;
+    // Uncompressed byte count for a GDeflate request. Zero for uncompressed
+    // requests. For compressed requests this must match the destination size.
+    DWORD uncompressed_size = 0;
 };
 
 inline constexpr UINT compression_none = 0;

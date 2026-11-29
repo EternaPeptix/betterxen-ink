@@ -4,12 +4,16 @@
 // MIT per file, vendored unmodified under dstorage/ (see dstorage/README.md).
 #include "dstorage_mingw.h"
 
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
+#include <vector>
 
 #include "bx_log.h"
+#include "gdeflate.h"
 
 namespace {
 using namespace bx::storage;
@@ -415,7 +419,55 @@ CopyResult copy_staged(HANDLE file, const Request& request) {
     return staged.finish(win32_error());
 }
 
+CopyResult fulfill(HANDLE file, const Request& request);
+
+// Owns a nothrow byte buffer; the shims build with -fno-exceptions, so a
+// std::vector allocation failure would abort the process instead of failing.
+struct Bytes {
+    std::unique_ptr<unsigned char[]> data;
+    std::size_t size = 0;
+
+    bool allocate(std::size_t bytes) {
+        if (!bytes) return true;
+        data.reset(new (std::nothrow) unsigned char[bytes]);
+        if (!data) return false;
+        size = bytes;
+        return true;
+    }
+};
+
+// Reads the compressed source of a GDeflate request and decompresses it. The
+// destination is then written by the ordinary uncompressed path, so memory and
+// buffer destinations share one implementation. A staged GPU copy reads the
+// source synchronously into its own upload resource, so the decompressed
+// buffer may die with this frame.
+CopyResult decompress_gdeflate(HANDLE file, const Request& request) {
+    if (!request.uncompressed_size) return {E_DSTORAGE_DECOMPRESSION_ERROR, false};
+    Bytes compressed;
+    Bytes plain;
+    if (!compressed.allocate(request.size) || !plain.allocate(request.uncompressed_size)) {
+        return {E_OUTOFMEMORY, false};
+    }
+    const HRESULT read_hr = read_bytes(file, request.file_offset, compressed.data.get(), request.source,
+                                       request.size);
+    if (FAILED(read_hr)) return {read_hr, false};
+    if (!bx::gdeflate::decompress(compressed.data.get(), compressed.size, plain.data.get(),
+                                  request.uncompressed_size)) {
+        return {E_DSTORAGE_DECOMPRESSION_ERROR, false};
+    }
+
+    Request plain_request = request;
+    plain_request.compression = compression_none;
+    plain_request.uncompressed_size = 0;
+    plain_request.file = nullptr;
+    plain_request.file_offset = 0;
+    plain_request.source = plain.data.get();
+    plain_request.size = request.uncompressed_size;
+    return fulfill(nullptr, plain_request);
+}
+
 CopyResult fulfill(HANDLE file, const Request& request) {
+    if (request.compression == compression_gdeflate) return decompress_gdeflate(file, request);
     if (request.compression) {
         log_compression(request.compression);
         return {E_NOTIMPL, false};
@@ -466,12 +518,16 @@ public:
             || (request->size && !request->source && !request->file)
             || (request->file && request->file_offset > max_file_offset - request->size)
             || (request->resource && request->size
-                && request->resource_offset > std::numeric_limits<UINT64>::max() - request->size)) {
+                && request->resource_offset > std::numeric_limits<UINT64>::max() - request->size)
+            || (request->compression == compression_gdeflate && !request->uncompressed_size)) {
             return E_INVALIDARG;
         }
         Entry entry{Kind::request, *request};
         if (request->resource) request->resource->AddRef();
-        if (request->file && !request->compression) {
+        // A compressed request reads its source through this file too, so the
+        // handle must be retained for it as well; otherwise the decompressor
+        // sees a null handle and reports E_DSTORAGE_DECOMPRESSION_ERROR.
+        if (request->file) {
             const HRESULT result = request->file->GetHandle(&entry.handle);
             if (FAILED(result)) {
                 if (request->resource) request->resource->Release();
@@ -1014,8 +1070,10 @@ public:
         accept(queue_->EnqueueSetEvent(handle), Kind::event, "EnqueueSetEvent");
     }
 
-    // No compression format is decompressed by this queue.
-    DSTORAGE_COMPRESSION_SUPPORT STDMETHODCALLTYPE GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT) override {
+    // GDeflate is decompressed on the CPU by the vendored NVIDIA libdeflate
+    // decoder; no GPU decompression path exists in this shim.
+    DSTORAGE_COMPRESSION_SUPPORT STDMETHODCALLTYPE GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT format) override {
+        if (format == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) return DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK;
         return DSTORAGE_COMPRESSION_SUPPORT_NONE;
     }
 
@@ -1068,7 +1126,7 @@ private:
 
         const UINT compression = static_cast<UINT>(options.CompressionFormat);
         if (compression == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
-            out->compression = compression_gdeflate; // the engine logs it and fails with E_NOTIMPL
+            out->compression = compression_gdeflate; // decompressed on the CPU by the vendored decoder
         } else if (compression != DSTORAGE_COMPRESSION_FORMAT_NONE) {
             BX_VTABLE_STUB_LOG("IDStorageQueue", kSlotEnqueueRequest,
                                compression == DSTORAGE_COMPRESSION_FORMAT_ZSTD ? "compression_zstd"
@@ -1113,6 +1171,19 @@ private:
             if (request->UncompressedSize && request->UncompressedSize != source_size) {
                 return E_DSTORAGE_INVALID_DESTINATION_SIZE;
             }
+        } else {
+            // The header: for GDeflate the uncompressed size must be given and,
+            // for a memory destination, must exactly equal the destination size.
+            if (!request->UncompressedSize) return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+            if (destination == DSTORAGE_REQUEST_DESTINATION_MEMORY
+                && request->UncompressedSize != destination_size) {
+                return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+            }
+            if (destination == DSTORAGE_REQUEST_DESTINATION_BUFFER
+                && request->UncompressedSize > destination_size) {
+                return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+            }
+            out->uncompressed_size = request->UncompressedSize;
         }
         out->size = source_size;
         return S_OK;
@@ -1424,12 +1495,23 @@ public:
             reject(E_DSTORAGE_INVALID_SOURCE_TYPE, Kind::request, "EnqueueRequest");
             return;
         }
-        if ((request->options & kXboxRequestCompressedBit) != 0) {
-            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_compressed");
-            reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
+        // The inferred Xbox request layout has no separate uncompressed-size
+        // field: `source_size` is the bytes read and `destination_size` is the
+        // destination buffer. For a GDeflate request the destination buffer
+        // holds the whole uncompressed image, so destination_size is taken as
+        // the uncompressed size. That is exact for the memory destination this
+        // adapter supports and is stated rather than assumed silently. The two
+        // sizes are equal only when the compressed source is not smaller.
+        const bool compressed = (request->options & kXboxRequestCompressedBit) != 0;
+        if (!request->destination) {
+            reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
             return;
         }
-        if (!request->destination || request->source_size != request->destination_size) {
+        if (!compressed && request->source_size != request->destination_size) {
+            reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
+            return;
+        }
+        if (compressed && !request->destination_size) {
             reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
             return;
         }
@@ -1437,6 +1519,13 @@ public:
         Request translated{};
         translated.destination = request->destination;
         translated.size = request->source_size;
+        if (compressed) {
+            // The inferred request carries only the compressed flag, not which
+            // format it names; GDeflate is the only format this adapter
+            // decompresses, so that is the interpretation.
+            translated.compression = compression_gdeflate;
+            translated.uncompressed_size = request->destination_size;
+        }
         if (is_memory) {
             if (!request->source_ptr) {
                 reject(E_INVALIDARG, Kind::request, "EnqueueRequest");
