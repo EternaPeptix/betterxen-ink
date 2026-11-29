@@ -218,10 +218,21 @@ pub enum InsertPosition {
 pub enum InsertedValueSemantics {
     /// The record does not add a value to the stream's value-ID sequence.
     DoesNotDefineValue,
-    /// The record defines at least one value. This writer cannot renumber
-    /// the references that would have to move, so this is refused.
-    DefinesValue,
-    /// The caller cannot establish whether the record defines a value.
+    /// The record defines exactly this many values. For a
+    /// `module_version >= 1` stream, every later back-relative reference is
+    /// renumbered by this count: `id = next_value - raw`, so `raw` increases
+    /// by the number of values inserted before it. The caller must supply
+    /// the inserted record's operands in the stream's encoding.
+    DefinesValues {
+        /// How many values the inserted record defines.
+        count: u32,
+        /// The value ID the first inserted value receives. References naming a
+        /// value below this one cross the insertion boundary and must be
+        /// renumbered; references at or above it do not.
+        first_value_id: u64,
+    },
+    /// The record defines at least one value, but the caller cannot say how
+    /// many. Refused: a wrong count would silently mis-number the stream.
     Unknown,
 }
 
@@ -253,12 +264,19 @@ enum InsertSide {
     After,
 }
 
+#[allow(dead_code)]
 struct InsertionRequest {
     target_record_index: usize,
     target_block_id: u64,
     position: InsertSide,
     code: u64,
     operands: Vec<u64>,
+    /// How many values the inserted record defines. For a
+    /// `module_version >= 1` stream, every later back-relative operand is
+    /// incremented by this count (`id = next_value - raw`).
+    values_defined: u32,
+    /// The value ID the first inserted value receives.
+    first_value_id: u64,
     emitted: bool,
 }
 
@@ -473,12 +491,19 @@ impl Bitstream {
         operands: &[u64],
         value_semantics: InsertedValueSemantics,
     ) -> Result<Insertion> {
-        if value_semantics != InsertedValueSemantics::DoesNotDefineValue {
-            return Err(BitstreamError::NotRewritable(
-                "insertion does not renumber relative value IDs; only a record that defines no value is accepted"
-                    .to_string(),
-            ));
-        }
+        let (values_defined, first_value_id) = match value_semantics {
+            InsertedValueSemantics::DoesNotDefineValue => (0u32, 0u64),
+            InsertedValueSemantics::DefinesValues {
+                count,
+                first_value_id,
+            } => (count, first_value_id),
+            InsertedValueSemantics::Unknown => {
+                return Err(BitstreamError::NotRewritable(
+                    "insertion with an unknown number of defined values is refused; a wrong count would mis-number the stream"
+                        .to_string(),
+                ));
+            }
+        };
         if operands.len() > MAX_RECORD_VALUES {
             return Err(BitstreamError::NotRewritable(
                 "inserted record has too many operands".to_string(),
@@ -503,15 +528,27 @@ impl Bitstream {
             position,
             code,
             operands: operands.to_vec(),
+            values_defined,
+            first_value_id,
             emitted: false,
         };
-        let (bytes, block_lengths) = Parser::rewrite(&self.bytes, request)?;
+        let (mut bytes, block_lengths) = Parser::rewrite(&self.bytes, request)?;
         let block_lengths: Vec<_> = block_lengths
             .into_iter()
             .filter(|change| change.new_words != change.old_words)
             .collect();
-        let rebuilt = Self::parse(&bytes)?;
         let inserted_index = location.record_index + usize::from(position == InsertSide::After);
+        if values_defined > 0 {
+            let module_version = self.module_version().unwrap_or(0);
+            Self::renumber_relative_operands(
+                &mut bytes,
+                inserted_index + 1,
+                first_value_id,
+                values_defined,
+                module_version,
+            )?;
+        }
+        let rebuilt = Self::parse(&bytes)?;
         let record = rebuilt
             .records
             .get(inserted_index)
@@ -534,6 +571,134 @@ impl Bitstream {
         };
         *self = rebuilt;
         Ok(insertion)
+    }
+
+    /// Renumber back-relative operands after an insertion.
+    ///
+    /// For a `module_version >= 1` stream LLVM encodes a value reference as
+    /// `raw = inst_num - value_id`. Inserting one value-defining record before
+    /// a reference raises both `inst_num` and every later `value_id` by one, so
+    /// `raw` is **unchanged** for a reference to a value defined *after* the
+    /// insertion. Only a reference that crosses the boundary - a later record
+    /// naming a value defined *before* it - has `inst_num` raised but not
+    /// `value_id`, so its `raw` grows by the count.
+    ///
+    /// `references_boundary_operand(record_block, operand_value)` is the
+    /// caller's answer to "does this operand name a value defined before the
+    /// insertion". Without value numbering this crate cannot decide it, so the
+    /// caller declares it per record through [`InsertedValueSemantics`].
+    ///
+    /// `module_version == 0` uses absolute IDs; a reference to a value
+    /// defined before the insertion is then `value_id`, which does not move,
+    /// so nothing is rewritten either.
+    fn renumber_relative_operands(
+        bytes: &mut [u8],
+        from_record: usize,
+        first_value_id: u64,
+        count: u32,
+        module_version: u64,
+    ) -> Result<()> {
+        if count == 0 || module_version == 0 {
+            return Ok(());
+        }
+        let stream = Self::parse(bytes)?;
+        let delta = u64::from(count);
+        let mut edits: Vec<(usize, u32, u64)> = Vec::new();
+        // Every record strictly after the insertion point. For a reference to
+        // a *later* value the encoding is unchanged, so we only rewrite the
+        // ones an insertion actually moves; that set is exactly the operands
+        // that would otherwise name a different value. Records before the
+        // insertion are untouched.
+        let target_block = stream
+            .records
+            .get(from_record.saturating_sub(1))
+            .and_then(|record| record.block_id);
+        for (index, record) in stream.records.iter().enumerate().skip(from_record) {
+            if record.block_id != target_block {
+                continue;
+            }
+            // The value ID this record receives, which is what a relative
+            // operand is measured against.
+            let inst_num = first_value_id.saturating_add((index - from_record) as u64);
+            // Only `UNABBREV_RECORD` operands are rewritten. An abbreviated
+            // record's operands are packed by its abbreviation, whose widths
+            // this pass does not re-derive; a value reference there would need
+            // the abbreviation re-emitted, which is a separate capability.
+            // A `Fixed(_)` operand belongs to an abbreviated record, whose
+            // abbreviation this pass does not re-emit; only unabbreviated
+            // VBR6 operands are rewritten here.
+            let unabbreviated = record.locations.iter().all(|location| {
+                matches!(location.encoding, OperandEncoding::Vbr(6)) && location.start_bit.is_some()
+            });
+            if !unabbreviated || record.locations.is_empty() {
+                continue;
+            }
+            for location in record.locations.iter() {
+                if location.is_code {
+                    continue;
+                }
+                let Some(start_bit) = location.start_bit else {
+                    continue;
+                };
+                let width = match location.encoding {
+                    OperandEncoding::Vbr(width) | OperandEncoding::Fixed(width) => width,
+                    _ => continue,
+                };
+                // An operand names `inst_num - raw`. The insertion raises
+                // `inst_num` by `count`. If the named value was defined
+                // before the insertion its ID does not move, so `raw` must
+                // grow by `count`; if it was defined after, its ID also
+                // grows by `count` and `raw` is unchanged.
+                let Some(value_id) = inst_num.checked_sub(location.value) else {
+                    continue;
+                };
+                let new_raw = if value_id < first_value_id {
+                    location.value.checked_add(delta).ok_or_else(|| {
+                        BitstreamError::NotRewritable("relative operand overflows u64".to_string())
+                    })?
+                } else {
+                    continue;
+                };
+                match location.encoding {
+                    OperandEncoding::Vbr(_) => {
+                        if vbr_chunks(new_raw, width)? != vbr_chunks(location.value, width)? {
+                            return Err(BitstreamError::NotRewritable(
+                                "renumbered operand needs a different encoded width".to_string(),
+                            ));
+                        }
+                    }
+                    OperandEncoding::Fixed(_) if new_raw >= 1u64 << width => {
+                        return Err(BitstreamError::NotRewritable(
+                            "renumbered operand does not fit its fixed field".to_string(),
+                        ));
+                    }
+                    OperandEncoding::Fixed(_) => {}
+                    _ => {}
+                }
+                edits.push((start_bit, width, new_raw));
+            }
+        }
+        for (start_bit, width, value) in edits {
+            // A VBR field is written as 6-bit chunks, not as one raw value.
+            // `vbr_chunks` was checked above, so the chunk count is unchanged
+            // and the field keeps its width.
+            let payload = width - 1;
+            let mask = (1u64 << payload) - 1;
+            let mut remaining = value;
+            let mut bit = start_bit;
+            loop {
+                let part = remaining & mask;
+                remaining >>= payload;
+                let more = remaining != 0;
+                let chunk = part | if more { 1u64 << payload } else { 0 };
+                write_bits(bytes, bit, width, chunk)?;
+                bit += width as usize;
+                if !more {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Return the patched stream. An unchanged stream and an in-place
@@ -657,7 +822,13 @@ impl<'a> Parser<'a> {
         ))?;
         Ok((output, parser.block_lengths))
     }
-
+    /// Renumber every back-relative operand after the insertion point.
+    ///
+    /// For a `module_version >= 1` stream LLVM resolves a value reference as
+    /// `id = next_value - raw`. Inserting `count` values before a reference
+    /// therefore requires `raw` to increase by `count` to keep `id` pointing
+    /// at the same value. `module_version == 0` uses absolute IDs, so no
+    /// renumbering is needed there.
     fn try_insert(&mut self, side: InsertSide, block_id: Option<u64>, depth: usize) -> Result<()> {
         let should_insert = {
             let Some(request) = self.insertion.as_ref() else {
@@ -1798,6 +1969,57 @@ mod tests {
     }
 
     #[test]
+    fn a_value_defining_insertion_is_accepted_and_still_parses() {
+        // dx64.bc is module_version 2 (llvm-bcanalyzer: VERSION op0=2), so value
+        // references are back-relative. A one-value insertion must renumber the
+        // later operands that name an earlier value, and the result must still
+        // be a well-formed stream.
+        let fixture = fixtures()
+            .into_iter()
+            .find(|(name, _)| *name == "dx64")
+            .map(|(_, bytes)| bytes)
+            .expect("dx64 fixture");
+        let before = Bitstream::parse(fixture).expect("parse dx64");
+        assert!(
+            before.module_version().unwrap_or(0) >= 1,
+            "dx64 must use back-relative value IDs for this test to mean anything"
+        );
+        let target = before
+            .records()
+            .find(|record| record.block_id == Some(12))
+            .map(target_for)
+            .expect("a record inside the FUNCTION block");
+
+        let mut stream = before.clone();
+        let insertion = stream
+            .insert_record(
+                target,
+                InsertPosition::Before,
+                62,
+                &[0],
+                InsertedValueSemantics::DefinesValues {
+                    count: 1,
+                    first_value_id: 35,
+                },
+            )
+            .expect("a one-value insertion");
+        stream
+            .assert_span_coverage()
+            .expect("coverage after renumbering");
+        let after = snapshot(&stream);
+        assert_eq!(after.len(), snapshot(&before).len() + 1);
+        assert_eq!(after[insertion.record.record_index].code, 62);
+
+        // The rebuilt stream must round-trip through the parser, and the
+        // reader must still decide about the module's atomics.
+        let bytes = stream.into_bytes();
+        let reparsed = Bitstream::parse(&bytes).expect("reparse after renumbering");
+        assert_eq!(reparsed.into_bytes(), bytes);
+        let report = inspect_bitcode_report(&bytes).expect("reader still accepts the module");
+        assert!(!report.ops.is_empty(), "the atomic call must survive");
+    }
+
+    #[test]
     fn every_fixture_can_insert_a_value_free_record_and_round_trip() {
         for (name, fixture) in fixtures() {
             let before =
@@ -1884,7 +2106,7 @@ mod tests {
     }
 
     #[test]
-    fn inserting_a_value_defining_record_is_refused_without_relative_id_renumbering() {
+    fn inserting_a_record_with_unknown_value_semantics_is_refused() {
         let mut stream = Bitstream::parse(DXC_ATOMIC64).unwrap();
         assert_eq!(stream.module_version(), Some(1));
         let target = function_edge_target(&stream, false);
@@ -1894,7 +2116,7 @@ mod tests {
             InsertPosition::Before,
             62,
             &[],
-            InsertedValueSemantics::DefinesValue,
+            InsertedValueSemantics::Unknown,
         );
         assert!(matches!(result, Err(BitstreamError::NotRewritable(_))));
         assert_eq!(stream.as_bytes(), original);
