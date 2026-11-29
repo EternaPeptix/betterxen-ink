@@ -87,7 +87,10 @@ mod tests {
 
     #[test]
     fn wave64_lowering_rewrites_psv0_to_32() {
-        let dxil = fixture("dxc_wave64_lanes");
+        // `none.bc` is a real clang-emitted module with no wave intrinsics, so
+        // subset S0 may lower it. `dxc_wave64_lanes` is NOT usable here: it
+        // really does use WaveGetLaneIndex and friends.
+        let dxil = fixture("none");
         let bytes = container_with_psv0_and_dxil(64, 64, &dxil);
         match lower_wave64_to_32(&bytes) {
             Lowered::Lowered(lowered) => {
@@ -105,7 +108,7 @@ mod tests {
 
     #[test]
     fn wave64_lowering_does_not_change_bitcode() {
-        let dxil = fixture("dxc_wave64_lanes");
+        let dxil = fixture("none");
         let bytes = container_with_psv0_and_dxil(64, 64, &dxil);
         match lower_wave64_to_32(&bytes) {
             Lowered::Lowered(lowered) => {
@@ -123,20 +126,18 @@ mod tests {
 
     #[test]
     fn wave64_with_wave_ops_is_refused() {
-        // The `dxc_wave64_lanes.bc` fixture has no `dx.op.wave` strings
-        // in its bitcode (the `wave64_lanes.h` source has
-        // `WaveGetLaneIndex`, `WaveReadLaneFirst`, `WaveGetLaneCount`,
-        // but the extracted `.bc` does not contain those strings).
-        // To test the refusal path, we build a synthetic container whose
-        // `DXIL` chunk contains the string `dx.op.waveGetLaneIndex`.
-        let dxil = b"BC\xc0\xde\x00\x00\x00\x00dx.op.waveGetLaneIndex";
-        let bytes = container_with_psv0_and_dxil(64, 64, dxil);
+        // `dxc_wave64_lanes.bc` uses WaveGetLaneCount, WaveGetLaneIndex and
+        // WaveReadLaneFirst. Its string table does NOT hold those names as
+        // plain bytes, which is why the reader must resolve declarations
+        // rather than scan for ASCII: an ASCII scan reported "no wave
+        // operations" here and would have lowered a wave-dependent kernel.
+        let dxil = fixture("dxc_wave64_lanes");
+        let bytes = container_with_psv0_and_dxil(64, 64, &dxil);
         match lower_wave64_to_32(&bytes) {
             Lowered::Unsupported(ops) => {
-                assert!(
-                    ops.iter().any(|op| op.contains("wavegetlaneindex")),
-                    "expected wavegetlaneindex in {ops:?}"
-                );
+                // The reader keeps the declaration's own spelling.
+                let joined = ops.join(" ").to_lowercase();
+                assert!(joined.contains("wavegetlaneindex"), "{ops:?}");
             }
             other => panic!("expected Unsupported, got {other}"),
         }
@@ -200,7 +201,7 @@ mod tests {
         // should have lowered, the PSV0 wave-lane fields would still be
         // 64/64. This test pins that: it asserts the fields are 32/32
         // after lowering, so a do-nothing implementation fails.
-        let dxil = fixture("dxc_wave64_lanes");
+        let dxil = fixture("none");
         let bytes = container_with_psv0_and_dxil(64, 64, &dxil);
         match lower_wave64_to_32(&bytes) {
             Lowered::Lowered(lowered) => {
