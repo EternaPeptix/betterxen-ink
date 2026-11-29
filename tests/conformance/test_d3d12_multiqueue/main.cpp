@@ -357,6 +357,11 @@ int main(int argc, char **argv) {
 
     // COPY: upload and publish the source texture.
     copy_texture(copy_list, source, upload, true);
+    // The texture was created in COPY_DEST and is read as an SRV on the
+    // COMPUTE queue, so it needs a transition (the COPY list can carry it,
+    // since it is queued ahead of the compute work that reads it).
+    barrier(copy_list, source, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     API(copy_list->Close(), "Close COPY list");
     execute(copy_queue, copy_list);
     API(copy_queue->Signal(upload_fence, 1), "COPY Signal");
