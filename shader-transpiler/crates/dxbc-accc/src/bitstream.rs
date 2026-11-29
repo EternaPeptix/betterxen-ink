@@ -256,8 +256,13 @@ pub struct BlockLengthChange {
 /// The result of [`Bitstream::declare_function`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclaredFunction {
-    /// The **value ID** the new `MODULE_CODE_FUNCTION` receives, which an
-    /// `INST_CALL` uses to name the callee.
+    /// **A record index, not an LLVM value ID.** This is the position of the
+    /// inserted `MODULE_CODE_FUNCTION` in the rebuilt stream. It is what the
+    /// streaming writer tracks, not what an `INST_CALL` names: the callee's
+    /// value ID is the module's `MODULE_CODE_FUNCTION` count *before* this
+    /// declaration (6 on `dxc_atomic64_buffer.bc`), because module values
+    /// precede function bodies and functions are the only module values this
+    /// reader resolves. See [`Bitstream::declare_function`].
     pub value_id: u64,
     /// The `VALUE_SYMTAB` `ENTRY`'s value ID, which the `FUNCTION` record's
     /// `name` operand points at.
@@ -534,8 +539,12 @@ impl Bitstream {
     /// number of parameters the caller will pass, which the callee's
     /// `INST_CALL` must match.
     ///
-    /// Returns the **value ID** the declaration receives, so a later
-    /// `INST_CALL` can name it.
+    /// Returns a [`DeclaredFunction`]. **Its `value_id` is a record index,
+    /// not the callee's LLVM value ID** — see the field's documentation. To
+    /// name the new function from an `INST_CALL`, use the module's
+    /// `MODULE_CODE_FUNCTION` count *before* this declaration (6 on
+    /// `dxc_atomic64_buffer.bc`), which is the value ID the declaration
+    /// receives.
     ///
     /// ## Module-value renumbering
     ///

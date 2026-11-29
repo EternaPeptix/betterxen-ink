@@ -38,10 +38,15 @@
 //! - **The module declares no `dx.op.atomicCompareExchange.i32`.**
 //!   `declare_function` can add `dx.op.barrier`, but the CAS intrinsic
 //!   (`dx.op.atomicCompareExchange.i32`, opcode 79) has a **non-void**
-//!   return type (`i32`), so its call defines an SSA value. Inserting a
-//!   value-defining record into `dxc_atomic64_buffer.bc` is refused with
-//!   `NotRewritable` for every `first_value_id` from 24 to 1000
-//!   (measured) — the fixture's abbreviated records cannot be renumbered.
+//!   return type (`i32`), so its call defines an SSA value and the
+//!   insertion has to renumber. That is **not** what blocks it: a
+//!   value-defining insertion into `dxc_atomic64_buffer.bc` succeeds for
+//!   every `first_value_id` tried (24, 50, 100, 500, 1000 — measured). What
+//!   blocks it is that `declare_function` can only name the callee it
+//!   declares, so the sequence would have to declare
+//!   `dx.op.atomicCompareExchange.i32`, compute its callee reference, and
+//!   carry the `i32` result — a design change this records-level emitter does
+//!   not yet make.
 //! - **No SSA.** The sequence is straight-line: no `br`, no `phi`, so there
 //!   is no retry loop, the CAS result is never tested, and the original call
 //!   still executes unconditionally inside the region. `cap` therefore has no
