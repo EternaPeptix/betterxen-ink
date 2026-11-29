@@ -25,14 +25,28 @@
 //! `llvm-bcanalyzer` prints them as `UnknownCode78/79/80`. A DXIL consumer
 //! looking for `dx.op.atomicCompareExchange.i32` will not find it.
 //!
-//! Two things block emitting real calls:
+//! `Bitstream::insert_call` (M3-D3) now emits a **real** `INST_CALL`
+//! (record code 34) that `llvm-bcanalyzer` prints as `INST_CALL` and
+//! `dxil_bitcode::parse_call` resolves. `declare_function` can declare
+//! `dx.op.barrier`, and a test inserts a real call to it: the atomic
+//! report stays `Present` + `[Add, UMax]`. **But `emit_lock_sequence`
+//! still emits the `UnknownCode78/79/80` records** — it has not been
+//! converted to `insert_call` yet.
 //!
-//! - **The module declares no `dx.op.barrier` and no
-//!   `dx.op.atomicCompareExchange.i32`.** `dxc_atomic64_buffer.bc` declares
-//!   exactly five intrinsics (`annotateHandle`, `atomicBinOp.i64`,
-//!   `createHandleFromBinding`, `rawBufferStore.i32`, `threadId.i32`). A call
-//!   needs a MODULE-level `FUNCTION` declaration plus a `STRTAB` entry, and
-//!   `insert_record` cannot add either.
+//! Two things block converting `emit_lock_sequence` to real calls:
+//!
+//! - **The module declares no `dx.op.atomicCompareExchange.i32`.**
+//!   `declare_function` can add `dx.op.barrier`, but the CAS intrinsic
+//!   (`dx.op.atomicCompareExchange.i32`, opcode 79) has a **non-void**
+//!   return type (`i32`), so its call defines an SSA value and the
+//!   insertion has to renumber. That is **not** what blocks it: a
+//!   value-defining insertion into `dxc_atomic64_buffer.bc` succeeds for
+//!   every `first_value_id` tried (24, 50, 100, 500, 1000 — measured). What
+//!   blocks it is that `declare_function` can only name the callee it
+//!   declares, so the sequence would have to declare
+//!   `dx.op.atomicCompareExchange.i32`, compute its callee reference, and
+//!   carry the `i32` result — a design change this records-level emitter does
+//!   not yet make.
 //! - **No SSA.** The sequence is straight-line: no `br`, no `phi`, so there
 //!   is no retry loop, the CAS result is never tested, and the original call
 //!   still executes unconditionally inside the region. `cap` therefore has no
