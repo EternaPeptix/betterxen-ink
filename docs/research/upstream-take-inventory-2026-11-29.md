@@ -97,12 +97,13 @@ Churn (fork vs upstream, from the merge-base):
    3D/array, 64-bit buffer bound, 3D subresource bounds, per-dimension
    `GetResourceTiling`) into a **merged XG that retains our `SW_64KB_D`**.
    Depends on upstream's `xg_xbox.cpp`.
-6. **Merge PR #655's zlib decoder** (`6cfade83`, RFC1950/1951
-   `zlib_inflate.cpp/.h` for Xbox `ZlibDecompress`) and Xbox queue semantics
-   with our GDeflate implementation. **Keep both compression paths.** Resolve
-   `xcrdapi.cpp`, `synthetic_storage.h`, CMake and `test_xcrdapi/main.cpp`
-   manually. Upstream zlib is independent/no third-party code and does not
-   replace our GDeflate.
+6. **Merge PR #655's zlib decoder** (`6cfade83`) — **DONE**, PR #47.
+   `zlib_inflate.cpp/.h` (RFC1950/1951, no third-party code) is compiled
+   alongside our vendored libdeflate GDeflate decoder. One
+   `uncompressed_size` field; upstream's tracing wrapper renamed
+   `fulfill_traced`; Xbox bit 0 read as **ZlibDecompress** (documented),
+   with GDeflate reached through the public `IDStorageQueue`. Upstream's
+   zlib tests came through.
 7. **Consider `aec6766b` + `8627285a`** (documented four-parameter
    `D3D12XboxCreateDevice(adapter, params, riid, ppv)`) as a separate
    ABI/vtable merge, not an M3 cherry-pick.
