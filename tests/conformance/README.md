@@ -2,10 +2,17 @@
 
 Every directory matching `test_*/CMakeLists.txt` is **auto-discovered** by `tests/conformance/CMakeLists.txt` when running `scripts/build-shims.sh`.
 
+Almost all of them are PE32+ guest executables. `test_dxil_normalize` is the exception: it
+is a **native ARM64 Rust** test binary registered with `add_test`, with no `main.cpp` and no
+`.exe`. (Nothing in the build calls `enable_testing()`/`ctest`, so it is normally run with
+`cargo test -p test-dxil-normalize` directly.)
+
 ## Adding a New Test (Zero Shared-File Edits)
 
-1. Create `tests/conformance/test_<shim>/CMakeLists.txt` and `main.cpp`.
-2. Build via `scripts/build-shims.sh` (outputs `build-shims/bin/test_<shim>.exe`).
+1. Create `tests/conformance/test_<shim>/CMakeLists.txt` and `main.cpp` (or, for a native
+   Rust fixture like `test_dxil_normalize`, just a `CMakeLists.txt` with `add_test`).
+2. Build via `scripts/build-shims.sh` (outputs `build-shims/bin/test_<shim>.exe` for a
+   PE32+ fixture).
 3. Run live under CrossOver + Rosetta 2:
    ```sh
    target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_<shim>.exe

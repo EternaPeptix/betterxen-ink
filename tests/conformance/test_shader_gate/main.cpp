@@ -7,8 +7,9 @@
  *  2. submits a synthetic ACCC-only container (BetterXen FSPX v1, compute) to
  *     CreateComputePipelineState and to CreateGraphicsPipelineState and requires E_NOTIMPL
  *     with no object and no call reaching the host device;
- *  3. creates PSOs from the #453 [WaveSize(64)] and 64-bit typed-atomic blobs and requires the
- *     gate to log their constraints;
+ *  3. creates PSOs from the #453 [WaveSize(64)] and 64-bit typed-atomic blobs: the wave64 PSO
+ *     must be refused with E_NOTIMPL and a `reject_wave_wide` record, and the 64-bit-atomic one
+ *     must be created with a `shader_d3dmetal_gap` record (64-bit atomics are still warn-only);
  *  4. checks the structured `shader_gate` JSONL records, including the field order and
  *     space-free values bx-telemetry's key=value parser relies on (#535).
  *
