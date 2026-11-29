@@ -1003,6 +1003,19 @@ int check_public_interfaces(const WCHAR* path, const char* contents) {
         compressed_queue->Submit();
         CHECK(WaitForSingleObject(done.handle, 5000) == WAIT_OBJECT_0);
         CHECK(compressed_status->GetHResult(0) == E_DSTORAGE_INVALID_DESTINATION_SIZE);
+
+        // A memory destination whose size disagrees with UncompressedSize is
+        // refused before the request runs. This drives translate's inequality
+        // branch, which the missing-size case does not reach.
+        DSTORAGE_REQUEST mismatched = memory_to_memory(kUnequalPages, compressed_dest, sizeof(kUnequalPages));
+        mismatched.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+        mismatched.UncompressedSize = kPlain - 1;
+        compressed_queue->EnqueueRequest(&mismatched);
+        compressed_queue->EnqueueStatus(compressed_status.value, 0);
+        compressed_queue->EnqueueSetEvent(done.handle);
+        compressed_queue->Submit();
+        CHECK(WaitForSingleObject(done.handle, 5000) == WAIT_OBJECT_0);
+        CHECK(compressed_status->GetHResult(0) == E_DSTORAGE_INVALID_DESTINATION_SIZE);
         compressed_queue->Close();
     }
 
