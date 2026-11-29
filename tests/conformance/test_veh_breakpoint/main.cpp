@@ -118,7 +118,10 @@ int main() {
     PVOID handler = AddVectoredExceptionHandler(0, resume);
     check(handler != nullptr, "AddVectoredExceptionHandler");
 
+    // A recorded breakpoint leaves the guest thread's last-error value as it was.
+    SetLastError(0x12345678);
     bx_breakpoint_site();
+    check(GetLastError() == 0x12345678, "a recorded breakpoint preserves the thread's last-error value");
     RaiseException(kStatusAssertionFailure, 0, 0, nullptr);
     for (int i = 0; i < kRecordLimit + 4; ++i) bx_breakpoint_site();
     RemoveVectoredExceptionHandler(handler);

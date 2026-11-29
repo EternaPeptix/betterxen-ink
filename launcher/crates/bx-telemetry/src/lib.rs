@@ -191,6 +191,8 @@ pub struct BreakpointException {
     pub module: Option<String>,
     pub module_base: Option<String>,
     pub rva: Option<String>,
+    /// The faulting address, which locates a breakpoint outside any image (module `?`).
+    pub address: Option<String>,
     /// 1-based index of this record and the per-process cap, so a reader can tell a run
     /// that hit the cap (later breakpoints not recorded) from one that stopped short of it.
     pub record: Option<u32>,
@@ -375,6 +377,7 @@ pub fn summarize_jsonl(input: &str) -> TraceSummary {
                     module: extract_json_str(trimmed, "module").map(str::to_owned),
                     module_base: extract_json_str(trimmed, "module_base").map(str::to_owned),
                     rva: extract_json_str(trimmed, "rva").map(str::to_owned),
+                    address: extract_json_str(trimmed, "address").map(str::to_owned),
                     record: extract_json_u32(trimmed, "record"),
                     limit: extract_json_u32(trimmed, "limit"),
                 });
@@ -471,6 +474,7 @@ mod tests {
                     module: Some("title.exe".into()),
                     module_base: Some("0x0000000140000000".into()),
                     rva: Some("0x0000000002236178".into()),
+                    address: Some("0x0000000142236178".into()),
                     record: Some(1),
                     limit: Some(16),
                 },
@@ -479,6 +483,7 @@ mod tests {
                     module: Some("?".into()),
                     module_base: Some("0x0000000000000000".into()),
                     rva: Some("0x0000000000000000".into()),
+                    address: Some("0x0000000000410000".into()),
                     record: Some(2),
                     limit: Some(16),
                 },

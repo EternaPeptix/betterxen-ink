@@ -371,10 +371,17 @@ LONG WINAPI log_unhandled_exception(PEXCEPTION_POINTERS ep) {
 // breakpoints and assertion failures with their module offset. They are first-chance, so the
 // guest may still handle them; handling is left unchanged.
 void log_breakpoint(const EXCEPTION_RECORD& record) {
+    // Past the cap the counter is not advanced again, so it cannot wrap around to 1.
+    if (g_breakpoint_records.load(std::memory_order_relaxed) >= kMaxBreakpointRecords) {
+        return;
+    }
     const uint32_t index = g_breakpoint_records.fetch_add(1, std::memory_order_relaxed) + 1;
     if (index > kMaxBreakpointRecords) {
         return;
     }
+    // The calls below can change the thread's last-error value; a resumed first-chance exception
+    // must leave the guest's error state as it was.
+    const DWORD last_error = GetLastError();
     const uintptr_t address = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
     MEMORY_BASIC_INFORMATION region{};
     uintptr_t module_base = 0;
@@ -410,6 +417,7 @@ void log_breakpoint(const EXCEPTION_RECORD& record) {
     if (length > 0 && length < static_cast<int>(sizeof(line))) {
         write_log_line(line, static_cast<size_t>(length));
     }
+    SetLastError(last_error);
 }
 
 // Diagnostics (off unless BX_VEH_AV_CONTEXT is set): the first access violations in an image

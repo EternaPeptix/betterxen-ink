@@ -399,16 +399,24 @@ fn render_trace(text: &str) -> String {
         for hit in &summary.breakpoint_exceptions {
             let _ = writeln!(
                 out,
-                "  code={} {} + RVA={} (module_base={})",
+                "  code={} {} + RVA={} (module_base={} address={})",
                 hit.exception_code.as_deref().unwrap_or("unknown"),
                 hit.module.as_deref().unwrap_or("?"),
                 hit.rva.as_deref().unwrap_or("unknown"),
                 hit.module_base.as_deref().unwrap_or("unknown"),
+                hit.address.as_deref().unwrap_or("unknown"),
             );
         }
-        if let Some(last) = summary.breakpoint_exceptions.last()
-            && let (Some(record), Some(limit)) = (last.record, last.limit)
-            && record >= limit
+        // Any record at the cap counts: concurrent threads, or several processes appending to one
+        // log, can write the capped record before a lower-numbered one.
+        if let Some(limit) =
+            summary
+                .breakpoint_exceptions
+                .iter()
+                .find_map(|hit| match (hit.record, hit.limit) {
+                    (Some(record), Some(limit)) if limit > 0 && record >= limit => Some(limit),
+                    _ => None,
+                })
         {
             let _ = writeln!(
                 out,
@@ -1894,7 +1902,8 @@ sub setup_bottle_wineprefix {
         assert!(
             rendered.contains(
                 "\nBreakpoint/assert exceptions, first chance (1):\n  code=0x80000003 \
-                 title.exe + RVA=0x0000000002236178 (module_base=0x0000000140000000)\n"
+                 title.exe + RVA=0x0000000002236178 (module_base=0x0000000140000000 \
+                 address=0x0000000142236178)\n"
             ),
             "{rendered}"
         );
@@ -1913,6 +1922,30 @@ sub setup_bottle_wineprefix {
         let rendered = render_trace(log);
         assert!(
             rendered.contains("  cap of 16 records reached; later breakpoints were not recorded\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn notes_the_cap_when_a_capped_record_is_not_the_last_line() {
+        // Two threads (or processes) appending: the capped record lands before record 15.
+        let log = r#"{"ts_ms":5,"tid":7,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0x80000003","module":"title.exe","module_base":"0x0000000140000000","rva":"0x10","address":"0x0000000140000010","record":16,"limit":16}
+{"ts_ms":6,"tid":8,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0x80000003","module":"title.exe","module_base":"0x0000000140000000","rva":"0x10","address":"0x0000000140000010","record":15,"limit":16}
+"#;
+        let rendered = render_trace(log);
+        assert!(
+            rendered.contains("  cap of 16 records reached; later breakpoints were not recorded\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn prints_the_address_of_a_breakpoint_outside_any_image() {
+        let log = r#"{"ts_ms":6,"tid":7,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0xc0000420","module":"?","module_base":"0x0000000000000000","rva":"0x0000000000000000","address":"0x0000000000410000","record":2,"limit":16}
+"#;
+        let rendered = render_trace(log);
+        assert!(
+            rendered.contains("address=0x0000000000410000"),
             "{rendered}"
         );
     }
