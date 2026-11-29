@@ -1021,6 +1021,107 @@ int main() {
     slot<CloseFn>(package, kCloseMount)(package, mount);
     CHECK(slot<PathSizeFn>(package, kGetMountPathSize)(package, mount, &path_size) == kInvalidHandle);
 
+    // Installation monitors (documented XPackage functions; IXPackageImpl slots 5-10). Offline the
+    // running package is fully installed and its inst never changes.
+    struct Progress {
+        uint64_t totalBytes, installedBytes, launchBytes;
+        bool launchable, completed;
+    };
+    using CreateMonitorFn = HRESULT(WINAPI*)(void*, const char*, uint32_t, const void*, uint32_t, void*, void**);
+    using MonitorVoidFn = void(WINAPI*)(void*, void*);
+    using ProgressFn = void(WINAPI*)(void*, void*, Progress*);
+    using UpdateFn = bool(WINAPI*)(void*, void*);
+    using RegisterFn = HRESULT(WINAPI*)(void*, void*, void*, void*, uint64_t*);
+    using UnregisterFn = bool(WINAPI*)(void*, void*, uint64_t, bool);
+    struct Details {
+        const char* packageIdentifier;
+        uint16_t version[4];
+        uint32_t kind;
+        const char *displayName, *description, *publisher, *storeId;
+        bool installing;
+        uint32_t index, count;
+        bool ageRestricted;
+        const char* titleId;
+    };
+    using EnumCallback = bool(CALLBACK*)(void*, const Details*);
+    using EnumFn = HRESULT(WINAPI*)(void*, uint32_t, uint32_t, void*, EnumCallback);
+    auto progress_cb = [](void*, void*) {};
+    void* pk = nullptr;   // the public IXPackageImpl object (QueryApiImpl, IXPackageImpl4)
+    {
+        const GUID cls = guid_bytes(0xAF406016, 0xE850, 0x4AA8, 0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E);
+        const GUID iid4 = guid_bytes(0x0B9D556E, 0xAB70, 0x43F4, 0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40);
+        CHECK(QueryApiImpl(&cls, &iid4, &pk) == S_OK && pk);
+    }
+    void* monitor = nullptr;
+    CHECK(slot<CreateMonitorFn>(pk, kPkCreateMonitor)(pk, id, 0, nullptr, 0, nullptr, nullptr) == E_POINTER);
+    CHECK(slot<CreateMonitorFn>(pk, kPkCreateMonitor)(pk, nullptr, 0, nullptr, 0, nullptr, &monitor) == E_INVALIDARG);
+    CHECK(slot<CreateMonitorFn>(pk, kPkCreateMonitor)(pk, "BXPKG0000000000000000", 0, nullptr, 0, nullptr,
+                                                          &monitor) == kNotFound && !monitor);
+    CHECK(slot<CreateMonitorFn>(pk, kPkCreateMonitor)(pk, id, 0, nullptr, 0, nullptr, &monitor) == S_OK && monitor);
+    Progress inst{};
+    slot<ProgressFn>(pk, kPkGetProgress)(pk, monitor, &inst);
+    CHECK(inst.totalBytes == 1 && inst.installedBytes == 1 && inst.launchBytes == 1 && inst.launchable &&
+          inst.completed);
+    CHECK(!slot<UpdateFn>(pk, kPkUpdateMonitor)(pk, monitor));
+    uint64_t token = 0, token2 = 0;
+    CHECK(slot<RegisterFn>(pk, kPkRegisterProgress)(pk, monitor, nullptr, nullptr, &token) == E_INVALIDARG);
+    CHECK(slot<RegisterFn>(pk, kPkRegisterProgress)(pk, monitor, nullptr, reinterpret_cast<void*>(+progress_cb),
+                                                        nullptr) == E_POINTER);
+    CHECK(slot<RegisterFn>(pk, kPkRegisterProgress)(pk, monitor, nullptr, reinterpret_cast<void*>(+progress_cb),
+                                                        &token) == S_OK && token);
+    CHECK(slot<RegisterFn>(pk, kPkRegisterProgress)(pk, monitor, nullptr, reinterpret_cast<void*>(+progress_cb),
+                                                        &token2) == S_OK && token2 != token);
+    CHECK(slot<UnregisterFn>(pk, kPkUnregisterProgress)(pk, monitor, token, true));
+    CHECK(!slot<UnregisterFn>(pk, kPkUnregisterProgress)(pk, monitor, token, true));   // already removed
+    slot<MonitorVoidFn>(pk, kPkCloseMonitor)(pk, monitor);
+    slot<MonitorVoidFn>(pk, kPkCloseMonitor)(pk, monitor);   // a second close is harmless
+    inst = {7, 7, 7, true, true};
+    slot<ProgressFn>(pk, kPkGetProgress)(pk, monitor, &inst);
+    CHECK(inst.totalBytes == 0 && !inst.completed);   // a closed handle reports nothing
+    CHECK(slot<RegisterFn>(pk, kPkRegisterProgress)(pk, monitor, nullptr, reinterpret_cast<void*>(+progress_cb),
+                                                        &token) == kInvalidHandle);
+    CHECK(slot<CreateMonitorFn>(pk, kPkCreateMonitor)(pk, id, 0, nullptr, 0, nullptr, &monitor) == S_OK);
+    void* survivor = monitor;   // checked stale after the uninitialize below
+
+    // XPackageEnumeratePackages (slots 28, 35, 39): this game for Game (documented for ThisOnly),
+    // no packages for Content.
+    struct Seen {
+        int count = 0;
+        std::string id;
+        uint32_t kind = 99;
+    } seen;
+    EnumCallback collect = [](void* ctx, const Details* d) {
+        auto* out = static_cast<Seen*>(ctx);
+        ++out->count;
+        out->id = d->packageIdentifier;
+        out->kind = d->kind;
+        return true;
+    };
+    for (int s : {kPkEnumPackages, kPkEnumPackages2, kPkEnumPackages3}) {
+        seen = {};
+        CHECK(slot<EnumFn>(pk, s)(pk, 0, 0, &seen, collect) == S_OK);   // Game, ThisOnly
+        CHECK(seen.count == 1 && seen.id == id && seen.kind == 0);
+        seen = {};
+        CHECK(slot<EnumFn>(pk, s)(pk, 1, 0, &seen, collect) == S_OK && seen.count == 0);   // Content
+        CHECK(slot<EnumFn>(pk, s)(pk, 0, 0, &seen, nullptr) == E_INVALIDARG);
+    }
+    {
+        // The accepted, never-fired registration is visible in the JSONL log (bx-cli trace).
+        char log_path[MAX_PATH]{};
+        std::string log;
+        if (GetEnvironmentVariableA("BX_LOG_FILE", log_path, MAX_PATH)) {
+            HANDLE f = CreateFileA(log_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                char buf[65536];
+                DWORD got = 0;
+                while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got) log.append(buf, got);
+                CloseHandle(f);
+            }
+        }
+        CHECK(log.find("\"event\":\"XPackageRegisterInstallationProgressChanged\"") != std::string::npos &&
+              log.find("callback is never called") != std::string::npos);
+    }
+
     // --- Uninitialize then reinitialize: old handles stay dead, queued work does not run ---
     {
         void* old_container = saves.container(provider, "profiles/main");
@@ -1071,6 +1172,11 @@ int main() {
         CHECK(saves.read_status(old_container, {}) == kInvalidHandle);
         CHECK(saves.write(old_update, "x", "x", 1) == kInvalidHandle);
         CHECK(slot<PathSizeFn>(package, kGetMountPathSize)(package, old_mount, &path_size) == kInvalidHandle);
+        Progress stale_progress{7, 7, 7, true, true};
+        slot<ProgressFn>(pk, kPkGetProgress)(pk, survivor, &stale_progress);
+        CHECK(stale_progress.totalBytes == 0);   // uninitialize closed every monitor
+        CHECK(slot<RegisterFn>(pk, kPkRegisterProgress)(pk, survivor, nullptr,
+                                                            reinterpret_cast<void*>(+progress_cb), &token) == kInvalidHandle);
 
         void* fresh_user = add_user(queue);
         void* fresh = saves.provider(fresh_user);

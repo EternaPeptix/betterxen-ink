@@ -776,68 +776,6 @@ BX_HR(pk_reg_installed_3, "IXPackageImpl3", 40, "XPackageRegisterPackageInstalle
 #undef BX_VOID
 #undef BX_BOOL
 
-// Installation monitors (documented XPackage installation-monitor functions). The running
-// package is fully present on local storage, so a monitor always reports it installed,
-// launchable and complete; progress never changes, so a registered callback is never called.
-struct XPackageInstallationProgress {
-    uint64_t totalBytes;
-    uint64_t installedBytes;
-    uint64_t launchBytes;
-    bool launchable;
-    bool completed;
-};
-struct InstallationMonitor {
-    uint32_t magic;
-};
-constexpr uint32_t kMonitorMagic = 0x4D505842u;   // "BXPM"
-
-HRESULT WINAPI pk_create_monitor(void*, const char* package, uint32_t, const void*, uint32_t, void*, void** monitor) {
-    if (!monitor) return E_INVALIDARG;
-    auto* m = new (std::nothrow) InstallationMonitor{kMonitorMagic};
-    if (!m) return E_OUTOFMEMORY;
-    *monitor = m;
-    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XPackageCreateInstallationMonitor",
-                package ? "monitor for the running package: reported fully installed" : "monitor: reported fully installed");
-    return S_OK;
-}
-void WINAPI pk_close_monitor(void*, void* monitor) {
-    auto* m = static_cast<InstallationMonitor*>(monitor);
-    if (m && m->magic == kMonitorMagic) {
-        m->magic = 0;
-        delete m;
-    }
-}
-void WINAPI pk_get_progress(void*, void*, XPackageInstallationProgress* progress) {
-    if (!progress) return;
-    *progress = {1, 1, 1, true, true};
-}
-bool WINAPI pk_update_monitor(void*, void*) { return false; }   // nothing changed
-HRESULT WINAPI pk_reg_progress(void*, void*, void*, void* callback, uint64_t* token) {
-    if (!callback || !token) return E_INVALIDARG;
-    *token = 1;
-    return S_OK;
-}
-bool WINAPI pk_unreg_progress(void*, void*, uint64_t, bool) { return true; }
-
-// XPackageEnumeratePackages(kind, scope, context, callback): offline, no other package
-// (content or related game) is installed, so the callback is never called.
-HRESULT enumerate_packages(uint32_t kind, uint32_t scope, void* callback) {
-    if (!callback) return E_INVALIDARG;
-    char detail[96];
-    std::snprintf(detail, sizeof(detail), "kind=%u scope=%u: no other packages installed (offline)", kind, scope);
-    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XPackageEnumeratePackages", detail);
-    return S_OK;
-}
-HRESULT WINAPI pk_enum_packages(void*, uint32_t kind, uint32_t scope, void*, void* callback) {
-    return enumerate_packages(kind, scope, callback);
-}
-HRESULT WINAPI pk_enum_packages_2(void*, uint32_t kind, uint32_t scope, void*, void* callback) {
-    return enumerate_packages(kind, scope, callback);
-}
-HRESULT WINAPI pk_enum_packages_3(void*, uint32_t kind, uint32_t scope, void*, void* callback) {
-    return enumerate_packages(kind, scope, callback);
-}
-
 const std::array<const void*, 33> kGameSaveVtbl = [] {
     auto v = make_default_vtbl<33>();
     v[0] = reinterpret_cast<const void*>(&game_save_query_interface);
@@ -880,12 +818,12 @@ const std::array<const void*, 42> kPackageVtbl = [] {
     v[0] = reinterpret_cast<const void*>(&package_query_interface);
     v[3] = reinterpret_cast<const void*>(&get_current_process_package_identifier);
     v[4] = reinterpret_cast<const void*>(&is_packaged_process);
-    v[5] = reinterpret_cast<const void*>(&pk_create_monitor);
-    v[6] = reinterpret_cast<const void*>(&pk_close_monitor);
-    v[7] = reinterpret_cast<const void*>(&pk_get_progress);
-    v[8] = reinterpret_cast<const void*>(&pk_update_monitor);
-    v[9] = reinterpret_cast<const void*>(&pk_reg_progress);
-    v[10] = reinterpret_cast<const void*>(&pk_unreg_progress);
+    v[5] = reinterpret_cast<const void*>(&create_installation_monitor);
+    v[6] = reinterpret_cast<const void*>(&close_installation_monitor);
+    v[7] = reinterpret_cast<const void*>(&get_installation_progress);
+    v[8] = reinterpret_cast<const void*>(&update_installation_monitor);
+    v[9] = reinterpret_cast<const void*>(&register_installation_progress);
+    v[10] = reinterpret_cast<const void*>(&unregister_installation_progress);
     v[11] = reinterpret_cast<const void*>(&pk_locale);
     v[12] = reinterpret_cast<const void*>(&pk_find_chunk);
     v[13] = reinterpret_cast<const void*>(&pk_enum_chunk);
@@ -903,18 +841,18 @@ const std::array<const void*, 42> kPackageVtbl = [] {
     v[25] = reinterpret_cast<const void*>(&get_mount_path);
     v[26] = reinterpret_cast<const void*>(&close_mount_handle);
     v[27] = reinterpret_cast<const void*>(&pk_unknown_27);
-    v[28] = reinterpret_cast<const void*>(&pk_enum_packages);
+    v[28] = reinterpret_cast<const void*>(&enumerate_packages);
     v[29] = reinterpret_cast<const void*>(&pk_reg_installed);
     v[30] = reinterpret_cast<const void*>(&pk_write_stats);
     v[31] = reinterpret_cast<const void*>(&pk_unknown_31);
     v[32] = reinterpret_cast<const void*>(&pk_uninstall_uwp);
     v[33] = reinterpret_cast<const void*>(&pk_enum_features);
     v[34] = reinterpret_cast<const void*>(&pk_uninstall);
-    v[35] = reinterpret_cast<const void*>(&pk_enum_packages_2);
+    v[35] = reinterpret_cast<const void*>(&enumerate_packages);
     v[36] = reinterpret_cast<const void*>(&pk_reg_installed_2);
     v[37] = reinterpret_cast<const void*>(&mount_with_ui_async);
     v[38] = reinterpret_cast<const void*>(&mount_with_ui_result);
-    v[39] = reinterpret_cast<const void*>(&pk_enum_packages_3);
+    v[39] = reinterpret_cast<const void*>(&enumerate_packages);
     v[40] = reinterpret_cast<const void*>(&pk_reg_installed_3);
     v[41] = reinterpret_cast<const void*>(&get_package_kind);
     return v;
