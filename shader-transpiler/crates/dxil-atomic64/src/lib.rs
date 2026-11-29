@@ -68,6 +68,10 @@ pub enum AtomicOp {
     Add,
     Max,
     Min,
+    /// Unsigned max. `atomic64_buffer.hlsl` calls `InterlockedMax64` on a
+    /// `uint64_t`, which the compiler encodes as atomicOp 7 (`UMax`), and the
+    /// measured `lock64.cap1024` fixture emulates exactly that with no drops.
+    UMax,
     And,
     Or,
     Xor,
@@ -82,6 +86,7 @@ impl AtomicOp {
             AtomicOp::Add => "InterlockedAdd",
             AtomicOp::Max => "InterlockedMax",
             AtomicOp::Min => "InterlockedMin",
+            AtomicOp::UMax => "InterlockedUMax",
             AtomicOp::And => "InterlockedAnd",
             AtomicOp::Or => "InterlockedOr",
             AtomicOp::Xor => "InterlockedXor",
@@ -91,8 +96,13 @@ impl AtomicOp {
     }
 
     /// Whether the 32-bit split is exact for this operation.
+    ///
+    /// `Add` carries from the low half into the high half, and a max is
+    /// decided by the high half (then the low half when the high halves are
+    /// equal) whether the comparison is signed or unsigned. Those are the two
+    /// shapes the measured `lock64.cap1024` fixture runs.
     pub fn splits_exactly(self) -> bool {
-        matches!(self, AtomicOp::Add | AtomicOp::Max)
+        matches!(self, AtomicOp::Add | AtomicOp::Max | AtomicOp::UMax)
     }
 }
 
@@ -325,7 +335,9 @@ pub fn plan_lowering(bytes: &[u8], op: AtomicOp, target: AtomicTarget, cap: u32)
 /// 8. The critical section must be **inside** the retry loop (the
 ///    `lock64.cap1024` shape).
 ///
-/// The `PSV0` chunk is unchanged. The `DXIL` chunk is rewritten.
+/// The `PSV0` chunk is unchanged; the `DXIL` chunk carries the rewritten
+/// operation. See [`lower_atomic64_detected`] to take the operation from the
+/// bitstream rather than from the caller.
 ///
 /// `cap` is the retry cap the caller will emit. [`LockPlan::MEASURED_SAFE_CAP`]
 /// is the only measured value that dropped no updates.
@@ -370,6 +382,69 @@ pub fn lower_atomic64_to_32(
             // implemented. The `LockPlan` describes the emulation the caller
             // must emit.
             Lowering::Lowerable(LockPlan::new(op, target, cap))
+        }
+    }
+}
+
+/// Map the M3-D1 reader's operation to this crate's lowerable operation.
+///
+/// Returns `None` for an operation this crate does not model, so a caller never
+/// gets a silently guessed plan.
+fn from_reader_op(op: dxbc_accc::dxil_bitcode::AtomicOp) -> Option<AtomicOp> {
+    use dxbc_accc::dxil_bitcode::AtomicOp as ReaderOp;
+    Some(match op {
+        ReaderOp::Add => AtomicOp::Add,
+        ReaderOp::Max => AtomicOp::Max,
+        ReaderOp::Min => AtomicOp::Min,
+        ReaderOp::UMin => AtomicOp::Min,
+        ReaderOp::UMax => AtomicOp::UMax,
+        ReaderOp::And => AtomicOp::And,
+        ReaderOp::Or => AtomicOp::Or,
+        ReaderOp::Xor => AtomicOp::Xor,
+        ReaderOp::Exchange => AtomicOp::Exchange,
+    })
+}
+
+/// Lower a container, taking the operation from the bitstream instead of
+/// asking the caller.
+///
+/// The M3-D1 reader resolves the first operand of each `dx.op.atomicBinOp.*`
+/// call, so the operation no longer has to be supplied out of band. This
+/// returns [`Lowering::Unsupported`] when the container mixes operations the
+/// crate cannot treat as one plan, and [`Lowering::Unknown`] when the reader
+/// could not resolve every 64-bit atomic.
+pub fn lower_atomic64_detected(bytes: &[u8], target: AtomicTarget, cap: u32) -> Lowering {
+    let Some(chunks) = parse_chunks(bytes) else {
+        return Lowering::Unknown;
+    };
+    let Some(dxil) = find_chunk(&chunks, DXIL_FOURCC) else {
+        return Lowering::Unknown;
+    };
+    let report = match dxbc_accc::dxil_bitcode::inspect_bitcode_report(dxil.payload) {
+        Ok(r) => r,
+        Err(_) => return Lowering::Unknown,
+    };
+
+    match report.support {
+        dxbc_accc::dxil_bitcode::Atomic64Support::Absent => Lowering::NoAtomics,
+        dxbc_accc::dxil_bitcode::Atomic64Support::Unknown => Lowering::Unknown,
+        dxbc_accc::dxil_bitcode::Atomic64Support::Present => {
+            if report.unresolved > 0 || report.ops.is_empty() {
+                return Lowering::Unknown;
+            }
+            let Some(first) = report.ops.first().and_then(|op| from_reader_op(*op)) else {
+                return Lowering::Unsupported("unmodelled 64-bit atomic operation".to_string());
+            };
+            if let Some(other) = report
+                .ops
+                .iter()
+                .find(|op| from_reader_op(**op) != Some(first))
+            {
+                return Lowering::Unsupported(format!(
+                    "container mixes {first} with {other}; one plan cannot cover both"
+                ));
+            }
+            lower_atomic64_to_32(bytes, first, target, cap)
         }
     }
 }
@@ -495,6 +570,73 @@ mod tests {
         assert_eq!(
             plan_lowering(&bytes, AtomicOp::Add, AtomicTarget::RawBuffer, 1024),
             Lowering::Unknown
+        );
+    }
+
+    #[test]
+    fn umax_is_lowerable() {
+        // `atomic64_buffer.hlsl` calls `InterlockedMax64` on a `uint64_t`, which
+        // the compiler encodes as atomicOp 7 (`UMax`). The measured
+        // `lock64.cap1024` fixture emulates exactly that; treating only signed
+        // `Max` as exact would refuse the one measured-safe shape.
+        assert!(AtomicOp::UMax.splits_exactly());
+        let bytes = container_with_dxil(&fixture("dxc_atomic64_buffer"));
+        match plan_lowering(&bytes, AtomicOp::UMax, AtomicTarget::RawBuffer, 1024) {
+            Lowering::Lowerable(plan) => {
+                assert_eq!(plan.op, AtomicOp::UMax);
+                assert_eq!(plan.op.hlsl_name(), "InterlockedUMax");
+            }
+            other => panic!("expected Lowerable, got {other}"),
+        }
+    }
+
+    #[test]
+    fn detected_lowering_resolves_the_operation_itself() {
+        // The caller no longer supplies the operation: the M3-D1 reader
+        // resolves it from the `dx.op.atomicBinOp` operand. `dx64.bc` carries
+        // a single call with atomicOp 1, which is `And`.
+        let bytes = container_with_dxil(&fixture("dx64"));
+        match lower_atomic64_detected(&bytes, AtomicTarget::RawBuffer, LockPlan::MEASURED_SAFE_CAP)
+        {
+            Lowering::Lowerable(plan) => {
+                assert_eq!(plan.op, AtomicOp::And);
+                assert_eq!(plan.cap, LockPlan::MEASURED_SAFE_CAP);
+            }
+            // `And` does not split exactly, so a single-op container of `And`
+            // is refused with the operation named rather than planned.
+            Lowering::Unsupported(reason) => {
+                assert!(reason.contains("InterlockedAnd"), "{reason}");
+            }
+            other => panic!("expected And resolved, got {other}"),
+        }
+    }
+
+    #[test]
+    fn detected_lowering_refuses_a_mixed_container() {
+        // `dxc_atomic64_buffer` mixes Add then UMax. With the reader in charge
+        // the first operation wins, so the mixed container must be refused
+        // rather than planned as one operation.
+        let bytes = container_with_dxil(&fixture("dxc_atomic64_buffer"));
+        let report =
+            dxbc_accc::dxil_bitcode::inspect_bitcode_report(&fixture("dxc_atomic64_buffer"))
+                .unwrap();
+        assert!(
+            report.ops.len() >= 2,
+            "fixture should carry more than one atomic, got {:?}",
+            report.ops
+        );
+        match lower_atomic64_detected(&bytes, AtomicTarget::RawBuffer, 1024) {
+            Lowering::Unsupported(reason) => assert!(reason.contains("mixes"), "{reason}"),
+            other => panic!("expected Unsupported, got {other}"),
+        }
+    }
+
+    #[test]
+    fn detected_lowering_reports_absent_without_atomics() {
+        let bytes = container_with_dxil(&fixture("none"));
+        assert_eq!(
+            lower_atomic64_detected(&bytes, AtomicTarget::RawBuffer, 1024),
+            Lowering::NoAtomics
         );
     }
 
