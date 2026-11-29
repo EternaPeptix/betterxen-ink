@@ -22,7 +22,7 @@
  * BC1 and BC4 store 8 bytes per 4x4 block. BC2, BC3, BC5, BC6H, and BC7
  * store 16. R8G8B8A8 stores 4 bytes per texel.
  * SW_64KB_S is implemented for 4-, 8- and 16-byte blocks, and SW_64KB_D at
- * 32 bpp; SW_64KB_R, 1D/3D, MSAA and multi-mip or multi-slice cases return
+ * 32 bpp. SW_64KB_R, 1D/3D, MSAA and multi-mip or multi-slice cases return
  * E_NOTIMPL. See the tiling note further down for the masks and their source.
  */
 
@@ -337,9 +337,10 @@ static TextureComputer* impl_from(bx_xg_texture_computer* self) {
  * D3D12 mask is defined over xBytes, not over texel x.
  *
  * SW_64KB_D differs from S at 32 bpp (AddrLib nibble01 index 39 versus 2, i.e.
- * address bits 6 and 7 swapped), and SW_64KB_R has no public GFX10 form at all
- * (ADDR_SW_64KB_R is Reserved on GFX10; the render-target mode is
- * ADDR_SW_64KB_R_X, whose pipe/packer XOR is not public). Both stay E_NOTIMPL.
+ * address bits 6 and 7 swapped) and is implemented at that element size only.
+ * SW_64KB_R has no public GFX10 form at all (ADDR_SW_64KB_R is Reserved on
+ * GFX10; the render-target mode is ADDR_SW_64KB_R_X, whose pipe/packer XOR is
+ * not public), so it stays E_NOTIMPL by design.
  */
 /* SW_64KB_S is implemented for the element sizes the RB+ tables specify:
  * 4-byte (32-bpp RGBA8), 8-byte (BC1/BC4) and 16-byte (BC2/3/5/6H/7) blocks. */
@@ -464,8 +465,9 @@ static bool sw64kb_params_for(uint32_t mode, uint32_t block_bytes, Sw64kbSParams
 constexpr uint32_t kTileBytes = 64u * 1024u;
 
 /* True when this object is a tiled resource whose addressing is implemented:
- * SW_64KB_S, exactly one mip and one array slice, over a supported element
- * size. Everything else stays E_NOTIMPL and is logged by reject_if_tiled. */
+ * SW_64KB_S or SW_64KB_D, exactly one mip and one array slice, over a
+ * supported element size. Everything else stays E_NOTIMPL and is logged by
+ * reject_if_tiled. */
 static bool tiled_addressing_ok(const Resolved* resolved) {
     const bool implemented =
         resolved->layout == BX_XG_LAYOUT_SW_64KB_S || resolved->layout == BX_XG_LAYOUT_SW_64KB_D;
@@ -508,8 +510,9 @@ static HRESULT reject_if_tiled(const TextureComputer* obj, uint32_t slot, const 
     if (obj->resolved.layout == BX_XG_LAYOUT_LINEAR) {
         return S_OK;
     }
-    /* SW_64KB_S, one mip, one slice, supported element size: implemented.
-     * Everything else named is still E_NOTIMPL, and the log records which. */
+    /* SW_64KB_S or SW_64KB_D, one mip, one slice, supported element size:
+     * implemented. Everything else named is still E_NOTIMPL, and the log
+     * records which. */
     if (tiled_addressing_ok(&obj->resolved)) {
         return S_OK;
     }

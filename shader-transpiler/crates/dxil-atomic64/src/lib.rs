@@ -30,9 +30,10 @@
 //!
 //! ## The subset we lower
 //!
-//! `InterlockedAdd` and `InterlockedMax` on a **raw buffer**. Both split
-//! exactly into 32-bit halves: `Add` carries from the low half into the
-//! high half; `Max` is decided by the high half (and by the low half when
+//! `InterlockedAdd`, `InterlockedMax` and `InterlockedUMax` on a **raw
+//! buffer**. All three split exactly into 32-bit halves: `Add` carries from
+//! the low half into the high half; a max is decided by the high half (and
+//! by the low half when
 //! the high halves are equal).
 //!
 //! ## What we refuse
@@ -376,10 +377,10 @@ fn find_chunk<'a>(chunks: &'a [Chunk<'a>], fourcc: &[u8; 4]) -> Option<&'a Chunk
 
 /// Decide whether a container's 64-bit atomics can be lowered.
 ///
-/// `op` and `target` describe the atomic the caller found: the bitstream
-/// reader answers *whether* a 64-bit atomic is present, not which operation
-/// it is, because the operation is a call operand rather than part of the
-/// `dx.op.atomicBinOp` symbol.
+/// `op` and `target` are supplied by the caller. Both are also derivable —
+/// `dxil_bitcode` resolves the operation from the call's first operand and
+/// the resource kind from handle provenance — so prefer
+/// [`lower_atomic64_with_target`] when the caller has nothing extra to say.
 ///
 /// `cap` is the retry cap the caller will emit. [`LockPlan::MEASURED_SAFE_CAP`]
 /// is the only measured value that dropped no updates.
@@ -418,9 +419,10 @@ pub fn plan_lowering(bytes: &[u8], op: AtomicOp, target: AtomicTarget, cap: u32)
 
 /// Lower a 64-bit-atomic `DXBC` container to bounded-lock 32-bit emulation.
 ///
-/// This is the **bitcode rewrite** for **subset A0**: `InterlockedAdd` and
-/// `InterlockedMax` on a **raw buffer**. The `dx.op.atomicBinOp` call is
-/// replaced with a bounded-lock emulation sequence:
+/// A **plan** for **subset A0** — `InterlockedAdd`, `InterlockedMax` and
+/// `InterlockedUMax` on a **raw buffer**. This function returns no bytes: the
+/// caller emits the emulation. (Changing *which* operation a kernel performs
+/// is [`rewrite_atomic64_operation`], which patches a constant.) The sequence:
 ///
 /// 1. `InterlockedCompareExchange` on a lock word (32-bit)
 /// 2. `DeviceMemoryBarrier` (acquire)

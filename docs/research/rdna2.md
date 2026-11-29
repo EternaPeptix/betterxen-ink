@@ -85,7 +85,7 @@ discovered in metadata against forms the semantic decoder accepts
 (`xenora_decoder::SEMANTIC_FORMS`); reference, Metal and native GPU evidence
 per form remains in `docs/status.toml`.
 
-## 64 KiB swizzle (`SW_64KB_S`) — public sources (#505)
+## 64 KiB swizzle (`SW_64KB_S` and `SW_64KB_D`) — public sources (#505)
 
 `xg_xs.dll` implements `SW_64KB_S` tile addressing for `TEXTURE2D`, one array
 slice and one mip, over the element sizes the RB+ tables specify: 32-bpp RGBA8
@@ -168,11 +168,14 @@ independently written `pdep` reference, outside the shim. `test_xg_xs.exe`
 re-derives its expected offsets from those masks (and, at 32 bpp, from the
 D3D12 page) rather than reading them back from the shim: one test per block
 size, covering intra-block offsets (the 16 texels of a BC block share one byte
-offset), independently derived absolute offsets, and an offset -> texel -> offset
-round trip. `SW_64KB_D` at 32 bpp is now implemented as well: AddrLib's
+offset), independently derived absolute offsets, and an image -> tile -> image
+copy round trip. `SW_64KB_D` at 32 bpp is now implemented as well: AddrLib's
 nibble01 index 39 replaces S's index 2, which swaps address bits 6 and 7 of
 the resulting byte offset; the fixture re-derives that from the public D3D12
 S masks plus the one swap and sweeps the whole 128x128 tile for a bijection,
 4-byte alignment, and at least one address differing from S. `SW_64KB_R`
-still returns `E_NOTIMPL`, as do 1D/3D, MSAA, and every multi-mip or
-multi-slice case. Synthetic evidence only; no Xbox-hardware claim.
+still returns `E_NOTIMPL`, as do TEXTURE3D and MSAA. TEXTURE1D and tiled
+multi-mip or multi-slice cases also return `E_NOTIMPL` through the shim's
+`reject_if_tiled` path, but no fixture pins those three: the tests assert the
+TEXTURE3D and MSAA refusals only. Synthetic evidence only; no Xbox-hardware
+claim.

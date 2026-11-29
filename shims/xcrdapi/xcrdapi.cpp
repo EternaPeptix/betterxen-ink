@@ -1114,8 +1114,9 @@ private:
             || IsEqualIID(riid, __uuidof(IDStorageQueue4));
     }
 
-    // Maps a DSTORAGE_REQUEST onto the engine's Request. Only uncompressed
-    // file/memory sources into memory or buffer destinations are supported.
+    // Maps a DSTORAGE_REQUEST onto the engine's Request. Uncompressed and
+    // GDeflate-compressed file/memory sources into memory or buffer
+    // destinations are supported; other compression formats are refused.
     HRESULT translate(const DSTORAGE_REQUEST* request, Request* out) const {
         if (!request) return E_INVALIDARG;
         const DSTORAGE_REQUEST_OPTIONS& options = request->Options;

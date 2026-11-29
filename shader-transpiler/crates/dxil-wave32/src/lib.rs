@@ -185,9 +185,12 @@ fn find_chunk<'a>(chunks: &'a [Chunk<'a>], fourcc: &[u8; 4]) -> Option<&'a Chunk
 
 /// Scan the DXIL bitcode for wave-operation names.
 ///
-/// The bitcode's string table contains the names of `dx.op.*` functions.
-/// We look for the substring `dx.op.wave` (case-insensitive) and for
-/// `WaveGetLaneIndex` / `WaveReadLaneAt` / `WaveActiveSum` etc.
+/// Wave operations are taken from `dxil_bitcode`'s resolved `wave_ops`, not
+/// from an ASCII scan of the bitcode. A compiled module need not keep its
+/// intrinsic names as plain bytes: `dxc_wave64_lanes.bc` uses
+/// `WaveGetLaneCount` / `WaveGetLaneIndex` / `WaveReadLaneFirst` and contains
+/// none of those strings, so a substring scan reported "no wave operations".
+/// (The function's own body comment below records the same trap.)
 ///
 /// This is a **conservative** scan: any match means we refuse to lower.
 /// A false positive (e.g. a comment containing "wave") is safe — it only
