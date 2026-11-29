@@ -51,7 +51,10 @@ d3d12-multiqueue.exe --omit-compute-wait
 ```
 
 Exit 0 means the selected mode's gates passed. Exit 1 is a verification
-failure, exit 2 means no D3D12 device was available, and exit 3 is an API or
+failure, exit **77** means no D3D12 device was available (the fixture prints
+a `SKIP: <reason>` line, per the protocol in
+[`tests/conformance/README.md`](../../tests/conformance/README.md) — a skip is
+neither a pass nor a failure), and exit 3 is an API or
 command-line error. The fixture prints individual `gate ... pass|FAIL` lines.
 
 ## Verification boundary
