@@ -16,6 +16,7 @@ bx_add_shim_dll(xcrdapi XCRDAPI XCRDAPI.def
     xcrdapi.cpp
     gdeflate.cpp
     $<TARGET_OBJECTS:xcrdapi_gdeflate>
+    zlib_inflate.cpp
 )
 target_include_directories(xcrdapi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/dstorage")
 target_link_libraries(xcrdapi PRIVATE bx_runtime_veh kernel32 uuid)

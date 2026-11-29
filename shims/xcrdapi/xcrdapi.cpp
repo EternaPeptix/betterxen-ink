@@ -1,4 +1,5 @@
 #include "synthetic_storage.h"
+#include "zlib_inflate.h"
 
 // Public PC DirectStorage contract: Microsoft.Direct3D.DirectStorage 1.4.0,
 // MIT per file, vendored unmodified under dstorage/ (see dstorage/README.md).
@@ -10,6 +11,8 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <mutex>
+#include <atomic>
 #include <vector>
 
 #include "bx_log.h"
@@ -419,7 +422,69 @@ CopyResult copy_staged(HANDLE file, const Request& request) {
     return staged.finish(win32_error());
 }
 
+HRESULT inflate_request(HANDLE file, const Request& request) {
+    if (!request.destination || !request.uncompressed_size || request.size >= request.uncompressed_size) return E_INVALIDARG;
+    auto* compressed = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, request.size));
+    if (!compressed) return E_OUTOFMEMORY;
+    HRESULT hr = read_bytes(file, request.file_offset, compressed, request.source, request.size);
+    if (SUCCEEDED(hr)) {
+        const BxInflateResult r = bx_zlib_inflate(compressed, request.size, static_cast<uint8_t*>(request.destination),
+                                                  request.uncompressed_size);
+        if (r != BxInflateResult::ok) {
+            static std::atomic<UINT> logged{0};
+            if (logged.fetch_add(1) < 16) {
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), "zlib stream of %lu bytes to %lu bytes: %s", request.size,
+                              request.uncompressed_size, bx_inflate_result_name(r));
+                bx_log_emit(BX_LOG_WARN, "xcrdapi", "dstorage_zlib_failed", detail);
+            }
+            hr = E_DSTORAGE_DECOMPRESSION_ERROR;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, compressed);
+    return hr;
+}
+
+CopyResult fulfill_request(HANDLE file, const Request& request);
+
+// Diagnostics (off unless BX_DSTORAGE_TRACE=1): one line per memory-destination request with its
+// destination range, sizes, file offset, result and the first 16 bytes written, up to 20000.
+bool dstorage_trace_enabled() {
+    static const bool on = [] {
+        char value[8];
+        const DWORD n = GetEnvironmentVariableA("BX_DSTORAGE_TRACE", value, sizeof(value));
+        return n > 0 && n < sizeof(value) && value[0] == '1';
+    }();
+    return on;
+}
+
 CopyResult fulfill(HANDLE file, const Request& request);
+
+CopyResult fulfill_traced(HANDLE file, const Request& request) {
+    const CopyResult result = fulfill_request(file, request);
+    if (!dstorage_trace_enabled() || request.resource) return result;
+    static std::atomic<UINT> traced{0};
+    if (traced.fetch_add(1) >= 20000) return result;
+    const DWORD out = request.compression == compression_zlib ? request.uncompressed_size : request.size;
+    uint64_t head[2] = {0, 0};
+    if (SUCCEEDED(result.hr) && request.destination && out >= 16) std::memcpy(head, request.destination, 16);
+    char detail[220];
+    std::snprintf(detail, sizeof(detail), "dst=%p..%p out=%lu src=%lu offset=0x%llx compression=%u hr=0x%08lx head=%016llx %016llx",
+                  request.destination, static_cast<const uint8_t*>(request.destination) + out, out, request.size,
+                  static_cast<unsigned long long>(request.file_offset), request.compression,
+                  static_cast<unsigned long>(result.hr), static_cast<unsigned long long>(head[0]),
+                  static_cast<unsigned long long>(head[1]));
+    bx_log_emit(BX_LOG_INFO, "xcrdapi", "dstorage_request", detail);
+    return result;
+}
+
+CopyResult fulfill_request(HANDLE file, const Request& request) {
+    if (request.compression == compression_zlib) {
+        if (request.resource) return {E_NOTIMPL, false};
+        return {inflate_request(file, request), false};
+    }
+    return fulfill(file, request);
+}
 
 // Owns a nothrow byte buffer; the shims build with -fno-exceptions, so a
 // std::vector allocation failure would abort the process instead of failing.
@@ -726,7 +791,7 @@ private:
             HRESULT result = S_OK;
             switch (entry.kind) {
                 case Kind::request: {
-                    const CopyResult outcome = fulfill(entry.handle, entry.request);
+                    const CopyResult outcome = fulfill_traced(entry.handle, entry.request);
                     result = outcome.hr;
                     if (entry.handle) CloseHandle(entry.handle);
                     // keep_destination holds the AddRef taken at enqueue. Releasing
@@ -1394,8 +1459,39 @@ static_assert(offsetof(XboxRequest, source_ptr) == 0x20, "source_ptr offset");
 static_assert(offsetof(XboxRequest, file_offset) == 0x28, "file_offset offset");
 static_assert(offsetof(XboxRequest, source_size) == 0x30, "source_size offset");
 
-constexpr UINT64 kXboxRequestSourceMemoryBit = 0x400000ull;
-constexpr UINT64 kXboxRequestCompressedBit = 0x1ull;
+// DSTORAGE_REQUEST_OPTIONS (authorized GDK documentation): ZlibDecompress:1, BcpackMode:4,
+// SwizzleMode:16, DestinationIsPhysicalPages:1, SourceType:1, SourceIsPhysicalPages:1.
+constexpr UINT64 kXboxRequestSourceMemoryBit = 0x400000ull;   // SourceType, bit 22
+constexpr UINT64 kXboxRequestCompressedBit = 0x1ull;          // ZlibDecompress, bit 0
+constexpr UINT64 kXboxRequestBcpackMask = 0xFull << 1;
+constexpr UINT64 kXboxRequestSwizzleMask = 0xFFFFull << 5;
+constexpr UINT64 kXboxRequestDestinationPagesBit = 1ull << 21;
+constexpr UINT64 kXboxRequestSourcePagesBit = 1ull << 23;
+
+// Logs each distinct option combination once, so a run shows which MDU stages a title uses.
+void log_request_options(UINT64 options, UINT32 source_size, UINT32 destination_size, UINT32 intermediate_size) {
+    static std::mutex lock;
+    static UINT64 seen[64];
+    static size_t count = 0;
+    const UINT64 key = options & ~kXboxRequestSourceMemoryBit;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        for (size_t i = 0; i < count; ++i) {
+            if (seen[i] == key) return;
+        }
+        if (count < 64) seen[count++] = key;
+    }
+    char detail[200];
+    std::snprintf(detail, sizeof(detail),
+                  "options=0x%llx zlib=%d bcpack_mode=%llu swizzle_mode=%llu dest_pages=%d source_memory=%d source_pages=%d "
+                  "first sizes: source=%u destination=%u intermediate=%u",
+                  static_cast<unsigned long long>(options), static_cast<int>(options & 1),
+                  static_cast<unsigned long long>((options & kXboxRequestBcpackMask) >> 1),
+                  static_cast<unsigned long long>((options & kXboxRequestSwizzleMask) >> 5),
+                  (options & kXboxRequestDestinationPagesBit) ? 1 : 0, (options & kXboxRequestSourceMemoryBit) ? 1 : 0,
+                  (options & kXboxRequestSourcePagesBit) ? 1 : 0, source_size, destination_size, intermediate_size);
+    bx_log_emit(BX_LOG_INFO, "xcrdapi", "dstorage_request_options", detail);
+}
 
 struct IXboxDStorageFile : IUnknown {
     virtual void STDMETHODCALLTYPE Close() = 0;
@@ -1504,23 +1600,31 @@ public:
             reject(E_DSTORAGE_INVALID_SOURCE_TYPE, Kind::request, "EnqueueRequest");
             return;
         }
+        log_request_options(request->options, request->source_size, request->destination_size, request->reserved34);
+        if (request->options & kXboxRequestBcpackMask) {
+            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_bcpack");
+            reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
+            return;
+        }
+        if (request->options & kXboxRequestSwizzleMask) {
+            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_swizzle");
+            reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
+            return;
+        }
+        if (request->options & (kXboxRequestDestinationPagesBit | kXboxRequestSourcePagesBit)) {
+            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_physical_pages");
+            reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
+            return;
+        }
         // The inferred Xbox request layout has no separate uncompressed-size
         // field: `source_size` is the bytes read and `destination_size` is the
-        // destination buffer. For a GDeflate request the destination buffer
-        // holds the whole uncompressed image, so destination_size is taken as
-        // the uncompressed size. That is exact for the memory destination this
-        // adapter supports and is stated rather than assumed silently. The two
-        // sizes are equal only when the compressed source is not smaller.
-        const bool compressed = (request->options & kXboxRequestCompressedBit) != 0;
-        if (!request->destination) {
-            reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
-            return;
-        }
-        if (!compressed && request->source_size != request->destination_size) {
-            reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
-            return;
-        }
-        if (compressed && !request->destination_size) {
+        // destination buffer. A zlib request fills the whole destination, so
+        // destination_size is the decompressed size and must exceed the
+        // compressed source. The two sizes are equal only when the stream is
+        // not smaller.
+        const bool zlib = (request->options & kXboxRequestCompressedBit) != 0;
+        if (!request->destination || (zlib ? request->source_size >= request->destination_size
+                                           : request->source_size != request->destination_size)) {
             reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
             return;
         }
@@ -1528,11 +1632,11 @@ public:
         Request translated{};
         translated.destination = request->destination;
         translated.size = request->source_size;
-        if (compressed) {
-            // The inferred request carries only the compressed flag, not which
-            // format it names; GDeflate is the only format this adapter
-            // decompresses, so that is the interpretation.
-            translated.compression = compression_gdeflate;
+        if (zlib) {
+            // The inferred Xbox request layout names bit 0 ZlibDecompress, so a
+            // compressed Xbox request is a zlib stream. GDeflate is reached
+            // through the public IDStorageQueue's CompressionFormat instead.
+            translated.compression = compression_zlib;
             translated.uncompressed_size = request->destination_size;
         }
         if (is_memory) {
@@ -1732,6 +1836,11 @@ public:
             delete[] entries;
             return E_OUTOFMEMORY;
         }
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "xbox queue '%s' capacity=%u source=%llu auto_submit=%s",
+                      desc->name ? desc->name : "", static_cast<unsigned>(desc->capacity),
+                      static_cast<unsigned long long>(desc->source_type), auto_submit ? "half capacity" : "disabled");
+        bx_log_emit(BX_LOG_INFO, "xcrdapi", "dstorage_queue", detail);
         if (!queue->create_work()) {
             const HRESULT error = win32_error();
             queue->Release();
