@@ -183,6 +183,33 @@ impl fmt::Display for AtomicOp {
     }
 }
 
+/// The kind of resource one detected 64-bit atomic targets.
+///
+/// In the committed `dxc_atomic64_buffer.bc` fixture `llvm-bcanalyzer`
+/// shows the TYPE-block name `struct.RWByteAddressBuffer`, both
+/// `dx.op.atomicBinOp.i64` records take their `%dx.types.Handle` by
+/// relative value ID from an `INST_CALL`, and the one
+/// `dx.op.rawBufferStore.i32` call likewise consumes that ID. The reader
+/// therefore associates the atomic operand with the raw-buffer function
+/// declaration. `AtomicTargetKind::RawBuffer` is recorded only when every
+/// atomic in the module has this evidence and no typed-UAV evidence.
+///
+/// This requires enough LLVM value numbering for the call/cast/binop
+/// instructions in that fixture. It is **not** a general resource-property
+/// or data-flow analysis: a handle whose provenance was optimized away or
+/// crosses an unsupported block has no clue. The committed clang
+/// `dx64.bc` and `a64.bc` modules have no raw-buffer declaration, so they
+/// are `Unknown`. None of the committed `.bc` fixtures has an
+/// `RWTexture*`/`RWBuffer*` atomic, so `TypedUav` is not exercised by a
+/// real fixture; a typed module without this observed raw-buffer linkage
+/// remains `Unknown`, never a guessed `RawBuffer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicTargetKind {
+    RawBuffer,
+    TypedUav,
+    Unknown,
+}
+
 /// What the bitstream reader resolved about a module's 64-bit atomics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Atomic64Report {
@@ -197,6 +224,11 @@ pub struct Atomic64Report {
     /// Operations resolved from the first operand of each
     /// `dx.op.atomicBinOp.*` call with an `i64` result, in call order.
     pub ops: Vec<AtomicOp>,
+    /// Resource kinds resolved for the detected 64-bit atomics, in call
+    /// order. An `atomicrmw` contributes `Unknown` unless its pointer has
+    /// the same observed raw-buffer provenance. The list is empty when no
+    /// 64-bit atomic was detected.
+    pub atomic_targets: Vec<AtomicTargetKind>,
     /// 64-bit atomics whose operation could not be resolved. This includes
     /// `atomicrmw`, whose operation is encoded in the instruction rather
     /// than in an operand this reader records, and calls whose opcode operand
@@ -333,6 +365,11 @@ struct ValueInfo {
     /// operand can be resolved. `None` means the value is not a decoded
     /// integer constant (including `undef`, which must not be guessed).
     integer: Option<u64>,
+    /// The canonical handle value this value descends from, for handle
+    /// values produced by `dx.op.createHandle*` (itself) and
+    /// `dx.op.annotateHandle` (its handle operand's base). This is the
+    /// fixture-backed provenance used for raw-buffer atomics.
+    handle: Option<usize>,
 }
 
 struct Parser<'a> {
@@ -353,11 +390,21 @@ struct Parser<'a> {
     pending_names: Vec<(usize, u64, u64)>,
     /// Calls to `dx.op.atomicBinOp.*` seen before STRTAB resolved names.
     pending_atomic_calls: Vec<PendingAtomicCall>,
+    /// Canonical handle value IDs observed as the resource operand of a
+    /// `dx.op.rawBuffer*` call. In `dxc_atomic64_buffer.bc` the atomic and
+    /// the raw-buffer store consume *different* `annotateHandle` results
+    /// derived from the same `createHandleFromBinding` value, so the
+    /// linkage is by base handle, not by the immediate callee.
+    raw_buffer_handles: std::collections::BTreeSet<usize>,
     module_version: u64,
     function_index: usize,
     next_value: usize,
     result: Atomic64Support,
     ops: Vec<AtomicOp>,
+    /// Canonical handle value for each detected 64-bit atomic, parallel to
+    /// `ops`. Resolved to [`AtomicTargetKind`] in [`Parser::report`], because
+    /// a `dx.op.rawBuffer*` use may follow the atomic in the same function.
+    atomic_handles: Vec<Option<usize>>,
     unresolved: usize,
 }
 
@@ -366,6 +413,7 @@ struct PendingAtomicCall {
     function_index: usize,
     result_type: u32,
     opcode: Option<u64>,
+    handle: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -389,11 +437,13 @@ impl<'a> Parser<'a> {
             strtab: Vec::new(),
             pending_names: Vec::new(),
             pending_atomic_calls: Vec::new(),
+            raw_buffer_handles: std::collections::BTreeSet::new(),
             module_version: 0,
             function_index: 0,
             next_value: 0,
             result: Atomic64Support::Absent,
             ops: Vec::new(),
+            atomic_handles: Vec::new(),
             unresolved: 0,
         })
     }
@@ -403,6 +453,11 @@ impl<'a> Parser<'a> {
             support: self.result,
             wave_ops: self.wave_ops.clone(),
             ops: self.ops.clone(),
+            atomic_targets: self
+                .atomic_handles
+                .iter()
+                .map(|handle| self.atomic_target_from_handle(*handle))
+                .collect(),
             unresolved: self.unresolved,
         }
     }
@@ -450,7 +505,12 @@ impl<'a> Parser<'a> {
         }
         let deferred = std::mem::take(&mut self.pending_atomic_calls);
         for call in deferred {
-            self.record_atomic_call(call.function_index, call.result_type, call.opcode)?;
+            self.record_atomic_call(
+                call.function_index,
+                call.result_type,
+                call.opcode,
+                call.handle,
+            )?;
         }
         Ok(())
     }
@@ -552,6 +612,7 @@ impl<'a> Parser<'a> {
             type_id: pointer_type,
             function: Some(index),
             integer: None,
+            handle: None,
         })?;
         Ok(())
     }
@@ -821,6 +882,7 @@ impl<'a> Parser<'a> {
                 type_id,
                 function: None,
                 integer: None,
+                handle: None,
             })?;
         }
         self.next_value = self.values.len();
@@ -920,6 +982,7 @@ impl<'a> Parser<'a> {
                         type_id,
                         function: None,
                         integer,
+                        handle: None,
                     })?;
                 }
             }
@@ -950,6 +1013,7 @@ impl<'a> Parser<'a> {
         function_index: usize,
         result_type: u32,
         opcode: Option<u64>,
+        handle: Option<usize>,
     ) -> Result<()> {
         let name = self
             .functions
@@ -962,6 +1026,7 @@ impl<'a> Parser<'a> {
                 Some(Some(Type::Integer(64)))
             ) {
                 self.result = Atomic64Support::Present;
+                self.atomic_handles.push(handle);
                 match opcode.and_then(AtomicOp::from_dxil_operand) {
                     Some(op) => self.ops.push(op),
                     None => self.unresolved += 1,
@@ -995,7 +1060,11 @@ impl<'a> Parser<'a> {
         let Some(function_index) = callee.function else {
             return self.unsupported("indirect or unresolved call");
         };
-        let Some(function) = self.functions.get(function_index) else {
+        let Some(function) = self
+            .functions
+            .get(function_index)
+            .and_then(|function| function.cloned_name_type())
+        else {
             return Err(DxilBitcodeError::Invalid("call function index"));
         };
         let fty_id = match explicit_type {
@@ -1007,6 +1076,7 @@ impl<'a> Parser<'a> {
         let is_atomic_binop = function.name.starts_with(b"dx.op.atomicBinOp.");
         let defer_atomic_call = function.name.is_empty();
         let mut args = [None; 3];
+        let mut handle_source = None;
         // Consume the fixed arguments to validate the record shape. In DXIL
         // the first argument is the intrinsic opcode (78 for `AtomicBinOp`)
         // and the third is the `AtomicBinOpCode` operation; the clang
@@ -1017,11 +1087,14 @@ impl<'a> Parser<'a> {
             if index < args.len() && (is_atomic_binop || defer_atomic_call) {
                 args[index] = value.and_then(|v| v.integer);
             }
+            if index == 1 {
+                handle_source = value.and_then(|v| v.handle);
+            }
         }
         let opcode = resolve_operation(&args);
         if let Some(result_type) = result_type {
             if is_atomic_binop {
-                self.record_atomic_call(function_index, result_type, opcode)?;
+                self.record_atomic_call(function_index, result_type, opcode, handle_source)?;
             } else if defer_atomic_call {
                 // STRTAB has not been read yet; the name is resolved after the
                 // module, so defer this call instead of guessing.
@@ -1029,6 +1102,7 @@ impl<'a> Parser<'a> {
                     function_index,
                     result_type,
                     opcode,
+                    handle: handle_source,
                 });
             }
         }
@@ -1040,12 +1114,31 @@ impl<'a> Parser<'a> {
                 type_id,
                 function: None,
                 integer: None,
+                handle: if function.name.starts_with(b"dx.op.createHandle") {
+                    Some(self.values.len())
+                } else if function.name.starts_with(b"dx.op.annotateHandle") {
+                    handle_source
+                } else {
+                    None
+                },
             })?;
         } else {
             self.values.push(None);
         }
+        if function.name.starts_with(b"dx.op.rawBuffer")
+            && let Some(handle) = handle_source
+        {
+            self.raw_buffer_handles.insert(handle);
+        }
         self.next_value = self.values.len();
         Ok(())
+    }
+
+    fn atomic_target_from_handle(&self, handle: Option<usize>) -> AtomicTargetKind {
+        match handle {
+            Some(id) if self.raw_buffer_handles.contains(&id) => AtomicTargetKind::RawBuffer,
+            _ => AtomicTargetKind::Unknown,
+        }
     }
 
     fn parse_atomicrmw(&mut self, record: Record) -> Result<()> {
@@ -1064,6 +1157,7 @@ impl<'a> Parser<'a> {
             Some(Some(Type::Integer(64)))
         ) {
             self.result = Atomic64Support::Present;
+            self.atomic_handles.push(pointer.handle);
         }
         if record.values.len() < slot + 4 || record.values.len() > slot + 5 {
             return Err(DxilBitcodeError::Invalid("atomicrmw operand count"));
@@ -1072,6 +1166,7 @@ impl<'a> Parser<'a> {
             type_id: value_type,
             function: None,
             integer: None,
+            handle: None,
         })?;
         self.next_value = self.values.len();
         Ok(())
@@ -1104,6 +1199,7 @@ impl<'a> Parser<'a> {
             type_id: self.type_id(type_id)?,
             function: None,
             integer: None,
+            handle: None,
         })
     }
 
@@ -1666,7 +1762,7 @@ mod tests {
     }
 
     #[test]
-    fn dxc_sm66_typed_uav_atomic64_is_present() {
+    fn dxc_sm66_raw_buffer_atomic64_is_present() {
         assert_eq!(inspect_bitcode(DXC_ATOMIC64), Ok(Atomic64Support::Present));
         let report = inspect_bitcode_report(DXC_ATOMIC64).unwrap();
         assert_eq!(report.support, Atomic64Support::Present);
@@ -1675,6 +1771,10 @@ mod tests {
         // values, and the generated IR passes `i32 0` then `i32 7`. Opcode 7
         // is `UMax`, the unsigned form, not `Max` (signed, 5).
         assert_eq!(report.ops, vec![AtomicOp::Add, AtomicOp::UMax]);
+        assert_eq!(
+            report.atomic_targets,
+            vec![AtomicTargetKind::RawBuffer, AtomicTargetKind::RawBuffer]
+        );
         assert_eq!(report.unresolved, 0);
     }
 
@@ -1693,6 +1793,35 @@ mod tests {
         );
         let joined = report.wave_ops.join(" ");
         assert!(joined.contains("waveGetLaneIndex"), "{joined}");
+    }
+
+    #[test]
+    fn a_module_without_atomics_reports_no_targets() {
+        for fixture in [NONE, A32, DX32, DXC_WAVE64] {
+            let report = inspect_bitcode_report(fixture).unwrap();
+            assert_eq!(report.support, Atomic64Support::Absent);
+            assert!(
+                report.atomic_targets.is_empty(),
+                "{:?}",
+                report.atomic_targets
+            );
+        }
+    }
+
+    #[test]
+    fn clang_fixtures_without_a_raw_buffer_declaration_are_unknown() {
+        // `a64.bc` is an `atomicrmw` whose pointer is the function's own
+        // parameter, and `dx64.bc` passes `i32 1` in the opcode slot, not a
+        // `%dx.types.Handle`. Neither has the `dx.op.rawBuffer*`
+        // declaration the raw-buffer path keys on, so neither may be
+        // promoted to `RawBuffer`: that would plan a lowering for a typed
+        // UAV.
+        for fixture in [A64, DX64] {
+            let report = inspect_bitcode_report(fixture).unwrap();
+            assert_eq!(report.support, Atomic64Support::Present);
+            assert_eq!(report.atomic_targets, vec![AtomicTargetKind::Unknown]);
+            assert_ne!(report.atomic_targets[0], AtomicTargetKind::RawBuffer);
+        }
     }
 
     #[test]

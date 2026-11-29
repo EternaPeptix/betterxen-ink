@@ -68,8 +68,16 @@ Extraction procedure (from the `DXBC` container stored in the header):
    bitcode stream stored here.
 
 - `dxc_atomic64_buffer.bc` comes from `atomic64_buffer.h`
-  (`g_atomic64_buffer_cs`), a typed-UAV 64-bit atomic compute shader.
-  Expect `Present`.
+  (`g_atomic64_buffer_cs`), a **raw-buffer** 64-bit atomic compute shader
+  (`RWByteAddressBuffer::InterlockedAdd64` / `InterlockedMax64`). The
+  earlier "typed-UAV" wording here was wrong: the typed-UAV control is
+  `atomic64_image.h`, which is **not** among the extracted `.bc` fixtures.
+  `llvm-bcanalyzer -dump` shows the TYPE-block name
+  `struct.RWByteAddressBuffer`, two `dx.op.atomicBinOp.i64` calls whose
+  `%dx.types.Handle` operand descends from `dx.op.createHandleFromBinding`
+  through `dx.op.annotateHandle`, and a `dx.op.rawBufferStore.i32` call on
+  a handle with the same base. Expect `Present` with
+  `atomic_targets == [RawBuffer, RawBuffer]`.
 - `dxc_wave64_lanes.bc` comes from `wave64_lanes.h`
   (`g_wave64_lanes_cs`), a `[WaveSize(64)]` shader with no 64-bit
   atomics. Expect `Absent`.

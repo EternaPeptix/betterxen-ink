@@ -523,20 +523,12 @@ fn from_reader_op(op: dxbc_accc::dxil_bitcode::AtomicOp) -> Option<AtomicOp> {
 /// returns [`Lowering::Unsupported`] when the container mixes operations the
 /// crate cannot treat as one plan, and [`Lowering::Unknown`] when the reader
 /// could not resolve every 64-bit atomic.
-pub fn lower_atomic64_detected(bytes: &[u8], target: AtomicTarget, cap: u32) -> Lowering {
-    let Some(chunks) = parse_chunks(bytes) else {
-        return Lowering::Unknown;
-    };
-    let Some(dxil) = find_chunk(&chunks, DXIL_FOURCC) else {
-        return Lowering::Unknown;
-    };
-    let report = match naked_bitcode(dxil.payload)
-        .and_then(|bc| dxbc_accc::dxil_bitcode::inspect_bitcode_report(bc).ok())
-    {
-        Some(r) => r,
-        None => return Lowering::Unknown,
-    };
-
+fn detected_plan_from_report(
+    bytes: &[u8],
+    report: dxbc_accc::dxil_bitcode::Atomic64Report,
+    target: AtomicTarget,
+    cap: u32,
+) -> Lowering {
     match report.support {
         dxbc_accc::dxil_bitcode::Atomic64Support::Absent => Lowering::NoAtomics,
         dxbc_accc::dxil_bitcode::Atomic64Support::Unknown => Lowering::Unknown,
@@ -556,9 +548,88 @@ pub fn lower_atomic64_detected(bytes: &[u8], target: AtomicTarget, cap: u32) -> 
                     "container mixes {first} with {other}; one plan cannot cover both"
                 ));
             }
+            if report.atomic_targets.len() != report.ops.len() {
+                return Lowering::Unknown;
+            }
+            if report
+                .atomic_targets
+                .contains(&dxbc_accc::dxil_bitcode::AtomicTargetKind::TypedUav)
+            {
+                return Lowering::Unsupported(
+                    "64-bit atomic on a typed UAV needs a separate R32_UINT lock resource"
+                        .to_string(),
+                );
+            }
+            let target = if report
+                .atomic_targets
+                .iter()
+                .all(|kind| *kind == dxbc_accc::dxil_bitcode::AtomicTargetKind::RawBuffer)
+            {
+                AtomicTarget::RawBuffer
+            } else {
+                target
+            };
             lower_atomic64_to_32(bytes, first, target, cap)
         }
     }
+}
+
+pub fn lower_atomic64_detected(bytes: &[u8], target: AtomicTarget, cap: u32) -> Lowering {
+    let Some(chunks) = parse_chunks(bytes) else {
+        return Lowering::Unknown;
+    };
+    let Some(dxil) = find_chunk(&chunks, DXIL_FOURCC) else {
+        return Lowering::Unknown;
+    };
+    let report = match naked_bitcode(dxil.payload)
+        .and_then(|bc| dxbc_accc::dxil_bitcode::inspect_bitcode_report(bc).ok())
+    {
+        Some(r) => r,
+        None => return Lowering::Unknown,
+    };
+
+    detected_plan_from_report(bytes, report, target, cap)
+}
+
+/// Lower a container using the atomic operation and resource kind detected by
+/// the bitstream reader. The caller supplies only the retry cap.
+///
+/// The reader's `RawBuffer` finding is used for the plan. An unresolved
+/// resource kind is [`Lowering::Unknown`]; it is never assigned `RawBuffer`
+/// just because that is the only lowerable target. No committed fixture is a
+/// typed-UAV atomic, so this API's typed-UAV fixture test is intentionally
+/// absent; `lower_atomic64_detected` retains the legacy refusal for a
+/// caller-supplied `TypedUav` when the report cannot resolve the kind.
+pub fn lower_atomic64_with_target(bytes: &[u8], cap: u32) -> Lowering {
+    let Some(chunks) = parse_chunks(bytes) else {
+        return Lowering::Unknown;
+    };
+    let Some(dxil) = find_chunk(&chunks, DXIL_FOURCC) else {
+        return Lowering::Unknown;
+    };
+    let report = match naked_bitcode(dxil.payload)
+        .and_then(|bc| dxbc_accc::dxil_bitcode::inspect_bitcode_report(bc).ok())
+    {
+        Some(r) => r,
+        None => return Lowering::Unknown,
+    };
+    if report
+        .atomic_targets
+        .contains(&dxbc_accc::dxil_bitcode::AtomicTargetKind::TypedUav)
+    {
+        return Lowering::Unsupported(
+            "64-bit atomic on a typed UAV needs a separate R32_UINT lock resource".to_string(),
+        );
+    }
+    if report
+        .atomic_targets
+        .contains(&dxbc_accc::dxil_bitcode::AtomicTargetKind::Unknown)
+    {
+        return Lowering::Unknown;
+    }
+    // `RawBuffer` is derived here; the legacy TypedUav sentinel is
+    // overridden by the detected report before planning.
+    detected_plan_from_report(bytes, report, AtomicTarget::TypedUav, cap)
 }
 
 /// Map this crate's operation to the reader's operation, for verification by
@@ -1126,6 +1197,78 @@ mod tests {
             lower_atomic64_detected(&bytes, AtomicTarget::RawBuffer, 1024),
             Lowering::NoAtomics
         );
+    }
+
+    #[test]
+    fn detected_lowering_uses_the_module_raw_buffer_target() {
+        // `dxc_atomic64_buffer.bc` is the DXC `RWByteAddressBuffer`
+        // fixture. Its two atomics are Add then UMax, so the mixed
+        // container is refused for the *operation*; the report itself
+        // must nevertheless resolve both resource kinds to RawBuffer.
+        let report =
+            dxbc_accc::dxil_bitcode::inspect_bitcode_report(&fixture("dxc_atomic64_buffer"))
+                .unwrap();
+        assert_eq!(
+            report.atomic_targets,
+            vec![
+                dxbc_accc::dxil_bitcode::AtomicTargetKind::RawBuffer,
+                dxbc_accc::dxil_bitcode::AtomicTargetKind::RawBuffer
+            ]
+        );
+        let bytes = container_with_dxil(&fixture("dxc_atomic64_buffer"));
+        match lower_atomic64_with_target(&bytes, LockPlan::MEASURED_SAFE_CAP) {
+            Lowering::Unsupported(reason) => assert!(reason.contains("mixes"), "{reason}"),
+            other => panic!("expected mixed-operation Unsupported, got {other}"),
+        }
+    }
+
+    #[test]
+    fn detected_lowering_does_not_guess_raw_buffer_for_an_unknown_target() {
+        // `dx64.bc` is a clang stand-in: it passes `i32 1` in the opcode
+        // slot, not a `%dx.types.Handle`, and declares no
+        // `dx.op.rawBuffer*`. The report must stay `Unknown` and the
+        // detected lowering must NOT plan a raw-buffer lock: a wrong
+        // `RawBuffer` would lower a typed UAV.
+        let report = dxbc_accc::dxil_bitcode::inspect_bitcode_report(&fixture("dx64")).unwrap();
+        assert_eq!(
+            report.atomic_targets,
+            vec![dxbc_accc::dxil_bitcode::AtomicTargetKind::Unknown]
+        );
+        let bytes = container_with_dxil(&fixture("dx64"));
+        assert_eq!(
+            lower_atomic64_with_target(&bytes, LockPlan::MEASURED_SAFE_CAP),
+            Lowering::Unknown
+        );
+    }
+
+    #[test]
+    fn with_target_lowering_reports_absent_without_atomics() {
+        let bytes = container_with_dxil(&fixture("none"));
+        assert_eq!(
+            lower_atomic64_with_target(&bytes, LockPlan::MEASURED_SAFE_CAP),
+            Lowering::NoAtomics
+        );
+    }
+
+    #[test]
+    fn detected_lowering_refuses_a_typed_uav_from_the_module() {
+        // No committed `.bc` fixture is a typed-UAV atomic: the DXC
+        // `atomic64_image` typed-UAV shader is not among the extracted
+        // fixtures. The `TypedUav` arm is therefore pinned by constructing
+        // the report the reader would produce for such a module, rather
+        // than by a real fixture. The refusal message is the existing one.
+        let report = dxbc_accc::dxil_bitcode::Atomic64Report {
+            support: dxbc_accc::dxil_bitcode::Atomic64Support::Present,
+            wave_ops: Vec::new(),
+            ops: vec![dxbc_accc::dxil_bitcode::AtomicOp::Add],
+            atomic_targets: vec![dxbc_accc::dxil_bitcode::AtomicTargetKind::TypedUav],
+            unresolved: 0,
+        };
+        let bytes = container_with_dxil(&fixture("dx64"));
+        match detected_plan_from_report(&bytes, report, AtomicTarget::RawBuffer, 1024) {
+            Lowering::Unsupported(reason) => assert!(reason.contains("typed UAV"), "{reason}"),
+            other => panic!("expected typed-UAV Unsupported, got {other}"),
+        }
     }
 
     #[test]
