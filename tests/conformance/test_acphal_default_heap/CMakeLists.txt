@@ -1,0 +1,2 @@
+add_executable(test_acphal_default_heap main.cpp)
+target_link_libraries(test_acphal_default_heap PRIVATE acphal kernel32)
