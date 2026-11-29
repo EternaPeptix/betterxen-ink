@@ -41,6 +41,21 @@ const HOST_ENV_ALLOWLIST: &[&str] = &[
     "XPC_SERVICE_NAME",
 ];
 
+/// Opt-in `bx_runtime_veh.dll` diagnostic switches. They carry addresses and counts, never
+/// credentials, so the isolated guest environment lets them through by name; every other
+/// variable is still stripped.
+const DIAGNOSTIC_ENV_ALLOWLIST: &[&str] = &[
+    "BX_VEH_AV_CONTEXT",
+    "BX_VEH_AV_ALL",
+    "BX_VEH_WATCH",
+    "BX_VEH_WATCH_RANGE",
+    "BX_VEH_WATCH_RANGE_MAX",
+    "BX_VEH_HIT",
+    "BX_VEH_HIT_ALL",
+    "BX_VEH_HIT_RDX",
+    "BX_VEH_SAMPLE",
+];
+
 fn usage_text() -> &'static str {
     "BetterXen Hybrid CLI (bx-cli)\n\
      \n\
@@ -375,6 +390,40 @@ fn render_trace(text: &str) -> String {
             );
         }
     }
+    if !summary.breakpoint_exceptions.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nBreakpoint/assert exceptions, first chance ({}):",
+            summary.breakpoint_exceptions.len()
+        );
+        for hit in &summary.breakpoint_exceptions {
+            let _ = writeln!(
+                out,
+                "  code={} {} + RVA={} (module_base={} address={})",
+                hit.exception_code.as_deref().unwrap_or("unknown"),
+                hit.module.as_deref().unwrap_or("?"),
+                hit.rva.as_deref().unwrap_or("unknown"),
+                hit.module_base.as_deref().unwrap_or("unknown"),
+                hit.address.as_deref().unwrap_or("unknown"),
+            );
+        }
+        // Any record at the cap counts: concurrent threads, or several processes appending to one
+        // log, can write the capped record before a lower-numbered one.
+        if let Some(limit) =
+            summary
+                .breakpoint_exceptions
+                .iter()
+                .find_map(|hit| match (hit.record, hit.limit) {
+                    (Some(record), Some(limit)) if limit > 0 && record >= limit => Some(limit),
+                    _ => None,
+                })
+        {
+            let _ = writeln!(
+                out,
+                "  cap of {limit} records reached; later breakpoints were not recorded"
+            );
+        }
+    }
     if !summary.unimpl_apis.is_empty() {
         let _ = writeln!(out, "\nUnimplemented APIs:");
         for (api, count) in &summary.unimpl_apis {
@@ -402,7 +451,7 @@ where
 {
     let mut env_map = BTreeMap::new();
     env_map.insert("PATH".to_string(), SAFE_CHILD_PATH.to_string());
-    for &key in HOST_ENV_ALLOWLIST {
+    for &key in HOST_ENV_ALLOWLIST.iter().chain(DIAGNOSTIC_ENV_ALLOWLIST) {
         if let Some(val) = lookup(key) {
             env_map.insert(key.to_string(), val);
         }
@@ -1685,6 +1734,26 @@ sub setup_bottle_wineprefix {
     }
 
     #[test]
+    fn isolated_env_passes_only_the_named_veh_diagnostics() {
+        let host = BTreeMap::from([
+            ("BX_VEH_AV_CONTEXT", "1"),
+            ("BX_VEH_SAMPLE", "5"),
+            ("BX_VEH_UNKNOWN", "x"),
+            ("BX_LOG_FILE", "/tmp/elsewhere.jsonl"),
+            ("GH_TOKEN", "secret_token"),
+        ]);
+        let child = collect_isolated_host_env(|k| host.get(k).map(|s| (*s).to_string()));
+        assert_eq!(
+            child.get("BX_VEH_AV_CONTEXT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(child.get("BX_VEH_SAMPLE").map(String::as_str), Some("5"));
+        assert!(!child.contains_key("BX_VEH_UNKNOWN"));
+        assert!(!child.contains_key("BX_LOG_FILE"));
+        assert!(!child.contains_key("GH_TOKEN"));
+    }
+
+    #[test]
     fn converts_unix_path_to_wine_z_drive() {
         assert_eq!(
             unix_to_wine_z_path(Path::new("/tmp/bx-test.jsonl")),
@@ -1823,6 +1892,62 @@ sub setup_bottle_wineprefix {
              \x20     1x  ID3D12Device11[44]::CreatePlacedResourceX\n"
         );
         assert_eq!(format_shader_gate_section(&summarize_jsonl(log)), "");
+    }
+
+    #[test]
+    fn renders_breakpoint_exceptions_with_module_and_rva() {
+        let log = r#"{"ts_ms":5,"tid":7,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0x80000003","module":"title.exe","module_base":"0x0000000140000000","rva":"0x0000000002236178","address":"0x0000000142236178","record":1,"limit":16}
+"#;
+        let rendered = render_trace(log);
+        assert!(
+            rendered.contains(
+                "\nBreakpoint/assert exceptions, first chance (1):\n  code=0x80000003 \
+                 title.exe + RVA=0x0000000002236178 (module_base=0x0000000140000000 \
+                 address=0x0000000142236178)\n"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Unhandled exceptions"), "{rendered}");
+        assert!(
+            !rendered.contains("cap of"),
+            "one of 16 records is not the cap: {rendered}"
+        );
+    }
+
+    #[test]
+    fn notes_when_the_breakpoint_record_cap_is_reached() {
+        let log = r#"{"ts_ms":5,"tid":7,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0x80000003","module":"title.exe","module_base":"0x0000000140000000","rva":"0x10","address":"0x0000000140000010","record":15,"limit":16}
+{"ts_ms":6,"tid":7,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0x80000003","module":"title.exe","module_base":"0x0000000140000000","rva":"0x10","address":"0x0000000140000010","record":16,"limit":16}
+"#;
+        let rendered = render_trace(log);
+        assert!(
+            rendered.contains("  cap of 16 records reached; later breakpoints were not recorded\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn notes_the_cap_when_a_capped_record_is_not_the_last_line() {
+        // Two threads (or processes) appending: the capped record lands before record 15.
+        let log = r#"{"ts_ms":5,"tid":7,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0x80000003","module":"title.exe","module_base":"0x0000000140000000","rva":"0x10","address":"0x0000000140000010","record":16,"limit":16}
+{"ts_ms":6,"tid":8,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0x80000003","module":"title.exe","module_base":"0x0000000140000000","rva":"0x10","address":"0x0000000140000010","record":15,"limit":16}
+"#;
+        let rendered = render_trace(log);
+        assert!(
+            rendered.contains("  cap of 16 records reached; later breakpoints were not recorded\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn prints_the_address_of_a_breakpoint_outside_any_image() {
+        let log = r#"{"ts_ms":6,"tid":7,"level":"WARN","sub":"runtime_veh","event":"breakpoint_exception","exception_code":"0xc0000420","module":"?","module_base":"0x0000000000000000","rva":"0x0000000000000000","address":"0x0000000000410000","record":2,"limit":16}
+"#;
+        let rendered = render_trace(log);
+        assert!(
+            rendered.contains("address=0x0000000000410000"),
+            "{rendered}"
+        );
     }
 
     #[test]
