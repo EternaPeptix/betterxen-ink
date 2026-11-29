@@ -87,7 +87,7 @@ Two rules apply to every lane here:
 - **Why:** the gate detects the gap, logs `shader_d3dmetal_gap`, and returns `S_OK`, so the
   caller sees success for a pipeline that produces nothing.
 - **Contract:** `E_NOTIMPL` with `*ppv == nullptr` and a `reject_wave_wide` decision record.
-  Keep 64-bit atomics warn-only until `[M3-D1]` lands, so the two gaps stay separable.
+  Keep 64-bit atomics warn-only until `[M3-D1]` lands, so the two gaps stay separable. `[M3-D1]` has landed, and the gate still **logs and passes** a 64-bit-atomic stage (`known_d3dmetal_gap` → `shader_d3dmetal_gap` → `S_OK`) while a wave wider than 32 lanes is refused with `E_NOTIMPL`. That asymmetry is deliberate for now: the shim cannot rewrite the bitcode at PSO-creation time, so refusing would need the caller to lower the shader first. Turning it into a refusal is a separate lane.
 - **Test:** the fixture must assert the failure, not only read the log.
 
 ### `[M3-C3]` Stream PSOs through the gate
