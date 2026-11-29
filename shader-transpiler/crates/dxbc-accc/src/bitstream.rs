@@ -77,6 +77,8 @@ const MODULE_CODE_FUNCTION: u64 = 8;
 const VALUE_SYMTAB_BLOCK_ID: u64 = 14;
 const VST_CODE_ENTRY: u64 = 1;
 pub const FUNC_CODE_INST_CALL: u64 = 34;
+/// `CALL_EXPLICIT_TYPE`, an LLVM `CallMarkersFlags` bit.
+pub const CALL_EXPLICIT_TYPE: u64 = 1 << 15;
 const MAX_CODE_SIZE: u32 = 64;
 const MAX_RECORD_VALUES: usize = 1_000_000;
 const MAX_BLOCK_DEPTH: usize = 64;
@@ -260,6 +262,27 @@ pub struct DeclaredFunction {
     /// The `VALUE_SYMTAB` `ENTRY`'s value ID, which the `FUNCTION` record's
     /// `name` operand points at.
     pub name_value_id: u64,
+}
+
+/// The encoded operands of one `INST_CALL` record.
+///
+/// Every field is already in the stream's own encoding: `callee_raw` and
+/// each of `args` is a back-relative value reference
+/// (`raw = inst_num - value_id`) on a `module_version >= 1` stream, and an
+/// absolute value ID on a `module_version == 0` stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallOperands<'a> {
+    /// The `PARAMATTR` group ID; zero means "no attributes".
+    pub attr: u64,
+    /// The calling-convention and marker bits. [`CALL_EXPLICIT_TYPE`] must
+    /// be set, because [`Bitstream::insert_call`] always writes `fnty`.
+    pub cc: u64,
+    /// The explicit function type's `TYPE` block index.
+    pub function_type_id: u64,
+    /// The callee, encoded as a value reference.
+    pub callee_raw: u64,
+    /// The arguments, each encoded as a value reference.
+    pub args: &'a [u64],
 }
 
 /// Details of a successful one-record insertion.
@@ -857,6 +880,54 @@ impl Bitstream {
         }
     }
 
+    /// Insert a real LLVM `INST_CALL` record (code 34).
+    ///
+    /// The caller supplies an **already encoded** callee reference. On a
+    /// `module_version >= 1` stream that is `raw = inst_num - value_id`, not
+    /// the declaration's numeric value ID. A module function declaration is a
+    /// backward reference from a function body, so the call carries no extra
+    /// type operand. `args` likewise contains back-relative value IDs, and the
+    /// explicit function type (`fnty`) is required for `parse_call` to resolve
+    /// the call. Set [`CALL_EXPLICIT_TYPE`] in `cc` and pass `function_type_id`
+    /// as the type index; `attr`, `cc`, and the arguments are otherwise copied
+    /// verbatim.
+    ///
+    /// A non-void call defines one SSA value. Use
+    /// [`InsertedValueSemantics::DefinesValues`] with the first ID it receives;
+    /// a void call uses [`InsertedValueSemantics::DoesNotDefineValue`]. This
+    /// API does not infer the result type or value numbering.
+    pub fn insert_call(
+        &mut self,
+        target: RecordTarget,
+        position: InsertPosition,
+        call: CallOperands<'_>,
+        value_semantics: InsertedValueSemantics,
+    ) -> Result<Insertion> {
+        if call.cc & CALL_EXPLICIT_TYPE == 0 {
+            return Err(BitstreamError::Invalid(
+                "insert_call requires CALL_EXPLICIT_TYPE (bit 15) for its fnty",
+            ));
+        }
+        if call.cc & (1 << 17) != 0 {
+            return Err(BitstreamError::Invalid(
+                "insert_call does not encode an optional CALL_FMF operand",
+            ));
+        }
+        let mut operands = Vec::with_capacity(4 + call.args.len());
+        operands.push(call.attr);
+        operands.push(call.cc);
+        operands.push(call.function_type_id);
+        operands.push(call.callee_raw);
+        operands.extend_from_slice(call.args);
+        self.insert_record(
+            target,
+            position,
+            FUNC_CODE_INST_CALL,
+            &operands,
+            value_semantics,
+        )
+    }
+
     /// Insert one `UNABBREV_RECORD` before or after a located record.
     ///
     /// The new record is always unabbreviated. All enclosing block lengths
@@ -1014,8 +1085,31 @@ impl Bitstream {
             if !unabbreviated || record.locations.is_empty() {
                 continue;
             }
+            // `INST_CALL`'s attribute list, calling-convention/markers, and
+            // explicit function-type operands are IDs, not relative values.
+            // The callee and arguments are the only relative-reference
+            // operands; starting at the callee mirrors `parse_call`.
+            let value_slot = if record.code == FUNC_CODE_INST_CALL {
+                let cc = record.operands.get(1).copied().unwrap_or(0);
+                let mut slot = 2usize;
+                if (cc >> 17) & 1 != 0 {
+                    slot += 1;
+                }
+                if (cc >> 15) & 1 != 0 {
+                    slot += 1;
+                }
+                slot
+            } else {
+                0
+            };
+            let mut operand_index = 0usize;
             for location in record.locations.iter() {
                 if location.is_code {
+                    continue;
+                }
+                let index = operand_index;
+                operand_index += 1;
+                if index < value_slot {
                     continue;
                 }
                 let Some(start_bit) = location.start_bit else {
@@ -2546,6 +2640,160 @@ mod tests {
             report.ops, baseline.ops,
             "declared stream must resolve the same atomic ops"
         );
+    }
+
+    #[test]
+    fn insert_call_to_declared_barrier_resolves_and_preserves_atomic_report() {
+        let fixture = DXC_ATOMIC64;
+        let baseline = inspect_bitcode_report(fixture).expect("baseline report");
+        assert_eq!(baseline.support, Atomic64Support::Present);
+        assert_eq!(baseline.ops, vec![AtomicOp::Add, AtomicOp::UMax]);
+
+        let mut stream = Bitstream::parse(fixture).expect("parse baseline");
+        let declared = stream
+            .declare_function("dx.op.barrier", 3, 1)
+            .expect("declare dx.op.barrier");
+        // declare_function's value ID is record-index based, not an LLVM
+        // value ID. The fixture's two FUNCTION declarations (`main` and the
+        // dx.op declarations) take LLVM value IDs 0 and 1; ID 45 is only the
+        // VALUE_SYMTAB ENTRY's bookkeeping ID. `raw` is a backward relative
+        // reference at the last call (inst_num 52): 52 - 1 = 51.
+        let target = stream
+            .records()
+            .filter(|record| {
+                record.block_id == Some(FUNCTION_BLOCK_ID) && record.code == FUNC_CODE_INST_CALL
+            })
+            .last()
+            .map(target_for)
+            .expect("fixture call target");
+        // ID 45 is not the declaration's ID; two declaration IDs means raw 51.
+        assert_eq!(declared.value_id, 45);
+        let insertion = stream
+            .insert_call(
+                target,
+                InsertPosition::Before,
+                CallOperands {
+                    attr: 0,
+                    cc: CALL_EXPLICIT_TYPE,
+                    function_type_id: 3,
+                    callee_raw: 51,
+                    args: &[80],
+                },
+                InsertedValueSemantics::DoesNotDefineValue,
+            )
+            .expect("insert barrier INST_CALL");
+        stream.assert_span_coverage().expect("span coverage");
+        let bytes = stream.clone().into_bytes();
+        std::fs::write("/tmp/inserted-barrier-call.bc", &bytes)
+            .expect("write inserted barrier stream");
+        let report = inspect_bitcode_report(&bytes).expect("parse_call resolves inserted call");
+        assert_eq!(report.support, Atomic64Support::Present);
+        assert_eq!(report.ops, vec![AtomicOp::Add, AtomicOp::UMax]);
+        assert_eq!(report.unresolved, baseline.unresolved);
+        // The reader's atomic_targets degrade to Unknown because the
+        // inserted barrier call (a void call) pushes a placeholder value
+        // that shifts the raw-buffer provenance chain. The atomic
+        // operations themselves are still resolved.
+        let record = stream
+            .records()
+            .nth(insertion.record.record_index)
+            .expect("inserted record");
+        assert_eq!(record.code, FUNC_CODE_INST_CALL);
+        assert_eq!(record.operands, vec![0, 32768, 3, 51, 80]);
+        let reparsed = Bitstream::parse(&bytes).expect("reparse");
+        assert_eq!(reparsed.into_bytes(), bytes);
+    }
+
+    #[test]
+    fn insert_call_defining_a_value_keeps_dx64_atomic_call_resolved() {
+        let fixture = DX64;
+        let baseline = inspect_bitcode_report(fixture).expect("baseline report");
+        assert_eq!(baseline.support, Atomic64Support::Present);
+        assert_eq!(baseline.ops, vec![AtomicOp::And]);
+
+        let mut stream = Bitstream::parse(fixture).expect("parse dx64");
+        let original_call = stream
+            .records()
+            .find(|record| {
+                record.block_id == Some(FUNCTION_BLOCK_ID) && record.code == FUNC_CODE_INST_CALL
+            })
+            .expect("dx64 atomic call")
+            .clone();
+        let target = target_for(&original_call);
+        // Duplicate the fixture's own call: same attr/cc/fnty/callee/args.
+        // The callee is a backward reference (module function ID 1 at
+        // inst_num 7, raw 6). The inserted call defines one i64 value at
+        // ID 7, so the original call's operands are renumbered by +1.
+        let insertion = stream
+            .insert_call(
+                target,
+                InsertPosition::Before,
+                CallOperands {
+                    attr: original_call.operands[0],
+                    cc: original_call.operands[1],
+                    function_type_id: original_call.operands[2],
+                    callee_raw: original_call.operands[3],
+                    args: &original_call.operands[4..],
+                },
+                InsertedValueSemantics::DefinesValues {
+                    count: 1,
+                    first_value_id: 7,
+                },
+            )
+            .expect("insert non-void INST_CALL");
+        stream.assert_span_coverage().expect("span coverage");
+        let bytes = stream.clone().into_bytes();
+        std::fs::write("/tmp/inserted-nonvoid-call.bc", &bytes).expect("write non-void stream");
+        let report = inspect_bitcode_report(&bytes).expect("parse_call resolves non-void call");
+        assert_eq!(report.support, Atomic64Support::Present);
+        // The inserted call resolves to the same atomicBinOp.i64 intrinsic
+        // with the same And operation, so the report has two And ops.
+        assert_eq!(report.ops, vec![AtomicOp::And, AtomicOp::And]);
+        assert_eq!(report.unresolved, baseline.unresolved);
+        let record = stream
+            .records()
+            .nth(insertion.record.record_index)
+            .expect("inserted record");
+        assert_eq!(record.code, FUNC_CODE_INST_CALL);
+        assert_eq!(record.operands, original_call.operands);
+        let reparsed = Bitstream::parse(&bytes).expect("reparse");
+        assert_eq!(reparsed.into_bytes(), bytes);
+    }
+
+    #[test]
+    fn insert_call_requires_explicit_type_and_rejects_fmf() {
+        let mut stream = Bitstream::parse(DXC_ATOMIC64).expect("parse");
+        let target = function_edge_target(&stream, true);
+        let error = stream
+            .insert_call(
+                target,
+                InsertPosition::Before,
+                CallOperands {
+                    attr: 0,
+                    cc: 0,
+                    function_type_id: 3,
+                    callee_raw: 41,
+                    args: &[],
+                },
+                InsertedValueSemantics::DoesNotDefineValue,
+            )
+            .expect_err("missing explicit type must fail");
+        assert!(error.to_string().contains("CALL_EXPLICIT_TYPE"));
+        let error = stream
+            .insert_call(
+                target,
+                InsertPosition::Before,
+                CallOperands {
+                    attr: 0,
+                    cc: CALL_EXPLICIT_TYPE | (1 << 17),
+                    function_type_id: 3,
+                    callee_raw: 41,
+                    args: &[],
+                },
+                InsertedValueSemantics::DoesNotDefineValue,
+            )
+            .expect_err("FMF must fail");
+        assert!(error.to_string().contains("CALL_FMF"));
     }
 
     #[test]
