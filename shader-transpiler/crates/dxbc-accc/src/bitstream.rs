@@ -229,7 +229,8 @@ pub enum InsertedValueSemantics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockLengthChange {
     pub block_id: u64,
-    /// One for a top-level block, two for a nested block, and so on.
+    /// Matches [`Span::depth`]: zero for a top-level block, one for a
+    /// block nested directly inside it, and so on.
     pub depth: usize,
     pub old_words: u32,
     pub new_words: u32,
@@ -1833,6 +1834,53 @@ mod tests {
                 Bitstream::parse(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(reparsed.into_bytes(), bytes, "{name}");
         }
+    }
+
+    #[test]
+    fn an_inserted_record_is_unabbreviated_even_when_its_code_has_an_abbreviation() {
+        let mut stream = Bitstream::parse(DXC_ATOMIC64).unwrap();
+        let abbreviated = stream
+            .spans()
+            .iter()
+            .find(|span| {
+                span.block_id == Some(FUNCTION_BLOCK_ID)
+                    && span.kind == SpanKind::AbbrevRecord
+                    && span.code.is_some()
+            })
+            .map(|span| span.record_index.expect("record index"))
+            .expect("an abbreviated function-block record");
+        let record = &stream.records[abbreviated];
+        let code = record.code;
+        assert!(!record.operands.is_empty());
+        let target = target_for(record);
+        let operands = record.operands.clone();
+        let insertion = stream
+            .insert_record(
+                target,
+                InsertPosition::After,
+                code,
+                &operands,
+                InsertedValueSemantics::DoesNotDefineValue,
+            )
+            .unwrap();
+        let inserted_spans: Vec<_> = stream
+            .spans()
+            .iter()
+            .filter(|span| span.record_index == Some(insertion.record.record_index))
+            .collect();
+        assert!(!inserted_spans.is_empty());
+        assert!(
+            inserted_spans
+                .iter()
+                .all(|span| span.kind == SpanKind::UnabbrevRecord)
+        );
+        let inserted = &stream.records[insertion.record.record_index];
+        assert_eq!(inserted.code, code);
+        assert_eq!(inserted.operands, operands);
+        Bitstream::parse(stream.as_bytes())
+            .unwrap()
+            .assert_span_coverage()
+            .unwrap();
     }
 
     #[test]
