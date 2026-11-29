@@ -106,7 +106,8 @@ struct Rdna2TileQuery {
     uint32_t texel_y;
 };
 
-/* Named 64 KiB tiles. Only SW_64KB_S has its address equation implemented; see
+/* Named 64 KiB tiles. SW_64KB_S (4/8/16-byte blocks) and SW_64KB_D (32 bpp)
+ * have their address equations implemented; SW_64KB_R does not. See
  * rdna2_sw64kb_prepare below for the sources and the exact scope. */
 constexpr Rdna2TileMode kRdna2TileModes[] = {
     {BX_XG_LAYOUT_SW_64KB_S, 64u * 1024u, "SW_64KB_S"},
@@ -1147,9 +1148,9 @@ static HRESULT WINAPI computer_get_texel_element_offset_bytes(
     }
     if (obj->resolved.layout != BX_XG_LAYOUT_LINEAR) {
         /* Tiled: a single 64 KiB tile at offset 0, so the element offset is the
-         * intra-tile swizzled offset. Only SW_64KB_S reaches here (32 bpp and
-         * the BC block sizes); reject_if_tiled already returned E_NOTIMPL for
-         * every other tiled mode. */
+         * intra-tile swizzled offset. SW_64KB_S (4-, 8- and 16-byte blocks)
+         * and SW_64KB_D (32 bpp) reach here; reject_if_tiled already returned
+         * E_NOTIMPL for every other tiled mode. */
         if (array_slice != 0u || mip_level != 0u) {
             return E_NOTIMPL;
         }

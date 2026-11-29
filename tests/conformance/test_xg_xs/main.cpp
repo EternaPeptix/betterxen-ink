@@ -521,7 +521,7 @@ static void test_swizzle_placeholder() {
 }
 
 /*
- * SW_64KB_S at 32 bpp, the one tiled mode BetterXen implements (#505).
+ * SW_64KB_S at 32 bpp, and SW_64KB_D at 32 bpp as its bit-6/7 swap (#505, M3-C5).
  *
  * The expected byte offsets below are re-derived here from Microsoft's public
  * D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE 32-bpp masks - xBytes pdep mask

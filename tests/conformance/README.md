@@ -15,8 +15,12 @@ Every directory matching `test_*/CMakeLists.txt` is **auto-discovered** by `test
 
 `bx-cli run` normally returns the guest's exit status. A timeout returns 124, a signal
 returns 128 plus its number, and a cleanup failure raises an otherwise successful status
-to at least 1. Fixtures that cannot reach a conclusion on the host report **exit 77**
-and print `SKIP: <reason>` on stdout; for example
+to at least 1. A fixture that cannot reach a conclusion on the host can report **exit 77**
+and print `SKIP: <reason>` on stdout — `test_d3dmetal_gpu_limits` does exactly that, and is
+the reference implementation of the convention. It is a convention, not a universal
+contract: several older fixtures print `SKIP:` and still exit 0, and the M3 fixtures use
+their own documented codes (0 pass, 1 fail, plus fixture-specific ones). Check each
+fixture's header before recording a run. The 77 example:
 `test_d3dmetal_gpu_limits` skips when `d3d12.dll`, device creation, or shader model 6.6 is
 unavailable.
 
@@ -70,5 +74,6 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" TMPDIR=/tmp LANG=C \
 
 Replace `<d3dmetal_bottle>` with the installed CrossOver bottle name.
 
-The negative control should print `NOTE: pixel mismatch control armed` and exit 1.
+The negative control should print a `NOTE: pixel mismatch control armed` line (the full text
+is `NOTE: pixel mismatch control armed; this run must fail at pixel_readback`) and exit 1.
 The `pixel_readback` checkpoint should report `pixel (0,0) expected 01234567 got 9f598b46`.

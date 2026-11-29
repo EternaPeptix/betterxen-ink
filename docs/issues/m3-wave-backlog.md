@@ -72,11 +72,11 @@ Two rules apply to every lane here:
 ### `[M3-C1]` xg_xs: `SW_64KB_S` tiled layout from public AddrLib + D3D12 standard swizzle
 - **Scope:** `shims/xg_xs/**`, `tests/conformance/test_xg_xs/**`,
   `docs/research/rdna2.md`, `CHANGELOG.md`
-- **Why:** every tiled mode returns `E_NOTIMPL`. `S` is the one mode whose bit pattern two
+- **Why:** when this lane was written every tiled mode returned `E_NOTIMPL`. `S` is the one mode whose bit pattern two
   independent public sources agree on (AMD AddrLib `GFX10_SW_64K_S_RBPLUS_PATINFO`, MIT; and
   Microsoft's `D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE` 32-bpp masks).
 - **Contract:** single-mip `TEXTURE2D`, `array_size == 1`, `sample_count == 1`, `z == 0`,
-  32 bpp. `D`, `R`, 1D/3D, MSAA and multi-mip stay `E_NOTIMPL`. `XGSuggestSwizzleMode` keeps
+  32 bpp. **Landed:** `S` at 4/8/16-byte blocks and `D` at 32 bpp. `R`, 1D/3D, MSAA and multi-mip stay `E_NOTIMPL`. `XGSuggestSwizzleMode` keeps
   returning LINEAR.
 - **Test:** byte offsets re-derived from the Microsoft masks with an independent `pdep`, not
   from the shim. Add a copy round trip.
@@ -84,8 +84,7 @@ Two rules apply to every lane here:
 ### `[M3-C2]` A wave wider than 32 lanes is refused at PSO creation
 - **Scope:** `shims/d3d12_xs/shader_gate.{h,cpp}`, `tests/conformance/test_shader_gate/**`,
   `CHANGELOG.md`
-- **Why:** the gate detects the gap, logs `shader_d3dmetal_gap`, and returns `S_OK`, so the
-  caller sees success for a pipeline that produces nothing.
+- **Why:** when this lane was written the gate detected the gap, logged `shader_d3dmetal_gap`, and returned `S_OK`, so the caller saw success for a pipeline that produces nothing. **Landed:** a wave wider than 32 lanes is now refused with `E_NOTIMPL`.
 - **Contract:** `E_NOTIMPL` with `*ppv == nullptr` and a `reject_wave_wide` decision record.
   Keep 64-bit atomics warn-only until `[M3-D1]` lands, so the two gaps stay separable. `[M3-D1]` has landed, and the gate still **logs and passes** a 64-bit-atomic stage (`known_d3dmetal_gap` → `shader_d3dmetal_gap` → `S_OK`) while a wave wider than 32 lanes is refused with `E_NOTIMPL`. That asymmetry is deliberate for now: the shim cannot rewrite the bitcode at PSO-creation time, so refusing would need the caller to lower the shader first. Turning it into a refusal is a separate lane.
 - **Test:** the fixture must assert the failure, not only read the log.
