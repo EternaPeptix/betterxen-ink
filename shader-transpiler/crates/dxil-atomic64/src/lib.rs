@@ -77,8 +77,10 @@
 //! on this host. No runtime GPU claim is made here.
 
 mod container;
+mod lock_sequence;
 
 pub use container::{ContainerEdit, ContainerEditError, edit_dxil_bitstream};
+pub use lock_sequence::{Emit, emit_lock_sequence};
 
 use std::fmt;
 
@@ -994,7 +996,7 @@ mod tests {
         bytes
     }
 
-    pub(crate) fn fixture(name: &str) -> Vec<u8> {
+    pub fn fixture(name: &str) -> Vec<u8> {
         let path = format!(
             "{}/../dxbc-accc/tests/fixtures/{name}.bc",
             env!("CARGO_MANIFEST_DIR")
@@ -1032,7 +1034,7 @@ mod tests {
     /// Build a real `DXBC` container whose `DXIL` chunk is a
     /// `DxilProgramHeader` (not bare bitcode), with a nonzero digest so a
     /// stale digest is observable.
-    pub(crate) fn real_container_with_dxil(bitcode: &[u8]) -> Vec<u8> {
+    pub fn real_container_with_dxil(bitcode: &[u8]) -> Vec<u8> {
         let dxil = dxil_program(bitcode);
         let chunk_count = 1u32;
         let table_end = 32 + (chunk_count as usize) * 4;
@@ -1433,5 +1435,116 @@ mod tests {
         let text = rewrite_atomic64_operation(&bytes, AtomicOp::Or).to_string();
         assert!(text.contains("rewrote atomic operation"), "{text}");
         assert!(text.contains("1 DXIL chunk"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod lock_sequence_tests {
+    use super::*;
+    use crate::lock_sequence::{
+        ATOMIC_BIN_OP_EXCHANGE, BARRIER_DEVICE_MEMORY, DXIL_OPCODE_ATOMIC_BIN_OP,
+        DXIL_OPCODE_ATOMIC_COMPARE_EXCHANGE, DXIL_OPCODE_BARRIER, sequence,
+    };
+    use crate::tests::{fixture, real_container_with_dxil};
+
+    /// The `dxc_atomic64_buffer` module uses Add then UMax, so subset S1 (a
+    /// single Add) refuses it. `dx64` is a single `And`, also refused. Pin the
+    /// refusals, then pin the emission on a module S1 does accept.
+    #[test]
+    fn a_raw_buffer_add_emits_the_lock_sequence() {
+        // dxc_atomic64_buffer's first atomic is an Add on a raw buffer, so
+        // subset S1 emits around it, then the container must still parse.
+        let bytes = real_container_with_dxil(&fixture("dxc_atomic64_buffer"));
+        match emit_lock_sequence(&bytes, 16, LockPlan::MEASURED_SAFE_CAP) {
+            Emit::Emitted {
+                bytes: out,
+                cap,
+                codes,
+            } => {
+                assert_eq!(cap, LockPlan::MEASURED_SAFE_CAP);
+                assert_eq!(
+                    codes,
+                    vec![
+                        DXIL_OPCODE_ATOMIC_COMPARE_EXCHANGE,
+                        DXIL_OPCODE_BARRIER,
+                        DXIL_OPCODE_ATOMIC_BIN_OP
+                    ]
+                );
+                assert!(out.len() > bytes.len(), "the container must grow");
+                let info = dxbc_accc::inspect_dxbc(&out).expect("the rebuilt container parses");
+                assert_eq!(info.container_size as usize, out.len());
+                std::fs::write("/tmp/lock-sequence.bc", {
+                    // hand the naked bitstream to llvm-bcanalyzer out of band
+                    let chunks = crate::parse_chunks(&out).expect("chunks");
+                    let dxil = chunks
+                        .iter()
+                        .find(|chunk| chunk.fourcc == DXIL_FOURCC)
+                        .expect("DXIL");
+                    let region = bitcode_region(dxil.payload).expect("region");
+                    dxil.payload[region.start..region.start + region.len].to_vec()
+                })
+                .expect("write the emitted bitstream");
+            }
+            other => panic!("expected Emitted, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_non_add_atomic_is_refused_by_subset_s1() {
+        let bytes = real_container_with_dxil(&fixture("dx64"));
+        match emit_lock_sequence(&bytes, 16, LockPlan::MEASURED_SAFE_CAP) {
+            Emit::Unsupported(reason) => assert!(reason.contains("InterlockedAdd"), "{reason}"),
+            other => panic!("expected Unsupported, got {other}"),
+        }
+    }
+
+    #[test]
+    fn a_zero_cap_is_refused() {
+        let bytes = real_container_with_dxil(&fixture("a64"));
+        match emit_lock_sequence(&bytes, 16, 0) {
+            Emit::Unsupported(reason) => assert!(reason.contains("zero retry cap"), "{reason}"),
+            other => panic!("expected Unsupported, got {other}"),
+        }
+    }
+
+    #[test]
+    fn absent_atomics_report_nothing_to_do() {
+        let bytes = real_container_with_dxil(&fixture("none"));
+        assert_eq!(
+            emit_lock_sequence(&bytes, 16, LockPlan::MEASURED_SAFE_CAP),
+            Emit::NoAtomics
+        );
+    }
+
+    #[test]
+    fn a_truncated_container_is_unknown() {
+        assert_eq!(
+            emit_lock_sequence(b"DXBC", 16, LockPlan::MEASURED_SAFE_CAP),
+            Emit::Unknown
+        );
+    }
+
+    #[test]
+    fn the_sequence_is_cas_barrier_unlock() {
+        // The record codes, in the order the measured shape needs them.
+        let steps = sequence(7, 0, 0, 0, 16);
+        let codes: Vec<u64> = steps.iter().map(|step| step.code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                DXIL_OPCODE_ATOMIC_COMPARE_EXCHANGE,
+                DXIL_OPCODE_BARRIER,
+                DXIL_OPCODE_ATOMIC_BIN_OP
+            ]
+        );
+        // CAS takes 0 -> 1 on the lock word.
+        assert_eq!(steps[0].operands[2], 16);
+        assert_eq!(steps[0].operands[5], 0);
+        assert_eq!(steps[0].operands[6], 1);
+        // The barrier is a device-scope memory barrier, not a group barrier.
+        assert_eq!(steps[1].operands[1], BARRIER_DEVICE_MEMORY);
+        // The unlock is an Exchange of 0.
+        assert_eq!(steps[2].operands[2], ATOMIC_BIN_OP_EXCHANGE);
+        assert_eq!(steps[2].operands[6], 0);
     }
 }
