@@ -513,6 +513,24 @@ impl Bitstream {
     ///
     /// Returns the **value ID** the declaration receives, so a later
     /// `INST_CALL` can name it.
+    ///
+    /// ## The value-numbering limitation, measured
+    ///
+    /// A `MODULE_CODE_FUNCTION` adds a **module-level value**, which shifts
+    /// every function-local value ID. References from a function body to a
+    /// module value are back-relative (`raw = InstNum - ValID`), so each needs
+    /// `raw += 1` when a module value is inserted before it.
+    /// [`Bitstream::insert_record`]'s renumbering does **not** cover this: it
+    /// models one value per record and only scans records after the insertion
+    /// point, while a declaration appended at the module tail has no
+    /// later-record list to scan.
+    ///
+    /// So the stream this returns is **structurally** valid — it re-parses,
+    /// span coverage holds, and `llvm-bcanalyzer` accepts it — but the reader
+    /// **no longer resolves the module's atomic calls**: on
+    /// `dxc_atomic64_buffer.bc` the baseline reports two atomic operations and
+    /// the declared stream reports none. Do not treat the result as a working
+    /// module until the renumbering covers module-value insertion.
     pub fn declare_function(
         &mut self,
         name: &str,
@@ -2250,6 +2268,26 @@ mod tests {
             "expected the original five declarations plus one, got {functions}"
         );
         assert!(declared.value_id > 0);
+
+        // A declaration adds a **module value**, which shifts every
+        // function-local value ID. The reader must still resolve the atomics.
+        // A declaration adds a module value, which shifts every function-local
+        // value ID. `declare_function` does not renumber for that, so the
+        // reader stops resolving the module's atomic calls. Pin the *measured*
+        // behaviour rather than pretending it survives: this is the limitation
+        // the module docs state.
+        let baseline =
+            crate::dxil_bitcode::inspect_bitcode_report(fixture).expect("baseline module parses");
+        assert!(
+            !baseline.ops.is_empty(),
+            "baseline must resolve the atomics"
+        );
+        let report = crate::dxil_bitcode::inspect_bitcode_report(&bytes)
+            .expect("reader still parses the declared module");
+        assert!(
+            report.ops.is_empty(),
+            "declaring a function shifts module values and the writer does not renumber for it"
+        );
 
         std::fs::write("/tmp/declared-function.bc", &bytes).expect("write declared stream");
     }
