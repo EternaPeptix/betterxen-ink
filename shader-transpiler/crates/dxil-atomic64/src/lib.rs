@@ -1456,12 +1456,7 @@ mod lock_sequence_tests {
         // subset S1 emits around it, then the container must still parse.
         let bytes = real_container_with_dxil(&fixture("dxc_atomic64_buffer"));
         match emit_lock_sequence(&bytes, 16, LockPlan::MEASURED_SAFE_CAP) {
-            Emit::Emitted {
-                bytes: out,
-                cap,
-                codes,
-            } => {
-                assert_eq!(cap, LockPlan::MEASURED_SAFE_CAP);
+            Emit::Emitted { bytes: out, codes } => {
                 assert_eq!(
                     codes,
                     vec![

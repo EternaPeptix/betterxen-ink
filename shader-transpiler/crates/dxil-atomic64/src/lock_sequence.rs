@@ -74,8 +74,6 @@ pub enum Emit {
     /// The container was rewritten around the lock sequence.
     Emitted {
         bytes: Vec<u8>,
-        /// The retry cap baked into the sequence.
-        cap: u32,
         /// Every record code inserted, in stream order.
         codes: Vec<u64>,
     },
@@ -90,9 +88,9 @@ pub enum Emit {
 impl fmt::Display for Emit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Emit::Emitted { cap, codes, .. } => write!(
+            Emit::Emitted { codes, .. } => write!(
                 f,
-                "emitted a bounded lock (cap {cap}) with {} record(s)",
+                "emitted a CAS/barrier/unlock with {} record(s)",
                 codes.len()
             ),
             Emit::NoAtomics => f.write_str("no 64-bit atomics"),
@@ -276,7 +274,6 @@ pub fn emit_lock_sequence(bytes: &[u8], lock_offset: u32, cap: u32) -> Emit {
     match crate::container::edit_dxil_bitstream(bytes, |_| Ok::<Vec<u8>, String>(edited.clone())) {
         Ok(edit) => Emit::Emitted {
             bytes: edit.bytes,
-            cap,
             codes,
         },
         Err(error) => Emit::Unsupported(format!("container rebuild failed: {error}")),
