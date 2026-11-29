@@ -65,13 +65,37 @@
 //! tree does not document what it covers, so recomputing it would be a
 //! guess (`dxil-wave32` documents the same limitation).
 //!
-//! It does **not** yet emit the lock sequence. Replacing the
-//! `dx.op.atomicBinOp` call with the bounded-lock emulation requires
-//! inserting the full sequence and renumbering relative value IDs.
-//! `Bitstream::insert_record` can insert a record that defines no value, and
-//! [`edit_dxil_bitstream`] carries that edit through a container, but neither
-//! constructs the lock sequence. The [`LockPlan`] still describes the
-//! emulation the caller must emit.
+//! It **does** emit a lock protocol, but only part of the measured one. For
+//! **subset S1** — one raw-buffer `InterlockedAdd`, with the lock word a
+//! 32-bit `uint` at a caller-supplied offset of the **same** raw buffer —
+//! [`emit_lock_sequence`] inserts three FUNCTION-block records before the
+//! function's `ret`: a 32-bit compare-exchange take (code 79), one
+//! `dx.op.barrier` (80), and a 32-bit `Exchange` free (78). It refuses a
+//! typed UAV (which would need a separate `R32_UINT` lock resource and a
+//! descriptor-table change this crate cannot validate), a wave-using kernel, a
+//! non-`Add` first atomic, a zero cap, and an unresolved resource kind.
+//!
+//! Be exact about what that is worth, because it is less than the measured
+//! `lock64.cap1024` shape:
+//!
+//! - The records carry the DXIL **opcodes** as their record codes; they are
+//!   not real `dx.op` intrinsic calls. The module declares neither
+//!   `dx.op.barrier` nor `dx.op.atomicCompareExchange.i32`, and
+//!   [`Bitstream::insert_record`] cannot add a `FUNCTION` declaration or a
+//!   `STRTAB` entry. `llvm-bcanalyzer` prints them as `UnknownCode78/79/80`.
+//! - Only **one** barrier is emitted. The measured shape has two (acquire
+//!   then release); this emission has the single device-scope barrier between
+//!   the take and the free, so there is no separate release fence.
+//! - There is **no retry loop**: the records are straight-line, the CAS result
+//!   is never tested, and the original call still runs unconditionally. `cap`
+//!   is therefore returned to the caller, not encoded in the bitstream.
+//! - The two-halves load/add/store split is **not** emitted — it needs
+//!   value-defining insertions, which this fixture refuses with
+//!   `NotRewritable`.
+//!
+//! The emission therefore adds lock ordering **around** the original call, not
+//! a 32-bit replacement for it. [`LockPlan`] still describes the full
+//! emulation.
 //!
 //! Running a lowered pipeline requires CrossOver + D3DMetal, which is not
 //! on this host. No runtime GPU claim is made here.
@@ -272,8 +296,9 @@ impl fmt::Display for Lowering {
 ///
 /// This rewrites **which** 64-bit atomic operation the kernel performs by
 /// patching the `CST_CODE_INTEGER` constant in the `METADATA`/constants
-/// block. It does **not** yet emit the lock sequence. Use
-/// [`edit_dxil_bitstream`] for a record insertion.
+/// block. It does **not** emit the lock sequence; [`emit_lock_sequence`]
+/// does that for subset S1. Use [`edit_dxil_bitstream`] for a record
+/// insertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rewrite {
     /// The container was rewritten. `bytes` is the new `DXBC` container;
