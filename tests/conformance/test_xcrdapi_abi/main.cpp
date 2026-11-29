@@ -568,7 +568,8 @@ int check_queue(void* factory, void* status) {
     query1(queue, nullptr);
 
     // Slot 13: GetCompressionSupport returns DSTORAGE_COMPRESSION_SUPPORT.
-    CHECK(compression(queue, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) == DSTORAGE_COMPRESSION_SUPPORT_NONE);
+    // GDeflate is decompressed on the CPU by the vendored decoder.
+    CHECK(compression(queue, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) == DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK);
     CHECK(compression(queue, DSTORAGE_COMPRESSION_FORMAT_ZSTD) == DSTORAGE_COMPRESSION_SUPPORT_NONE);
 
     // Slot 9/10: the error event and its record. A fresh queue has neither.

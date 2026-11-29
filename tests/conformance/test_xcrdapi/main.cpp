@@ -1,4 +1,5 @@
 #include "synthetic_storage.h"
+#include "gdeflate_fixtures.h"
 
 // Public PC DirectStorage contract (SDK 1.4.0, MIT per file), vendored under shims/xcrdapi/dstorage.
 #include "dstorage_mingw.h"
@@ -210,18 +211,19 @@ int check_compressed_rejection(Factory* factory) {
     std::memset(source, 0x11, sizeof(source));
     unsigned char unchanged[4];
     std::memset(unchanged, 0x3C, sizeof(unchanged));
-    unsigned char dests[3][4];
+    unsigned char dests[2][4];
     for (auto& dest : dests) std::memset(dest, 0x3C, 4);
-    const UINT formats[] = {compression_lz, compression_bcpack, compression_gdeflate};
+    const UINT formats[] = {compression_lz, compression_bcpack};
+    constexpr UINT kFormats = sizeof(formats) / sizeof(formats[0]);
 
     Com<Status> status;
-    CHECK(factory->CreateStatusArray(3, status_iid, status.out()) == S_OK);
+    CHECK(factory->CreateStatusArray(kFormats, status_iid, status.out()) == S_OK);
     Com<Queue> queue;
     CHECK(factory->CreateQueue(8, queue_iid, queue.out()) == S_OK);
     Event event;
     CHECK(event.handle);
 
-    for (UINT i = 0; i < 3; ++i) {
+    for (UINT i = 0; i < kFormats; ++i) {
         Request request{nullptr, 0, source, dests[i], 4, formats[i]};
         CHECK(queue->EnqueueRequest(&request) == S_OK);
         CHECK(queue->EnqueueStatus(status.value, i) == S_OK);
@@ -231,7 +233,7 @@ int check_compressed_rejection(Factory* factory) {
     CHECK(queue->Submit() == S_OK);
     CHECK(WaitForSingleObject(event.handle, 5000) == WAIT_OBJECT_0);
 
-    for (UINT i = 0; i < 3; ++i) {
+    for (UINT i = 0; i < kFormats; ++i) {
         const HRESULT hr = status->GetResult(i);
         if (hr != E_NOTIMPL) {
             std::fprintf(stderr, "xcrdapi: compression %u hr=0x%08lx\n", i, static_cast<unsigned long>(hr));
@@ -241,8 +243,83 @@ int check_compressed_rejection(Factory* factory) {
     }
     ErrorRecord error{};
     CHECK(queue->RetrieveErrorRecord(&error) == S_OK);
-    CHECK(error.failure_count == 3 && error.first_error == E_NOTIMPL);
+    CHECK(error.failure_count == kFormats && error.first_error == E_NOTIMPL);
     CHECK(queue->Close() == S_OK);
+    return 0;
+}
+
+// GDeflate decompression through the synthetic bx::storage interfaces. The
+// compressed fixtures are committed bytes from Microsoft's reference codec;
+// the expected output is derived from the documented source rule, not from
+// the shim. A no-op or pass-through implementation cannot pass.
+int check_gdeflate(Factory* factory) {
+    Com<Status> status;
+    CHECK(factory->CreateStatusArray(2, status_iid, status.out()) == S_OK);
+    Com<Queue> queue;
+    CHECK(factory->CreateQueue(8, queue_iid, queue.out()) == S_OK);
+    Event event;
+    CHECK(event.handle);
+
+    // Single-page fixture: 64 bytes, source[i] = i * 17 + 3.
+    unsigned char stored_out[64];
+    std::memset(stored_out, 0xA5, sizeof(stored_out));
+    Request stored{nullptr, 0, kStoredPage, stored_out, sizeof(kStoredPage), compression_gdeflate};
+    stored.uncompressed_size = sizeof(stored_out);
+
+    // Two-page fixture: 70000 bytes, source[i] = "betterxen-gdeflate"[i % 19].
+    constexpr unsigned kTwoBytes = 70000;
+    std::array<unsigned char, kTwoBytes> two_out{};
+    std::memset(two_out.data(), 0xA5, two_out.size());
+    Request two{nullptr, 0, kTwoPage, two_out.data(), sizeof(kTwoPage), compression_gdeflate};
+    two.uncompressed_size = kTwoBytes;
+
+    CHECK(queue->EnqueueRequest(&stored) == S_OK);
+    CHECK(queue->EnqueueStatus(status.value, 0) == S_OK);
+    CHECK(queue->EnqueueRequest(&two) == S_OK);
+    CHECK(queue->EnqueueStatus(status.value, 1) == S_OK);
+    CHECK(queue->EnqueueSetEvent(event.handle) == S_OK);
+    CHECK(queue->Submit() == S_OK);
+    CHECK(WaitForSingleObject(event.handle, 15000) == WAIT_OBJECT_0);
+
+    CHECK(status->GetResult(0) == S_OK);
+    CHECK(status->GetResult(1) == S_OK);
+
+    unsigned char stored_expect[64];
+    for (unsigned i = 0; i < 64; ++i) stored_expect[i] = pattern_byte(i);
+    CHECK(bytes_match(stored_out, stored_expect, 64, "gdeflate-stored"));
+
+    std::array<unsigned char, kTwoBytes> two_expect{};
+    for (unsigned i = 0; i < kTwoBytes; ++i) {
+        two_expect[i] = static_cast<unsigned char>(kTwoPageSource[i % kTwoPageSourcePeriod]);
+    }
+    CHECK(bytes_match(two_out.data(), two_expect.data(), kTwoBytes, "gdeflate-two-page"));
+
+    ErrorRecord error{};
+    CHECK(queue->RetrieveErrorRecord(&error) == S_OK && error.failure_count == 0);
+    CHECK(queue->Close() == S_OK);
+
+    // A truncated stream must fail with the DirectStorage decompression error
+    // and must not write the destination.
+    unsigned char bad_out[64];
+    std::memset(bad_out, 0x3C, sizeof(bad_out));
+    Com<Status> bad_status;
+    CHECK(factory->CreateStatusArray(1, status_iid, bad_status.out()) == S_OK);
+    Com<Queue> bad_queue;
+    CHECK(factory->CreateQueue(4, queue_iid, bad_queue.out()) == S_OK);
+    Event bad_event;
+    CHECK(bad_event.handle);
+    Request bad{nullptr, 0, kStoredPage, bad_out, 16, compression_gdeflate};
+    bad.uncompressed_size = sizeof(bad_out);
+    CHECK(bad_queue->EnqueueRequest(&bad) == S_OK);
+    CHECK(bad_queue->EnqueueStatus(bad_status.value, 0) == S_OK);
+    CHECK(bad_queue->EnqueueSetEvent(bad_event.handle) == S_OK);
+    CHECK(bad_queue->Submit() == S_OK);
+    CHECK(WaitForSingleObject(bad_event.handle, 5000) == WAIT_OBJECT_0);
+    CHECK(bad_status->GetResult(0) == E_DSTORAGE_DECOMPRESSION_ERROR);
+    unsigned char unchanged[64];
+    std::memset(unchanged, 0x3C, sizeof(unchanged));
+    CHECK(bytes_match(bad_out, unchanged, 64, "gdeflate-bad"));
+    CHECK(bad_queue->Close() == S_OK);
     return 0;
 }
 
@@ -678,7 +755,12 @@ int check_public_interfaces(const WCHAR* path, const char* contents) {
     CHECK(info.Desc.Name && std::strcmp(info.Desc.Name, "bx file queue") == 0);
     CHECK(info.EmptySlotCount == DSTORAGE_MIN_QUEUE_CAPACITY - 1);
     CHECK(info.RequestCountUntilAutoSubmit == DSTORAGE_MIN_QUEUE_CAPACITY / 2);
-    CHECK(queue4->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) == DSTORAGE_COMPRESSION_SUPPORT_NONE);
+    // GDeflate is decompressed on the CPU by the vendored decoder; the other
+    // formats are still refused.
+    CHECK(queue4->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE)
+          == DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK);
+    CHECK(queue4->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_ZSTD)
+          == DSTORAGE_COMPRESSION_SUPPORT_NONE);
 
     // Two file reads, a status entry and an event; nothing runs before Submit.
     std::array<char, 5> first{}, second{};
@@ -996,6 +1078,7 @@ int main() {
     if (const int public_api = check_public_interfaces(temporary.name, contents)) return public_api;
     if (const int public_buffer = check_public_buffer_destination()) return public_buffer;
     if (const int compressed = check_compressed_rejection(factory.value)) return compressed;
+    if (const int gdeflate = check_gdeflate(factory.value)) return gdeflate;
     if (const int batched = check_batched_buffer_transfers(factory.value)) return batched;
     if (const int unconfirmed = check_unconfirmed_staged_copy(factory.value)) return unconfirmed;
 
