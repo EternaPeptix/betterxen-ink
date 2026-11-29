@@ -68,6 +68,23 @@ int main() {
         expect(match, "unequal-page stream matches the source rules");
     }
     {
+        // A stream whose header claims a full 64 KiB tile while its only page
+        // decodes to 64 bytes must be refused. libdeflate's decompress_ex does
+        // not report a per-page length and accepts a page that decodes short,
+        // so without the explicit per-page check the destination would be left
+        // 65472 bytes untouched and the caller would see success.
+        constexpr std::size_t claimed = 65536;
+        std::vector<unsigned char> short_stream(kStoredPage, kStoredPage + sizeof(kStoredPage));
+        short_stream[4] = 0x01;  // tileSizeIdx = 1
+        short_stream[5] = 0x00;  // lastTileSize = 0 -> header implies a full 64 KiB tile
+        short_stream[6] = 0x00;
+        short_stream[7] = 0x00;
+        std::vector<unsigned char> out(claimed, 0xA5);
+        expect(!decodes(short_stream.data(), short_stream.size(), out.data(), claimed),
+               "a page that decodes short of its slice is refused");
+        expect(out[0] == 0x03 && out[63] == 0x32, "the short page still decoded its own bytes");
+    }
+    {
         // Trailing-byte and truncated variants must be refused, not guessed.
         std::vector<unsigned char> truncated(kStoredPage, kStoredPage + 16);
         std::vector<unsigned char> out(64, 0);

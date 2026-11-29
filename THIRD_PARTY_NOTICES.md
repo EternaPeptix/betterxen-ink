@@ -20,6 +20,23 @@ ce9c10a  Signed-off-by: Adeeb Rahman <therealabeeb@icloud.com>
 | Adeeb Rahman | [`ce9c10a`](https://github.com/MacosPorters/betterxen/commit/ce9c10a3ab4e2c476bf8ab568688089e1edbd19e) | `tests/conformance/optional/d3d11-compute/` (D3D11 compute-buffer readback workload) |
 | Bartosz Szczepański | [`0427465`](https://github.com/MacosPorters/betterxen/commit/042746554c808dafe48b76b765efd872545429bd) | `launcher/crates/bx-runtime/src/host.rs` and `run.rs` (GPU wired-memory fields in receipts and run records) |
 
+## Vendored: NVIDIA libdeflate GDeflate decoder
+
+`XCRDAPI.dll`'s GDeflate decompression uses a vendored, decompression-only copy of
+[NVIDIA/libdeflate](https://github.com/NVIDIA/libdeflate) at branch `gdeflate`, pinned commit
+`8ba9502fb30d2bf728592d121f0d402e40c8cb05`, under `shims/xcrdapi/libdeflate/` (36 files). The
+underlying libdeflate code is **MIT** (Eric Biggers, 2016); the GDeflate additions are
+**Apache-2.0** (NVIDIA / Microsoft). `shims/xcrdapi/libdeflate/COPYING` carries the MIT text and
+the source files keep their SPDX notices. One local compatibility change is recorded in that
+directory's `README.md`: `common/compiler_gcc.h` does not define the `_rotr64` macro on Windows
+because MinGW's `stdlib.h` already declares that intrinsic.
+
+The stream format follows Microsoft's [DirectStorage](https://github.com/microsoft/DirectStorage)
+`GDeflate/GDeflate/` reference material (`TileStream.h`, `GDeflateDecompress.cpp`, `README.md`,
+**Apache-2.0**). Those files are read as specification; no source from them is copied. No
+commercial game data is used, and the compressed test fixtures are produced by the reference
+compressor from original synthetic input.
+
 ## External Host Tools & Runtime Dependencies (Never Bundled)
 
 | Component | Role | Licensing & Provenance |
