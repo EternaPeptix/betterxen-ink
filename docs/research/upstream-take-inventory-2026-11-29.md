@@ -80,18 +80,16 @@ Churn (fork vs upstream, from the merge-base):
    `CreateQueueX` hardcoded `capacity / 2`, so the bug was latent: no Xbox
    queue could reach `auto_submit_ == 0`. Both ported, plus the regression
    test.
-2. **Cherry-pick `22458691`** (VEH/bx-telemetry diagnostics: last-error
-   save/restore, capped counter, `address` on `BreakpointException`, bx-cli
-   trace prints the address). Our fork has **no** `bx-telemetry` changes.
-   Then `17e2e2a8` if taking the diagnostics stack (`test_veh_diagnostics`).
-3. **Cherry-pick `d4996ba9`** (XPackage installation monitors in the package
-   state, generation/stale-handle checks, idempotent close, progress
-   registration tokens, `XPackageEnumeratePackages` reports the running Game).
-   Additive to our untouched `xgameruntime`.
-4. **Take `d99e35ad` + `506defdd` together** (IAcpHal slot order and
-   shape-context allocations, then the fresh-process 64 MiB default-heap
-   fixture). Requires the AcpHal implementation; our `acphal.cpp` is still the
-   old `E_NOTIMPL` shape-context stub.
+2. **Cherry-pick `22458691`** (VEH/bx-telemetry diagnostics) — **DONE**, PR #43.
+   Taken as the whole five-commit VEH stack (`0b474941`, `7c807d8b`,
+   `f7748387`, `17e2e2a8`, `22458691`), which also brings
+   `test_veh_breakpoint` and `test_veh_diagnostics`. Our fork had no
+   `bx-telemetry` changes, so the only conflict was `CHANGELOG.md`.
+3. **Cherry-pick `d4996ba9`** (XPackage installation monitors) — **DONE**, PR #44.
+   Taken with `27bfa17c`. Additive to our untouched `xgameruntime`.
+4. **Take `d99e35ad` + `506defdd` together** — **DONE**, PR #45. IAcpHal slot
+   order and shape-context allocations, then the fresh-process 64 MiB
+   default-heap fixture. Replaces our `E_NOTIMPL` shape-context stub.
 
 ### P1 — merge/port, not cherry-pick
 
