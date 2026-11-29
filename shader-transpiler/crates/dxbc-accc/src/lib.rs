@@ -37,6 +37,7 @@
 //! an accompanying `FSPX` table is malformed, and logs only an ACCC-only
 //! `BX_SHADER_ERR_UNSUPPORTED` result. RDNA 2 to DXIL translation is not implemented.
 
+pub mod bitstream;
 mod c_abi;
 pub mod dxil_bitcode;
 mod fspx;
