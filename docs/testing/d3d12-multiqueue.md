@@ -33,6 +33,14 @@ The control is a scheduling tripwire, not a portable assertion about a
 particular stale texel. Its result must be recorded separately from the
 ordered run.
 
+Two limits to keep in mind. First, the control detects a **lost wait**, not a
+fence bug in general: DIRECT still waits on `compute_fence` and the CPU still
+waits on `direct_fence`, so a backend that ignored every cross-queue wait but
+serialised the queues anyway would pass the ordered run byte-exactly. Second,
+this fixture links `d3d12.dll` directly, not `d3d12_xs.dll`, so it exercises
+D3DMetal/Wine queue ordering rather than BetterXen's queue proxy.
+
+
 ## Commands and exit status
 
 ```sh
