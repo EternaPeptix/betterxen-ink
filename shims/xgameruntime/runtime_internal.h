@@ -106,4 +106,23 @@ HRESULT WINAPI get_mount_path_size(void* self, void* handle, size_t* size);
 HRESULT WINAPI get_mount_path(void* self, void* handle, size_t size, char* path);
 void WINAPI close_mount_handle(void* self, void* handle);
 
+// Installation monitors and enumeration (package.cpp), served on IXPackageImpl slots 5-10 and
+// the XPackageEnumeratePackages slots. Layouts follow the documented XPackage structures.
+struct XPackageInstallationProgress {
+    uint64_t totalBytes;
+    uint64_t installedBytes;
+    uint64_t launchBytes;
+    bool launchable;
+    bool completed;
+};
+HRESULT WINAPI create_installation_monitor(void* self, const char* identifier, uint32_t selector_count,
+                                           const void* selectors, uint32_t interval_ms, void* queue, void** monitor);
+void WINAPI close_installation_monitor(void* self, void* monitor);
+void WINAPI get_installation_progress(void* self, void* monitor, XPackageInstallationProgress* progress);
+bool WINAPI update_installation_monitor(void* self, void* monitor);
+HRESULT WINAPI register_installation_progress(void* self, void* monitor, void* context, void* callback,
+                                              uint64_t* token);
+bool WINAPI unregister_installation_progress(void* self, void* monitor, uint64_t token, bool wait);
+HRESULT WINAPI enumerate_packages(void* self, uint32_t kind, uint32_t scope, void* context, void* callback);
+
 } // namespace bx::gdk

@@ -751,12 +751,6 @@ BX_HR(gs_files_folder_async, "IXGameSaveImpl2", 30, "XGameSaveFilesGetFolderWith
 BX_HR(gs_files_folder_result, "IXGameSaveImpl2", 31, "XGameSaveFilesGetFolderWithUiResult")
 BX_HR(gs_files_quota, "IXGameSaveImpl2", 32, "XGameSaveFilesGetRemainingQuota")
 
-BX_HR(pk_create_monitor, "IXPackageImpl", 5, "XPackageCreateInstallationMonitor")
-BX_VOID(pk_close_monitor, "IXPackageImpl", 6, "XPackageCloseInstallationMonitorHandle")
-BX_VOID(pk_get_progress, "IXPackageImpl", 7, "XPackageGetInstallationProgress")
-BX_BOOL(pk_update_monitor, "IXPackageImpl", 8, "XPackageUpdateInstallationMonitor")
-BX_HR(pk_reg_progress, "IXPackageImpl", 9, "XPackageRegisterInstallationProgressChanged")
-BX_BOOL(pk_unreg_progress, "IXPackageImpl", 10, "XPackageUnregisterInstallationProgressChanged")
 BX_HR(pk_locale, "IXPackageImpl", 11, "XPackageGetUserLocale")
 BX_HR(pk_find_chunk, "IXPackageImpl", 12, "XPackageFindChunkAvailability")
 BX_HR(pk_enum_chunk, "IXPackageImpl", 13, "XPackageEnumerateChunkAvailability")
@@ -770,16 +764,13 @@ BX_HR(pk_unknown_20, "IXPackageImpl", 20, "unknown")
 BX_HR(pk_unknown_21, "IXPackageImpl", 21, "unknown")
 BX_BOOL(pk_unreg_installed, "IXPackageImpl", 22, "XPackageUnregisterPackageInstalled")
 BX_HR(pk_unknown_27, "IXPackageImpl", 27, "unknown")
-BX_HR(pk_enum_packages, "IXPackageImpl", 28, "XPackageEnumeratePackages")
 BX_HR(pk_reg_installed, "IXPackageImpl", 29, "XPackageRegisterPackageInstalled")
 BX_HR(pk_write_stats, "IXPackageImpl", 30, "XPackageGetWriteStats")
 BX_HR(pk_unknown_31, "IXPackageImpl", 31, "unknown")
 BX_HR(pk_uninstall_uwp, "IXPackageImpl", 32, "XPackageUninstallUWPInstance")
 BX_HR(pk_enum_features, "IXPackageImpl", 33, "XPackageEnumerateFeatures")
 BX_HR(pk_uninstall, "IXPackageImpl", 34, "XPackageUninstallPackage")
-BX_HR(pk_enum_packages_2, "IXPackageImpl2", 35, "XPackageEnumeratePackages")
 BX_HR(pk_reg_installed_2, "IXPackageImpl2", 36, "XPackageRegisterPackageInstalled")
-BX_HR(pk_enum_packages_3, "IXPackageImpl3", 39, "XPackageEnumeratePackages")
 BX_HR(pk_reg_installed_3, "IXPackageImpl3", 40, "XPackageRegisterPackageInstalled")
 #undef BX_HR
 #undef BX_VOID
@@ -827,12 +818,12 @@ const std::array<const void*, 42> kPackageVtbl = [] {
     v[0] = reinterpret_cast<const void*>(&package_query_interface);
     v[3] = reinterpret_cast<const void*>(&get_current_process_package_identifier);
     v[4] = reinterpret_cast<const void*>(&is_packaged_process);
-    v[5] = reinterpret_cast<const void*>(&pk_create_monitor);
-    v[6] = reinterpret_cast<const void*>(&pk_close_monitor);
-    v[7] = reinterpret_cast<const void*>(&pk_get_progress);
-    v[8] = reinterpret_cast<const void*>(&pk_update_monitor);
-    v[9] = reinterpret_cast<const void*>(&pk_reg_progress);
-    v[10] = reinterpret_cast<const void*>(&pk_unreg_progress);
+    v[5] = reinterpret_cast<const void*>(&create_installation_monitor);
+    v[6] = reinterpret_cast<const void*>(&close_installation_monitor);
+    v[7] = reinterpret_cast<const void*>(&get_installation_progress);
+    v[8] = reinterpret_cast<const void*>(&update_installation_monitor);
+    v[9] = reinterpret_cast<const void*>(&register_installation_progress);
+    v[10] = reinterpret_cast<const void*>(&unregister_installation_progress);
     v[11] = reinterpret_cast<const void*>(&pk_locale);
     v[12] = reinterpret_cast<const void*>(&pk_find_chunk);
     v[13] = reinterpret_cast<const void*>(&pk_enum_chunk);
@@ -850,18 +841,18 @@ const std::array<const void*, 42> kPackageVtbl = [] {
     v[25] = reinterpret_cast<const void*>(&get_mount_path);
     v[26] = reinterpret_cast<const void*>(&close_mount_handle);
     v[27] = reinterpret_cast<const void*>(&pk_unknown_27);
-    v[28] = reinterpret_cast<const void*>(&pk_enum_packages);
+    v[28] = reinterpret_cast<const void*>(&enumerate_packages);
     v[29] = reinterpret_cast<const void*>(&pk_reg_installed);
     v[30] = reinterpret_cast<const void*>(&pk_write_stats);
     v[31] = reinterpret_cast<const void*>(&pk_unknown_31);
     v[32] = reinterpret_cast<const void*>(&pk_uninstall_uwp);
     v[33] = reinterpret_cast<const void*>(&pk_enum_features);
     v[34] = reinterpret_cast<const void*>(&pk_uninstall);
-    v[35] = reinterpret_cast<const void*>(&pk_enum_packages_2);
+    v[35] = reinterpret_cast<const void*>(&enumerate_packages);
     v[36] = reinterpret_cast<const void*>(&pk_reg_installed_2);
     v[37] = reinterpret_cast<const void*>(&mount_with_ui_async);
     v[38] = reinterpret_cast<const void*>(&mount_with_ui_result);
-    v[39] = reinterpret_cast<const void*>(&pk_enum_packages_3);
+    v[39] = reinterpret_cast<const void*>(&enumerate_packages);
     v[40] = reinterpret_cast<const void*>(&pk_reg_installed_3);
     v[41] = reinterpret_cast<const void*>(&get_package_kind);
     return v;

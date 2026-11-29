@@ -22,9 +22,18 @@
  *    mounted; BetterXen allows the game's own package so titles can locate their files. Offline
  *    there is no license or parental-consent prompt, so the asynchronous form shows no UI; an
  *    identifier mismatch is reported as the operation's status (ERROR_NOT_FOUND).
- *  - The last XGameRuntimeUninitialize closes every mount handle.
+ *  - The last XGameRuntimeUninitialize closes every mount handle and installation monitor.
+ *  - Installation monitors (XPackageCreateInstallationMonitor and the functions taking its
+ *    handle) accept only that identifier. The package is fully on local storage, so progress is
+ *    {1, 1, 1, launchable, completed} and never changes: a registered progress callback is
+ *    accepted, logged and never called. Handles share the mount table's lock and generation, so
+ *    a closed or stale handle is rejected and closing twice is harmless.
+ *  - XPackageEnumeratePackages reports this game for XPackageKind::Game in every scope (the
+ *    documented ThisOnly output is the calling game; offline there are no related or publisher
+ *    games), and no packages for Content or PublisherContent: none are installed offline.
  *  - An executable path of MAX_PATH or more fails with ERROR_FILENAME_EXCED_RANGE.
  */
+#include "bx_log.h"
 #include "runtime_internal.h"
 #include "synthetic_keys.h"
 
@@ -37,6 +46,7 @@
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace bx::gdk {
 namespace {
@@ -250,6 +260,148 @@ void WINAPI close_mount_handle(void*, void* handle) {
 
 namespace {
 
+struct Monitor {
+    uint32_t generation;
+    std::vector<uint64_t> tokens;
+};
+// Guarded by mount_mutex, like the mount handles. Tag 5 in bits 40-43 keeps these handles apart
+// from mount handles (tag 4) and XGameSave handles.
+std::unordered_map<void*, Monitor> monitors;
+constexpr uintptr_t kMonitorTag = 5;
+uint64_t token_counter = 0;
+
+// Caller holds mount_mutex.
+Monitor* find_monitor(void* handle, uint32_t generation) {
+    const auto found = monitors.find(handle);
+    if (found == monitors.end() || generation == 0 || found->second.generation != generation) return nullptr;
+    return &found->second;
+}
+
+}  // namespace
+
+HRESULT WINAPI create_installation_monitor(void*, const char* identifier, uint32_t, const void*, uint32_t, void*,
+                                           void** monitor) {
+    if (!monitor) return E_POINTER;
+    *monitor = nullptr;
+    if (!identifier) return E_INVALIDARG;
+    const auto generation = active_runtime_generation();
+    if (!generation) return kRuntimeNotInitialized;
+    bool match = false;
+    const auto hr = is_current_package(identifier, match);
+    if (FAILED(hr)) return hr;
+    if (!match) return kNotFound;
+    try {
+        std::lock_guard lock(mount_mutex);
+        ++handle_counter;
+        void* handle = reinterpret_cast<void*>(kMonitorTag << 40 | (handle_counter & 0xFFFFFFFFFu) << 4);
+        monitors.emplace(handle, Monitor{generation, {}});
+        *monitor = handle;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XPackageCreateInstallationMonitor",
+                "monitor for the running package: fully installed, progress never changes (offline)");
+    return S_OK;
+}
+
+void WINAPI close_installation_monitor(void*, void* monitor) {
+    std::lock_guard lock(mount_mutex);
+    monitors.erase(monitor);   // an unknown or already closed handle is ignored
+}
+
+void WINAPI get_installation_progress(void*, void* monitor, XPackageInstallationProgress* progress) {
+    if (!progress) return;
+    const auto generation = active_runtime_generation();
+    std::lock_guard lock(mount_mutex);
+    *progress = find_monitor(monitor, generation) ? XPackageInstallationProgress{1, 1, 1, true, true}
+                                                   : XPackageInstallationProgress{};
+}
+
+bool WINAPI update_installation_monitor(void*, void*) {
+    return false;   // progress never changes offline
+}
+
+HRESULT WINAPI register_installation_progress(void*, void* monitor, void*, void* callback, uint64_t* token) {
+    if (!token) return E_POINTER;
+    *token = 0;
+    if (!callback) return E_INVALIDARG;
+    const auto generation = active_runtime_generation();
+    try {
+        std::lock_guard lock(mount_mutex);
+        Monitor* open = find_monitor(monitor, generation);
+        if (!open) return stale_handle_error(generation);
+        *token = ++token_counter;
+        open->tokens.push_back(*token);
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    char detail[128];
+    std::snprintf(detail, sizeof(detail), "token=%llu accepted; offline progress never changes, so the callback is never called",
+                  static_cast<unsigned long long>(*token));
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XPackageRegisterInstallationProgressChanged", detail);
+    return S_OK;
+}
+
+bool WINAPI unregister_installation_progress(void*, void* monitor, uint64_t token, bool) {
+    const auto generation = active_runtime_generation();
+    std::lock_guard lock(mount_mutex);
+    Monitor* open = find_monitor(monitor, generation);
+    if (!open) return false;
+    for (auto it = open->tokens.begin(); it != open->tokens.end(); ++it) {
+        if (*it == token) {
+            open->tokens.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace {
+
+struct XVersionValue {
+    uint16_t major, minor, build, revision;
+};
+struct XPackageDetails {
+    const char* packageIdentifier;
+    XVersionValue version;
+    uint32_t kind;
+    const char* displayName;
+    const char* description;
+    const char* publisher;
+    const char* storeId;
+    bool installing;
+    uint32_t index;
+    uint32_t count;
+    bool ageRestricted;
+    const char* titleId;
+};
+using EnumerationCallback = bool(CALLBACK*)(void* context, const XPackageDetails* details);
+constexpr uint32_t kKindGame = 0, kScopeThisPublisher = 2;
+
+}  // namespace
+
+HRESULT WINAPI enumerate_packages(void*, uint32_t kind, uint32_t scope, void* context, void* callback) {
+    if (!callback) return E_INVALIDARG;
+    if (!active_runtime_generation()) return kRuntimeNotInitialized;
+    if (kind > 2 || scope > kScopeThisPublisher) return E_INVALIDARG;
+    char detail[128];
+    if (kind != kKindGame) {
+        std::snprintf(detail, sizeof(detail), "kind=%u scope=%u: no content packages installed (offline)", kind, scope);
+        bx_log_emit(BX_LOG_INFO, "xgameruntime", "XPackageEnumeratePackages", detail);
+        return S_OK;
+    }
+    char id[kIdBytes];
+    const auto hr = current_identifier(id);
+    if (FAILED(hr)) return hr;
+    const XPackageDetails details{id, {}, kKindGame, "", "", "", "", false, 0, 1, false, ""};
+    std::snprintf(detail, sizeof(detail), "kind=%u scope=%u: reported the running game only (offline)", kind, scope);
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XPackageEnumeratePackages", detail);
+    reinterpret_cast<EnumerationCallback>(callback)(context, &details);
+    return S_OK;
+}
+
+namespace {
+
 // --- COM object ---
 
 HRESULT WINAPI query_interface(void* self, const GUID* iid, void** out) {
@@ -301,6 +453,7 @@ const void* const package_object = &kObject;
 void release_package_state() {
     std::lock_guard lock(mount_mutex);
     mounts.clear();
+    monitors.clear();
 }
 
 } // namespace bx::gdk
