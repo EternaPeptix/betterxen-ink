@@ -169,6 +169,10 @@ re-derives its expected offsets from those masks (and, at 32 bpp, from the
 D3D12 page) rather than reading them back from the shim: one test per block
 size, covering intra-block offsets (the 16 texels of a BC block share one byte
 offset), independently derived absolute offsets, and an offset -> texel -> offset
-round trip. It keeps asserting `E_NOTIMPL` for `SW_64KB_D`, `SW_64KB_R`, 1D/3D,
-MSAA, and every multi-mip or multi-slice case. Synthetic evidence only; no
-Xbox-hardware claim.
+round trip. `SW_64KB_D` at 32 bpp is now implemented as well: AddrLib's
+nibble01 index 39 replaces S's index 2, which swaps address bits 6 and 7 of
+the resulting byte offset; the fixture re-derives that from the public D3D12
+S masks plus the one swap and sweeps the whole 128x128 tile for a bijection,
+4-byte alignment, and at least one address differing from S. `SW_64KB_R`
+still returns `E_NOTIMPL`, as do 1D/3D, MSAA, and every multi-mip or
+multi-slice case. Synthetic evidence only; no Xbox-hardware claim.
