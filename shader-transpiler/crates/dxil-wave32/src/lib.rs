@@ -156,30 +156,25 @@ fn find_chunk<'a>(chunks: &'a [Chunk<'a>], fourcc: &[u8; 4]) -> Option<&'a Chunk
 /// A false positive (e.g. a comment containing "wave") is safe — it only
 /// means we report `Unsupported` rather than lowering.
 fn find_wave_operations(bitcode: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(bitcode).to_lowercase();
-    let mut ops = Vec::new();
-    let candidates = [
-        "dx.op.wave",
-        "wavegetlaneindex",
-        "wavereadlaneat",
-        "waveactivesum",
-        "waveactivemin",
-        "waveactivemax",
-        "waveactiveproduct",
-        "waveactivebit",
-        "waveprefix",
-        "wavematch",
-        "wavemulti",
-        "wavequad",
-    ];
-    for name in candidates {
-        if text.contains(name) {
-            ops.push(name.to_string());
+    // Use the bitstream reader's resolved declaration names, not a byte-string
+    // scan. A compiled module does not have to keep its intrinsic names as
+    // plain ASCII: `dxc_wave64_lanes.bc` uses WaveGetLaneCount,
+    // WaveGetLaneIndex and WaveReadLaneFirst, yet contains none of those
+    // strings as bytes. Scanning for them there would report "no wave
+    // operations" and lower a kernel whose semantics depend on the wave width.
+    //
+    // This is the structurally safe direction: anything the reader cannot
+    // resolve is treated as a wave operation, so an uncertain module is
+    // refused rather than silently lowered.
+    match dxbc_accc::dxil_bitcode::inspect_bitcode_report(bitcode) {
+        Ok(report) => {
+            let mut ops = report.wave_ops;
+            ops.sort();
+            ops.dedup();
+            ops
         }
+        Err(_) => vec!["unresolved bitcode".to_string()],
     }
-    ops.sort();
-    ops.dedup();
-    ops
 }
 
 /// Lower a `[WaveSize(64)]` DXBC container to 32 lanes.
@@ -237,6 +232,15 @@ pub fn lower_wave64_to_32(bytes: &[u8]) -> Lowered {
 mod tests {
     use super::*;
 
+    /// Read a committed LLVM bitcode fixture.
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../dxbc-accc/tests/fixtures/{name}.bc",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
+    }
+
     /// Build a minimal DXBC container with a `PSV0` chunk and a `DXIL` chunk.
     ///
     /// Layout: DXBC magic + 16-byte hash + version + container_size +
@@ -283,8 +287,11 @@ mod tests {
 
     #[test]
     fn lowers_wave64_without_wave_ops() {
-        let dxil = b"BC\xc0\xde\x00\x00\x00\x00"; // LLVM bitcode magic + version
-        let bytes = build_dxbc(64, 64, dxil);
+        // `none.bc` is a real clang-emitted module with no wave intrinsics.
+        // A four-byte magic is not enough: the reader parses the string table,
+        // so the fixture has to be a complete module.
+        let dxil = fixture("none");
+        let bytes = build_dxbc(64, 64, &dxil);
         match lower_wave64_to_32(&bytes) {
             Lowered::Lowered(lowered) => {
                 let chunks = parse_chunks(&lowered).unwrap();
@@ -298,8 +305,8 @@ mod tests {
 
     #[test]
     fn already_32_lanes() {
-        let dxil = b"BC\xc0\xde\x00\x00\x00\x00";
-        let bytes = build_dxbc(32, 32, dxil);
+        let dxil = fixture("none");
+        let bytes = build_dxbc(32, 32, &dxil);
         match lower_wave64_to_32(&bytes) {
             Lowered::Already32(b) => assert_eq!(b, bytes),
             other => panic!("expected Already32, got {other}"),
@@ -308,11 +315,18 @@ mod tests {
 
     #[test]
     fn refuses_wave_ops() {
-        let dxil = b"BC\xc0\xde\x00\x00\x00\x00dx.op.waveGetLaneIndex";
-        let bytes = build_dxbc(64, 64, dxil);
+        // `dxc_wave64_lanes.bc` uses WaveGetLaneCount / WaveGetLaneIndex /
+        // WaveReadLaneFirst, yet holds none of those names as plain bytes. It
+        // is the regression vector for the old ASCII scan: that scan reported
+        // no wave operations here and would have lowered a wave-dependent
+        // kernel.
+        let dxil = fixture("dxc_wave64_lanes");
+        let bytes = build_dxbc(64, 64, &dxil);
         match lower_wave64_to_32(&bytes) {
             Lowered::Unsupported(ops) => {
-                assert!(ops.iter().any(|op| op.contains("wavegetlaneindex")));
+                // The reader keeps the declaration's own spelling.
+                let joined = ops.join(" ").to_lowercase();
+                assert!(joined.contains("wavegetlaneindex"), "{ops:?}");
             }
             other => panic!("expected Unsupported, got {other}"),
         }

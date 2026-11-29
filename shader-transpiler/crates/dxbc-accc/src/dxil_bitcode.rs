@@ -188,6 +188,12 @@ impl fmt::Display for AtomicOp {
 pub struct Atomic64Report {
     /// Presence of a 64-bit atomic, as returned by [`inspect_bitcode`].
     pub support: Atomic64Support,
+    /// Names of resolved `dx.op.wave*` function declarations, in first-seen
+    /// order. Empty when the module declares none. This is what a lowering
+    /// needs to tell a wave-free kernel from one whose semantics depend on the
+    /// wave width; scanning the bitcode for ASCII names is not enough, because
+    /// a compiled module's string table need not keep them as plain text.
+    pub wave_ops: Vec<String>,
     /// Operations resolved from the first operand of each
     /// `dx.op.atomicBinOp.*` call with an `i64` result, in call order.
     pub ops: Vec<AtomicOp>,
@@ -341,6 +347,7 @@ struct Parser<'a> {
     struct_name: Vec<u8>,
     function_params: Vec<u32>,
     functions: Vec<FunctionInfo>,
+    wave_ops: Vec<String>,
     values: Vec<Option<ValueInfo>>,
     strtab: Vec<u8>,
     pending_names: Vec<(usize, u64, u64)>,
@@ -377,6 +384,7 @@ impl<'a> Parser<'a> {
             struct_name: Vec::new(),
             function_params: Vec::new(),
             functions: Vec::new(),
+            wave_ops: Vec::new(),
             values: Vec::new(),
             strtab: Vec::new(),
             pending_names: Vec::new(),
@@ -393,6 +401,7 @@ impl<'a> Parser<'a> {
     fn report(&self) -> Atomic64Report {
         Atomic64Report {
             support: self.result,
+            wave_ops: self.wave_ops.clone(),
             ops: self.ops.clone(),
             unresolved: self.unresolved,
         }
@@ -755,6 +764,19 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Record a `dx.op.wave*` declaration name once, in first-seen order.
+    fn note_wave_op(&mut self, name: &[u8]) {
+        if !name.starts_with(b"dx.op.wave") {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(name) else {
+            return;
+        };
+        if !self.wave_ops.iter().any(|seen| seen == text) {
+            self.wave_ops.push(text.to_string());
+        }
+    }
+
     fn assign_name(&mut self, value_id: usize, name: &[u8]) -> Result<()> {
         let Some(slot) = self.values.get_mut(value_id) else {
             return Err(DxilBitcodeError::Invalid("VST value ID"));
@@ -768,6 +790,7 @@ impl<'a> Parser<'a> {
         {
             info.name = name.to_vec();
         }
+        self.note_wave_op(name);
         Ok(())
     }
 
@@ -1653,6 +1676,29 @@ mod tests {
         // is `UMax`, the unsigned form, not `Max` (signed, 5).
         assert_eq!(report.ops, vec![AtomicOp::Add, AtomicOp::UMax]);
         assert_eq!(report.unresolved, 0);
+    }
+
+    #[test]
+    fn dxc_wave64_fixture_resolves_its_wave_operations() {
+        // `wave64_lanes.hlsl` uses WaveGetLaneCount, WaveGetLaneIndex and
+        // WaveReadLaneFirst. The extracted bitcode does NOT keep those names
+        // as plain ASCII, so a byte-string scan misses them; the reader must
+        // resolve them from the string table instead.
+        let report = inspect_bitcode_report(DXC_WAVE64).unwrap();
+        assert_eq!(report.support, Atomic64Support::Absent);
+        assert!(
+            !report.wave_ops.is_empty(),
+            "reader should resolve wave intrinsics, got {:?}",
+            report.wave_ops
+        );
+        let joined = report.wave_ops.join(" ");
+        assert!(joined.contains("waveGetLaneIndex"), "{joined}");
+    }
+
+    #[test]
+    fn a_wave_free_module_reports_no_wave_operations() {
+        let report = inspect_bitcode_report(A64).unwrap();
+        assert!(report.wave_ops.is_empty(), "{:?}", report.wave_ops);
     }
 
     #[test]
