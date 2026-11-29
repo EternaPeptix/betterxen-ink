@@ -70,7 +70,7 @@ const UNABBREV_RECORD: u64 = 3;
 const FIRST_APPLICATION_ABBREV: u64 = 4;
 const BLOCKINFO_BLOCK_ID: u64 = 0;
 const MODULE_BLOCK_ID: u64 = 8;
-#[cfg(test)]
+const CONSTANTS_BLOCK_ID: u64 = 11;
 const FUNCTION_BLOCK_ID: u64 = 12;
 const MODULE_CODE_VERSION: u64 = 1;
 const MODULE_CODE_FUNCTION: u64 = 8;
@@ -514,23 +514,19 @@ impl Bitstream {
     /// Returns the **value ID** the declaration receives, so a later
     /// `INST_CALL` can name it.
     ///
-    /// ## The value-numbering limitation, measured
+    /// ## Module-value renumbering
     ///
     /// A `MODULE_CODE_FUNCTION` adds a **module-level value**, which shifts
-    /// every function-local value ID. References from a function body to a
-    /// module value are back-relative (`raw = InstNum - ValID`), so each needs
-    /// `raw += 1` when a module value is inserted before it.
-    /// [`Bitstream::insert_record`]'s renumbering does **not** cover this: it
-    /// models one value per record and only scans records after the insertion
-    /// point, while a declaration appended at the module tail has no
-    /// later-record list to scan.
-    ///
-    /// So the stream this returns is **structurally** valid — it re-parses,
-    /// span coverage holds, and `llvm-bcanalyzer` accepts it — but the reader
-    /// **no longer resolves the module's atomic calls**: on
-    /// `dxc_atomic64_buffer.bc` the baseline reports two atomic operations and
-    /// the declared stream reports none. Do not treat the result as a working
-    /// module until the renumbering covers module-value insertion.
+    /// every function-body `inst_num` by one. References from a function body
+    /// to a module value are back-relative (`raw = InstNum - ValID`), so each
+    /// needs `raw += 1` to keep naming the same value.
+    /// [`Bitstream::renumber_module_value_insertion`] performs that rewrite
+    /// using the reader's per-record value model, so the declared stream
+    /// resolves exactly the same atomic operations as the baseline: on
+    /// `dxc_atomic64_buffer.bc` the report is unchanged (`Present`,
+    /// `ops=[Add, UMax]`). Only `UNABBREV_RECORD` VBR6 operands are
+    /// rewritten; an abbreviated operand that must change returns
+    /// [`BitstreamError::NotRewritable`].
     pub fn declare_function(
         &mut self,
         name: &str,
@@ -576,6 +572,17 @@ impl Bitstream {
         // numbering: a FUNCTION declaration appends to the module's value
         // list, so every *later* relative reference is unchanged (there are
         // none after the module's last FUNCTION record in these fixtures).
+        // The new FUNCTION is appended after the last FUNCTION declaration but
+        // *before* the module-level constants, so it takes the value ID equal
+        // to the number of existing FUNCTION declarations (`function_value_id`,
+        // 6 in the fixture). Every module value at or after that ID (the module
+        // constants and all function-local values) shifts up by one; only the
+        // original FUNCTION values (`id < function_value_id`) keep their ID.
+        //
+        // `old_module_value_count` (functions + module constants) is the count
+        // every function-body `inst_num` is measured from on the *baseline*
+        // stream, which is what the renumbering pass reconstructs.
+        let old_module_value_count = self.module_value_count();
         let function_value_id = self
             .records()
             .filter(|record| {
@@ -638,10 +645,194 @@ impl Bitstream {
             &function_operands,
             InsertedValueSemantics::DoesNotDefineValue,
         )?;
+        // The appended FUNCTION is a new module value inserted at
+        // `function_value_id`. Every function-body `inst_num` grows by one.
+        // An operand that names one of the *original* FUNCTION values
+        // (`id < function_value_id`) keeps its value ID, so its back-relative
+        // `raw` must grow by one; operands naming module constants or
+        // function-local values are unchanged because those IDs shift too.
+        let mut bytes = self.bytes.clone();
+        Self::renumber_module_value_insertion(
+            &mut bytes,
+            old_module_value_count,
+            function_value_id,
+        )?;
+        *self = Self::parse(&bytes)?;
         Ok(DeclaredFunction {
             value_id: insertion.record.record_index as u64,
             name_value_id,
         })
+    }
+
+    /// Renumber function-body value references after a module value is
+    /// appended at the module tail (a new `MODULE_CODE_FUNCTION`).
+    ///
+    /// `old_module_value_count` is the module value count *before* the
+    /// insertion. In a `module_version == 1` stream a value reference is
+    /// `raw = inst_num - value_id`. The insertion raises every function-body
+    /// `inst_num` by one. An operand whose decoded `value_id` is
+    /// `< insertion_value_id` names one of the original FUNCTION values,
+    /// whose ID does **not** move, so its `raw` must grow by one. Operands
+    /// naming module constants or function-local values (`id >=
+    /// insertion_value_id`) are unchanged: those value IDs shift by one too,
+    /// so `raw` stays the same.
+    ///
+    /// `inst_num` is reconstructed with the reader's per-record value model:
+    /// `DECLAREBLOCKS` defines no value, every function-level
+    /// `CONSTANTS_BLOCK` record and each function parameter defines one, and
+    /// each instruction defines one iff `produces_value(code)`. Only unambiguous
+    /// VBR6 operands whose width is unchanged are rewritten; an operand that
+    /// must change but cannot be rewritten in place returns
+    /// [`BitstreamError::NotRewritable`].
+    fn renumber_module_value_insertion(
+        bytes: &mut [u8],
+        old_module_value_count: u64,
+        insertion_value_id: u64,
+    ) -> Result<()> {
+        let stream = Self::parse(bytes)?;
+        let mut edits: Vec<(usize, u32, u64)> = Vec::new();
+        // `next_value` is the value ID the *next* defined value receives,
+        // which is exactly the `inst_num` a record's relative operands are
+        // measured against. It starts at the module value count for the first
+        // function body; the fixtures' function bodies have no parameters, so
+        // no extra parameter values are pushed here.
+        let mut next_value = old_module_value_count;
+        let mut in_function = false;
+        for record in &stream.records {
+            match record.block_id {
+                Some(FUNCTION_BLOCK_ID) => {
+                    if !in_function {
+                        in_function = true;
+                        next_value = old_module_value_count;
+                    }
+                }
+                Some(CONSTANTS_BLOCK_ID) if in_function => {}
+                _ => {
+                    in_function = false;
+                    continue;
+                }
+            }
+            let inst_num = next_value;
+            let unabbreviated = !record.locations.is_empty()
+                && record.locations.iter().all(|location| {
+                    matches!(location.encoding, OperandEncoding::Vbr(6))
+                        && location.start_bit.is_some()
+                });
+            // Only the records whose operands the DXIL reader resolves as
+            // relative value IDs carry the back-relative module-value
+            // references that must move: `INST_CALL` and `INST_ATOMICRMW`.
+            // A function-level CONSTANTS_BLOCK and the other instructions
+            // (INST_BINOP, INST_CAST, ...) only *define* values for the
+            // reader, which never resolves their operands, so they advance
+            // `inst_num` without any operand rewrite.
+            let resolves_value_operands =
+                record.block_id == Some(FUNCTION_BLOCK_ID) && matches!(record.code, 34 | 38 | 59);
+            if !resolves_value_operands {
+                next_value += u64::from(function_record_value_count(record));
+                continue;
+            }
+            // `INST_CALL` does not store a value reference in every operand:
+            // `[attr, cc, (fmf)?, (explicit TYPE)?, callee, args...]`. The
+            // leading attribute, calling-convention and explicit-type operands
+            // are a parameter-attribute ID, a flags word and a TYPE id, none
+            // of which is a relative value ID. Only the callee and the
+            // arguments are value references, so renumbering starts at the
+            // first value operand. `value_slot` mirrors `parse_call`.
+            let value_slot = if record.code == 34 {
+                let cc = record.operands.get(1).copied().unwrap_or(0);
+                let mut slot = 2usize;
+                if (cc >> 17) & 1 != 0 {
+                    slot += 1; // CALL_FMF
+                }
+                if (cc >> 15) & 1 != 0 {
+                    slot += 1; // CALL_EXPLICIT_TYPE
+                }
+                slot
+            } else {
+                0
+            };
+            let mut operand_index = 0usize;
+            for location in record.locations.iter() {
+                if location.is_code {
+                    continue;
+                }
+                let index = operand_index;
+                operand_index += 1;
+                if index < value_slot {
+                    continue;
+                }
+                let Some(start_bit) = location.start_bit else {
+                    continue;
+                };
+                let width = match location.encoding {
+                    OperandEncoding::Vbr(width) => width,
+                    _ => continue,
+                };
+                let Some(value_id) = inst_num.checked_sub(location.value) else {
+                    // Forward reference: never names a module value.
+                    continue;
+                };
+                if value_id >= insertion_value_id {
+                    continue;
+                }
+                if !unabbreviated {
+                    return Err(BitstreamError::NotRewritable(
+                        "a module-value reference needing renumbering is abbreviated".to_string(),
+                    ));
+                }
+                let new_raw = location.value.checked_add(1).ok_or_else(|| {
+                    BitstreamError::NotRewritable("relative operand overflows u64".to_string())
+                })?;
+                if vbr_chunks(new_raw, width)? != vbr_chunks(location.value, width)? {
+                    return Err(BitstreamError::NotRewritable(
+                        "renumbered operand needs a different encoded width".to_string(),
+                    ));
+                }
+                edits.push((start_bit, width, new_raw));
+            }
+            next_value += u64::from(function_record_value_count(record));
+        }
+        for (start_bit, width, value) in edits {
+            let payload = width - 1;
+            let mask = (1u64 << payload) - 1;
+            let mut remaining = value;
+            let mut bit = start_bit;
+            loop {
+                let part = remaining & mask;
+                remaining >>= payload;
+                let more = remaining != 0;
+                let chunk = part | if more { 1u64 << payload } else { 0 };
+                write_bits(bytes, bit, width, chunk)?;
+                bit += width as usize;
+                if !more {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Count the module's values: every `MODULE_CODE_FUNCTION` and every
+    /// module-level constants-block record except `SETTYPE`. This matches the
+    /// DXIL reader's `module_value_count` (`values.len()` at function entry).
+    fn module_value_count(&self) -> u64 {
+        let mut count = 0u64;
+        for record in self.records() {
+            match record.block_id {
+                Some(MODULE_BLOCK_ID) if record.code == MODULE_CODE_FUNCTION => count += 1,
+                Some(CONSTANTS_BLOCK_ID) => {
+                    // Only the module-level constants block is reached before
+                    // any function body, so every constants record here is a
+                    // module value. SETTYPE defines none.
+                    if record.code != 1 {
+                        count += 1;
+                    }
+                }
+                Some(FUNCTION_BLOCK_ID) => break,
+                _ => {}
+            }
+        }
+        count
     }
 
     fn record_target(record: &BitstreamRecord) -> RecordTarget {
@@ -887,6 +1078,56 @@ impl Bitstream {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+/// Number of values a function-block record defines, matching the DXIL
+/// reader's model: `DECLAREBLOCKS` (code 1) defines none, every
+/// constants-block record defines one, and each instruction defines one iff
+/// `produces_value(code)`.
+fn function_record_value_count(record: &BitstreamRecord) -> u32 {
+    if record.block_id == Some(CONSTANTS_BLOCK_ID) {
+        // SETTYPE (code 1) only changes the current type; every other
+        // constants-block record defines one value.
+        return u32::from(record.code != 1);
+    }
+    if record.code == 1 {
+        // FUNC_CODE_DECLAREBLOCKS.
+        return 0;
+    }
+    u32::from(produces_value(record.code))
+}
+
+/// Whether an instruction code produces a SSA value. Private copy of the
+/// DXIL reader's table (`dxil_bitcode.rs`); the reader's semantics are
+/// unchanged.
+fn produces_value(code: u64) -> bool {
+    !matches!(
+        code,
+        1 | 10
+            | 11
+            | 12
+            | 13
+            | 15
+            | 24
+            | 31
+            | 33
+            | 35
+            | 36
+            | 39
+            | 44
+            | 45
+            | 48
+            | 49
+            | 52
+            | 55
+            | 60
+            | 61
+            | 62
+            | 63
+            | 64
+            | 65
+            | 66
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2253,6 +2494,7 @@ mod tests {
             .assert_span_coverage()
             .expect("coverage after declaring");
         let bytes = stream.clone().into_bytes();
+        std::fs::write("/tmp/declared-function.bc", &bytes).expect("write declared stream");
         let reparsed = Bitstream::parse(&bytes).expect("reparse after declaring");
         let round_trip = reparsed.clone().into_bytes();
         assert_eq!(round_trip, bytes);
@@ -2270,12 +2512,9 @@ mod tests {
         assert!(declared.value_id > 0);
 
         // A declaration adds a **module value**, which shifts every
-        // function-local value ID. The reader must still resolve the atomics.
-        // A declaration adds a module value, which shifts every function-local
-        // value ID. `declare_function` does not renumber for that, so the
-        // reader stops resolving the module's atomic calls. Pin the *measured*
-        // behaviour rather than pretending it survives: this is the limitation
-        // the module docs state.
+        // function-body `inst_num`. `declare_function` renumbers the
+        // module-value references, so the reader must resolve exactly the
+        // same atomic operations as the baseline.
         let baseline =
             crate::dxil_bitcode::inspect_bitcode_report(fixture).expect("baseline module parses");
         assert!(
@@ -2284,12 +2523,78 @@ mod tests {
         );
         let report = crate::dxil_bitcode::inspect_bitcode_report(&bytes)
             .expect("reader still parses the declared module");
-        assert!(
-            report.ops.is_empty(),
-            "declaring a function shifts module values and the writer does not renumber for it"
-        );
 
-        std::fs::write("/tmp/declared-function.bc", &bytes).expect("write declared stream");
+        assert_eq!(
+            report.support, baseline.support,
+            "declared stream must report the same atomic64 support"
+        );
+        assert_eq!(
+            report.ops, baseline.ops,
+            "declared stream must resolve the same atomic ops"
+        );
+    }
+
+    #[test]
+    fn declare_function_bumps_module_value_refs_and_keeps_function_local_refs() {
+        // Regression test for the module-value insertion renumbering. On
+        // `dxc_atomic64_buffer.bc` (module_version 1) the new FUNCTION takes
+        // value ID 6 (the six FUNCTION declarations), so a function-body
+        // operand naming one of the original functions (`id < 6`) must have
+        // its back-relative `raw` increased by exactly one, while an operand
+        // naming a function-local value (`id >= 6`) must be unchanged.
+        let fixture = fixtures()
+            .into_iter()
+            .find(|(name, _)| *name == "dxc_atomic64_buffer")
+            .map(|(_, bytes)| bytes)
+            .expect("dxc_atomic64_buffer fixture");
+        let baseline = Bitstream::parse(fixture).expect("parse baseline");
+        let mut stream = baseline.clone();
+        stream
+            .declare_function("dx.op.barrier", 3, 1)
+            .expect("declare dx.op.barrier");
+
+        let calls = |s: &Bitstream| -> Vec<Vec<u64>> {
+            s.records()
+                .filter(|r| r.block_id == Some(FUNCTION_BLOCK_ID) && r.code == 34)
+                .map(|r| r.operands.clone())
+                .collect()
+        };
+        let before = calls(&baseline);
+        let after = calls(&stream);
+        assert_eq!(before.len(), after.len(), "call count is unchanged");
+        assert!(!before.is_empty());
+
+        // `value_slot` for these calls: cc = 32768 sets CALL_EXPLICIT_TYPE
+        // (bit 15) and not CALL_FMF (bit 17), so the callee is operand 3 and
+        // the arguments follow.
+        let mut bumped_module_ref = false;
+        let mut kept_local_ref = false;
+        for (b, a) in before.iter().zip(after.iter()) {
+            assert_eq!(b.len(), a.len(), "operand count is unchanged");
+            assert_eq!(b[1], 32768, "fixture calls use the explicit-type cc");
+            // Callee: a module function (id < 6), so raw must grow by one.
+            assert_eq!(
+                a[3],
+                b[3] + 1,
+                "callee module-value reference must be bumped by exactly 1"
+            );
+            bumped_module_ref = true;
+            for index in 4..b.len() {
+                let delta = a[index] as i64 - b[index] as i64;
+                assert!(
+                    delta == 0 || delta == 1,
+                    "operand {index} changed by {delta}, expected 0 or 1: {b:?} -> {a:?}"
+                );
+                if delta == 0 {
+                    kept_local_ref = true;
+                }
+            }
+        }
+        assert!(bumped_module_ref, "expected a bumped module-value callee");
+        assert!(
+            kept_local_ref,
+            "expected at least one function-local argument to be unchanged"
+        );
     }
 
     #[test]
