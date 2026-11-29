@@ -21,7 +21,9 @@
  * Subresource index is mip + array_slice * mip_count.
  * BC1 and BC4 store 8 bytes per 4x4 block. BC2, BC3, BC5, BC6H, and BC7
  * store 16. R8G8B8A8 stores 4 bytes per texel.
- * SW_64KB_S, SW_64KB_D, and SW_64KB_R do not produce addresses.
+ * SW_64KB_S is implemented for 4-, 8- and 16-byte blocks, and SW_64KB_D at
+ * 32 bpp; SW_64KB_R, 1D/3D, MSAA and multi-mip or multi-slice cases return
+ * E_NOTIMPL. See the tiling note further down for the masks and their source.
  */
 
 constexpr uint32_t kPitchAlignment = BX_XG_LINEAR_PITCH_ALIGNMENT;
