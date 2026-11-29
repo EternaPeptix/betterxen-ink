@@ -958,6 +958,54 @@ int check_public_interfaces(const WCHAR* path, const char* contents) {
     memory_queue->RetrieveErrorRecord(&record);
     CHECK(record.FailureCount == 4 && record.FirstFailure.HResult == E_DSTORAGE_INVALID_DESTINATION_TYPE);
 
+    // A real compressed DSTORAGE_REQUEST through IDStorageQueue: this is the
+    // only case that drives PublicQueue::translate's GDeflate branch, including
+    // the UncompressedSize validation that feeds the engine's
+    // `uncompressed_size`. Expected bytes come from the fixture's documented
+    // source rule, not from the decoder.
+    {
+        DSTORAGE_QUEUE_DESC compressed_desc = desc;
+        compressed_desc.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
+        compressed_desc.Name = nullptr;
+        Com<IDStorageQueue1> compressed_queue;
+        CHECK(factory->CreateQueue(&compressed_desc, __uuidof(IDStorageQueue1), compressed_queue.out())
+              == S_OK);
+        Com<IDStorageStatusArray> compressed_status;
+        CHECK(factory->CreateStatusArray(1, nullptr, __uuidof(IDStorageStatusArray), compressed_status.out())
+              == S_OK);
+        constexpr UINT kPlain = kUnequalPagesFullTile + kUnequalPagesLastTile;
+        static unsigned char compressed_dest[kPlain];
+        std::memset(compressed_dest, 0xA5, sizeof(compressed_dest));
+        DSTORAGE_REQUEST compressed = memory_to_memory(kUnequalPages, compressed_dest, sizeof(kUnequalPages));
+        compressed.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+        compressed.UncompressedSize = kPlain;
+        compressed_queue->EnqueueRequest(&compressed);
+        compressed_queue->EnqueueStatus(compressed_status.value, 0);
+        compressed_queue->EnqueueSetEvent(done.handle);
+        compressed_queue->Submit();
+        CHECK(WaitForSingleObject(done.handle, 15000) == WAIT_OBJECT_0);
+        CHECK(compressed_status->GetHResult(0) == S_OK);
+        for (UINT i = 0; i < kUnequalPagesFullTile; ++i) {
+            CHECK(compressed_dest[i] == static_cast<unsigned char>(i % 251));
+        }
+        for (UINT i = 0; i < kUnequalPagesLastTile; ++i) {
+            CHECK(compressed_dest[kUnequalPagesFullTile + i]
+                  == static_cast<unsigned char>(kUnequalPagesSource[i % kUnequalPagesSourcePeriod]));
+        }
+
+        // A compressed request without UncompressedSize is refused, and a
+        // memory destination whose size disagrees with it is refused too.
+        DSTORAGE_REQUEST missing = memory_to_memory(kUnequalPages, compressed_dest, sizeof(kUnequalPages));
+        missing.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+        compressed_queue->EnqueueRequest(&missing);
+        compressed_queue->EnqueueStatus(compressed_status.value, 0);
+        compressed_queue->EnqueueSetEvent(done.handle);
+        compressed_queue->Submit();
+        CHECK(WaitForSingleObject(done.handle, 5000) == WAIT_OBJECT_0);
+        CHECK(compressed_status->GetHResult(0) == E_DSTORAGE_INVALID_DESTINATION_SIZE);
+        compressed_queue->Close();
+    }
+
     // After Close, enqueued commands are dropped and Close is repeatable.
     file->Close();
     CHECK(file->GetFileInformation(&file_info) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
