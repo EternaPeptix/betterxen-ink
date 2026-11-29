@@ -656,6 +656,37 @@ static void test_sw64kb_s_32bpp() {
             check_hr("s64 D x out of tile",
                      d_computer->lpVtbl->GetTexelElementOffsetBytes(d_computer, 0, 0, 128, 0, 0, &offset),
                      E_INVALIDARG);
+
+            /* The six sampled points above are not enough on their own: four
+             * of them have address bits 6 and 7 equal, so the swap that
+             * distinguishes D from S is a no-op there and a shim returning S
+             * verbatim would pass them. Sweep the whole tile and require a
+             * bijection, and require the result to differ from S somewhere. */
+            bool d_bijective = true;
+            bool d_aligned = true;
+            unsigned d_differs_from_s = 0;
+            std::vector<uint8_t> d_seen(65536, 0);
+            for (uint32_t y = 0; y < 128 && d_bijective; ++y) {
+                for (uint32_t x = 0; x < 128 && d_bijective; ++x) {
+                    uint64_t d_offset = 0;
+                    if (d_computer->lpVtbl->GetTexelElementOffsetBytes(d_computer, 0, 0, x, y, 0, &d_offset)
+                        != S_OK) {
+                        d_bijective = false;
+                        break;
+                    }
+                    if (d_offset >= 65536u || d_seen[size_t(d_offset)] != 0) {
+                        d_bijective = false;
+                        break;
+                    }
+                    if (d_offset % 4u != 0) d_aligned = false;
+                    d_seen[size_t(d_offset)] = 1;
+                    if (d_offset != expected_sw64kb_s_32bpp(x, y)) ++d_differs_from_s;
+                }
+            }
+            check(d_bijective, "s64 D is a bijection over the 128x128 tile");
+            check(d_aligned, "s64 D offsets stay 4-byte aligned");
+            check(d_differs_from_s > 0, "s64 D addresses differ from s64 S on the tile");
+
             release_computer(d_computer);
         }
 
