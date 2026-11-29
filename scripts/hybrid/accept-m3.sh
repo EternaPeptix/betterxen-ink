@@ -24,6 +24,17 @@
 set -u
 BOTTLE=${1:?usage: $0 <bottle> [d3dmetal|vkd3d]}
 BACKEND=${2:-d3dmetal}
+case $BACKEND in
+    d3dmetal) ;;
+    vkd3d|*)
+        # vkd3d cannot load the DXIL conversion library, so test_shader_gate's SM 6.6
+        # PSOs fail there. M3 acceptance requires D3DMetal; refuse anything else rather
+        # than write a receipt that cannot evidence the compute suite.
+        echo "FAIL M3 acceptance requires the d3dmetal backend (got '$BACKEND')" >&2
+        echo "     vkd3d cannot load the DXIL conversion library; test_shader_gate needs d3dmetal." >&2
+        exit 1
+        ;;
+esac
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BIN="$ROOT/build-shims/bin"
 [ -d "$BIN" ] || { echo "FAIL no shim set at $BIN; run scripts/build-shims.sh" >&2; exit 1; }
@@ -79,6 +90,29 @@ for name in $FIXTURES; do
              ;;
     esac
 done
+
+# The multi-queue negative control: --omit-compute-wait drops COMPUTE's wait on the
+# COPY upload, so the readback must DIFFER. A matching image means the control failed,
+# i.e. the missing wait changed nothing and the fixture cannot detect a lost wait.
+# Recorded separately from the ordered run, as docs/testing/d3d12-multiqueue.md requires.
+if [ -f "$BIN/d3d12-multiqueue.exe" ]; then
+    "$ROOT/target/release/bx-cli" run --bottle "$BOTTLE" --backend "$BACKEND" \
+        --shims "$BIN" --log "$LOG" --exe "$BIN/d3d12-multiqueue.exe" --omit-compute-wait \
+        >"$OUT/d3d12-multiqueue-missing-wait.out" 2>&1
+    status=$?
+    case $status in
+        0)   ok "d3d12-multiqueue --omit-compute-wait (control: bytes differed)"
+             ;;
+        77)  skip "d3d12-multiqueue --omit-compute-wait (77)"
+             ;;
+        2)   skip "d3d12-multiqueue --omit-compute-wait (2: no D3D12 device)"
+             ;;
+        *)   bad "d3d12-multiqueue --omit-compute-wait (exit $status)"
+             ;;
+    esac
+else
+    bad "d3d12-multiqueue.exe missing; no negative control"
+fi
 
 # The native structural fixture: a lowering that does nothing cannot pass it.
 if (cd "$ROOT" && cargo test --locked -p test-dxil-normalize) >"$OUT/test_dxil_normalize.out" 2>&1; then

@@ -605,7 +605,12 @@ int main() {
           static_cast<void*>(pso));
     if (pso) pso->Release();
     hr = create_compute(device, root_table, g_atomic64_image_cs, sizeof(g_atomic64_image_cs), &pso);
-    std::printf("atomic64 typed PSO hr=0x%08lx\n", ul(hr));
+    // 64-bit atomics are still warn-only: the gate logs shader_d3dmetal_gap and passes the
+    // stage with S_OK. Assert creation rather than only printing it, so a regression to
+    // E_NOTIMPL or E_FAIL cannot pass on the log records alone.
+    check(SUCCEEDED(hr) && pso != nullptr,
+          "atomic64 typed PSO must be created (warn-only): hr=0x%08lx pso=%p", ul(hr),
+          static_cast<void*>(pso));
     if (pso) pso->Release();
 
     // 4. Without the bridge (a separate process from a directory without it).
