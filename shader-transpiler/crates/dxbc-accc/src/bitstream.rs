@@ -527,6 +527,20 @@ impl Bitstream {
     /// `ops=[Add, UMax]`). Only `UNABBREV_RECORD` VBR6 operands are
     /// rewritten; an abbreviated operand that must change returns
     /// [`BitstreamError::NotRewritable`].
+    ///
+    /// ## Scope limit, not yet exercised
+    ///
+    /// The rewrite covers function-body references in `INST_CALL` and
+    /// `INST_ATOMICRMW`, the two record kinds [`crate::dxil_bitcode`] resolves
+    /// as relative value IDs. In well-formed LLVM IR an original module
+    /// function (a value below the insertion point) can also appear as an
+    /// ordinary operand of another instruction — a function pointer passed to
+    /// `INST_BINOP`, or stored by `INST_STORE`. Such an operand would keep a
+    /// stale `raw` and silently name the wrong value. Neither this crate's
+    /// reader nor `llvm-bcanalyzer` would notice: the reader does not resolve
+    /// non-call operands, and `llvm-bcanalyzer` checks container validity
+    /// only. The fixture has no such operand, so the measured result stands,
+    /// but this is **not** a general-purpose module rewriter.
     pub fn declare_function(
         &mut self,
         name: &str,
