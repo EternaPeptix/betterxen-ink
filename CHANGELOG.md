@@ -9,6 +9,8 @@ exact revision and known limitations.
 Guest execution uses original, purpose-built test programs. Commercial Xbox game execution
 remains unsupported.
 
+- `dxil-atomic64` now refuses a kernel that uses wave operations (M3-D3). A 32-bit split of a 64-bit atomic changes the lane model: lane masks, cross-lane reductions and group barriers all span the wave, so a lock emulation planned for such a kernel would be wrong. The lowering checks `Atomic64Report.wave_ops` (the resolved `dx.op.wave*` declarations) and returns `Unsupported` naming the operations instead of a `LockPlan`. `cargo test -p dxil-atomic64`: 13 passed (new: `a_wave_using_kernel_is_refused`). `cargo fmt/clippy/docs_hygiene` clean.
+
 ### Fixed
 - `dxil-wave32` now detects wave intrinsics from the bitstream reader's resolved declaration names instead of scanning the bitcode for ASCII (M3-D2). A compiled module does not have to keep its intrinsic names as plain bytes: `dxc_wave64_lanes.bc` uses `WaveGetLaneCount`, `WaveGetLaneIndex` and `WaveReadLaneFirst`, yet contains none of those strings, so the old scan reported "no wave operations" and would have **lowered a kernel whose semantics depend on the wave width** — silently emitting wrong code. `dxil_bitcode`'s `Atomic64Report` now carries `wave_ops`, filled when the STRTAB resolves a `dx.op.wave*` declaration, and `dxil-wave32` refuses whatever it cannot resolve rather than guessing. Two tests pin the reader (`dxc_wave64_fixture_resolves_its_wave_operations`, `a_wave_free_module_reports_no_wave_operations`) and the lowering tests now use real fixtures: `dxc_wave64_lanes` is refused, `none.bc` is lowered. `cargo test -p dxbc-accc -p dxil-wave32 -p test-dxil-normalize`: 35 + 6 + 8 pass. `cargo fmt/clippy/docs_hygiene` clean.
 

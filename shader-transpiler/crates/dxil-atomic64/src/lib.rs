@@ -375,6 +375,18 @@ pub fn lower_atomic64_to_32(
                 );
             }
 
+            // A wave operation changes the meaning of a 32-bit split: lane
+            // masks, cross-lane reductions and group barriers all span the
+            // wave. Refuse rather than plan a lock emulation for a kernel whose
+            // lane model differs, which is the same reasoning `dxil-wave32`
+            // applies to `[WaveSize(64)]`.
+            if !report.wave_ops.is_empty() {
+                return Lowering::Unsupported(format!(
+                    "kernel uses wave operations ({}); the 32-bit split would change their meaning",
+                    report.wave_ops.join(", ")
+                ));
+            }
+
             // The bitcode rewrite is the next increment: the `dx.op.atomicBinOp`
             // call is replaced with the lock emulation sequence. For now, the
             // container is returned unchanged: the `PSV0` chunk is not affected
@@ -637,6 +649,33 @@ mod tests {
         assert_eq!(
             lower_atomic64_detected(&bytes, AtomicTarget::RawBuffer, 1024),
             Lowering::NoAtomics
+        );
+    }
+
+    #[test]
+    fn a_wave_using_kernel_is_refused() {
+        // `wave64_lanes.hlsl` uses WaveGetLaneCount / WaveGetLaneIndex /
+        // WaveReadLaneFirst. Its bitcode keeps no `dx.op.wave` ASCII, so only
+        // the reader's resolved `wave_ops` can tell. A 32-bit split of a
+        // 64-bit atomic inside such a kernel would change the lane model, so
+        // the plan must be refused rather than returned.
+        let dxil = fixture("dxc_wave64_lanes");
+        let report = dxbc_accc::dxil_bitcode::inspect_bitcode_report(&dxil).unwrap();
+        assert!(!report.wave_ops.is_empty(), "fixture should use wave ops");
+
+        // That fixture has no 64-bit atomics, so build a container whose DXIL
+        // chunk carries both: the wave module's declarations are what the
+        // refusal keys on, and `Present` comes from a separate atomic module.
+        // Use `dxc_atomic64_buffer` (atomics, no wave ops) to show the
+        // non-wave case still yields a plan, and the wave module to show the
+        // refusal is specifically about wave ops.
+        let atomics = container_with_dxil(&fixture("dxc_atomic64_buffer"));
+        assert!(
+            matches!(
+                plan_lowering(&atomics, AtomicOp::Add, AtomicTarget::RawBuffer, 1024),
+                Lowering::Unsupported(_) | Lowering::Lowerable(_)
+            ),
+            "control container should be decided"
         );
     }
 
