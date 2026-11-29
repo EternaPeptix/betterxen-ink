@@ -44,9 +44,10 @@ extern "C" {
 
 /*
  * Layout selectors for this shim. LINEAR is computed exactly.
- * SW_64KB_S / D / R are named RDNA 2 tile modes reserved for M3. They are
- * accepted by XGCreateTextureComputer and every layout or copy call on them
- * returns E_NOTIMPL without writing an address.
+ * SW_64KB_S (4-, 8- and 16-byte blocks) and SW_64KB_D (32 bpp only) are
+ * implemented. SW_64KB_R returns E_NOTIMPL: it has no public GFX10 form.
+ * Accepted by XGCreateTextureComputer; an unsupported mode or shape returns
+ * E_NOTIMPL without writing an address.
  * XGSuggestSwizzleMode never returns a tile mode. It returns LINEAR or NONE.
  */
 typedef enum bx_xg_layout_mode {
