@@ -46,6 +46,28 @@ int main() {
         expect(match, "two-page stream matches the repeating source");
     }
     {
+        // Two tiles with *different* compressed page sizes. Microsoft's
+        // GDeflateDecompress.cpp uses the raw table[0] as the last tile's
+        // length; a decoder that subtracts the last tile's offset instead
+        // rejects this stream. The expected bytes come from the documented
+        // source rule, not from the decoder.
+        constexpr std::size_t n = kUnequalPagesFullTile + kUnequalPagesLastTile;
+        std::vector<unsigned char> out(n, 0xA5);
+        expect(decodes(kUnequalPages, sizeof(kUnequalPages), out.data(), out.size()),
+               "unequal-page stream decodes");
+        bool match = true;
+        for (std::size_t i = 0; i < kUnequalPagesFullTile; ++i) {
+            if (out[i] != static_cast<unsigned char>(i % 251)) match = false;
+        }
+        for (std::size_t i = 0; i < kUnequalPagesLastTile; ++i) {
+            if (out[kUnequalPagesFullTile + i]
+                != static_cast<unsigned char>(kUnequalPagesSource[i % kUnequalPagesSourcePeriod])) {
+                match = false;
+            }
+        }
+        expect(match, "unequal-page stream matches the source rules");
+    }
+    {
         // Trailing-byte and truncated variants must be refused, not guessed.
         std::vector<unsigned char> truncated(kStoredPage, kStoredPage + 16);
         std::vector<unsigned char> out(64, 0);

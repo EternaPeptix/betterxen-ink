@@ -294,6 +294,42 @@ int check_gdeflate(Factory* factory) {
     }
     CHECK(bytes_match(two_out.data(), two_expect.data(), kTwoBytes, "gdeflate-two-page"));
 
+    // Two tiles whose compressed pages differ in size. A decoder that derives
+    // the last tile's length by subtracting its offset (rather than using the
+    // raw tilePtrs[0]) rejects this stream, so the case is discriminating.
+    constexpr unsigned kUnequalBytes = kUnequalPagesFullTile + kUnequalPagesLastTile;
+    {
+        std::array<unsigned char, kUnequalBytes> unequal_out{};
+        std::memset(unequal_out.data(), 0xA5, unequal_out.size());
+        Com<Status> unequal_status;
+        CHECK(factory->CreateStatusArray(1, status_iid, unequal_status.out()) == S_OK);
+        Com<Queue> unequal_queue;
+        CHECK(factory->CreateQueue(4, queue_iid, unequal_queue.out()) == S_OK);
+        Event unequal_event;
+        CHECK(unequal_event.handle);
+        Request unequal{nullptr, 0, kUnequalPages, unequal_out.data(), sizeof(kUnequalPages),
+                        compression_gdeflate};
+        unequal.uncompressed_size = kUnequalBytes;
+        CHECK(unequal_queue->EnqueueRequest(&unequal) == S_OK);
+        CHECK(unequal_queue->EnqueueStatus(unequal_status.value, 0) == S_OK);
+        CHECK(unequal_queue->EnqueueSetEvent(unequal_event.handle) == S_OK);
+        CHECK(unequal_queue->Submit() == S_OK);
+        CHECK(WaitForSingleObject(unequal_event.handle, 15000) == WAIT_OBJECT_0);
+        CHECK(unequal_status->GetResult(0) == S_OK);
+
+        std::array<unsigned char, kUnequalBytes> unequal_expect{};
+        for (unsigned i = 0; i < kUnequalPagesFullTile; ++i) {
+            unequal_expect[i] = static_cast<unsigned char>(i % 251);
+        }
+        for (unsigned i = 0; i < kUnequalPagesLastTile; ++i) {
+            unequal_expect[kUnequalPagesFullTile + i] =
+                static_cast<unsigned char>(kUnequalPagesSource[i % kUnequalPagesSourcePeriod]);
+        }
+        CHECK(bytes_match(unequal_out.data(), unequal_expect.data(), kUnequalBytes,
+                          "gdeflate-unequal-pages"));
+        CHECK(unequal_queue->Close() == S_OK);
+    }
+
     ErrorRecord error{};
     CHECK(queue->RetrieveErrorRecord(&error) == S_OK && error.failure_count == 0);
     CHECK(queue->Close() == S_OK);

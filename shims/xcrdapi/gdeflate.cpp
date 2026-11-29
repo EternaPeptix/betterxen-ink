@@ -71,9 +71,17 @@ bool decompress(const unsigned char* input, std::size_t input_size,
     const std::size_t last_size = last_tile_size ? last_tile_size : kTileSize;
     if (full_tiles_size + last_size != expected_output_size) return false;
 
-    // The offset table follows the header. GDeflateCompress.cpp writes
-    // tilePtrs[0] = compressed size of the last tile and every later entry
-    // = that tile's page offset from the start of the page data.
+    // The offset table follows the header. Microsoft's GDeflateCompress.cpp
+    // writes tilePtrs[i] = the cumulative page offset of tile i, then
+    // overwrites tilePtrs[0] with the **compressed size of the last tile**.
+    // Microsoft's GDeflateDecompress.cpp therefore computes, per tile:
+    //     tileOffset = tileIndex > 0 ? tileOffsets[tileIndex] : 0;
+    //     nbytes     = tileIndex < numItems - 1
+    //                      ? tileOffsets[tileIndex + 1] - tileOffset
+    //                      : tileOffsets[0];
+    // The last tile's length is the raw table[0] value, **not** table[0]
+    // minus the last tile's offset. Subtracting the offset goes negative for
+    // any stream whose pages differ in size, which is the common case.
     const std::size_t table_size = num_tiles * sizeof(std::uint32_t);
     if (input_size < kHeaderSize + table_size) return false;
     const unsigned char* table = input + kHeaderSize;
@@ -85,10 +93,12 @@ bool decompress(const unsigned char* input, std::size_t input_size,
     if (!pages.allocate(num_tiles)) return false;
     for (std::uint32_t i = 0; i < num_tiles; ++i) {
         const std::uint32_t offset = i ? read_le32(table + i * 4) : 0;
-        const std::uint32_t end = i + 1 < num_tiles ? read_le32(table + (i + 1) * 4) : last_tile_bytes;
-        if (offset > end || end > data_size) return false;
+        const std::uint32_t nbytes = i + 1 < num_tiles
+            ? read_le32(table + (i + 1) * 4) - offset
+            : last_tile_bytes;
+        if (offset > data_size || nbytes > data_size - offset) return false;
         pages.in[i].data = data + offset;
-        pages.in[i].nbytes = end - offset;
+        pages.in[i].nbytes = nbytes;
 
         pages.out[i].data = output + static_cast<std::size_t>(i) * kTileSize;
         pages.out[i].nbytes = i + 1 < num_tiles ? kTileSize : last_size;
@@ -96,9 +106,11 @@ bool decompress(const unsigned char* input, std::size_t input_size,
 
     Decompressor decompressor;
     if (!decompressor) return false;
-    // decompress_ex bounds every page by its own output slice ({data, nbytes})
-    // and requires each to fill that slice exactly, so a page that decodes
-    // short or long fails instead of silently succeeding.
+    // decompress_ex bounds every page by its own output slice ({data, nbytes}).
+    // Note: libdeflate does **not** require a page to fill its slice exactly —
+    // a page that decodes short is accepted, and it does not bound reads by
+    // the declared input page length. The header/offset validation above is
+    // therefore the only guard against a malformed stream.
     return libdeflate_gdeflate_decompress_ex(decompressor.value, pages.in.get(), pages.out.get(), num_tiles)
         == LIBDEFLATE_SUCCESS;
 }
