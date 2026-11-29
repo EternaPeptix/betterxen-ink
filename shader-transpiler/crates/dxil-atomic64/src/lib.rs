@@ -237,6 +237,30 @@ struct Chunk<'a> {
     payload: &'a [u8],
 }
 
+/// Resolve the naked LLVM bitcode inside a `DXIL` chunk payload.
+///
+/// A shipped container's `DXIL` chunk holds a `DxilProgramHeader`, not bare
+/// bitcode: `[0..4]` program version, `[4..8]` program size in dwords,
+/// `[8..12]` the `DXIL` magic, `[16..20]` `BitcodeOffset` (relative to the
+/// magic at payload byte 8) and `[20..24]` `BitcodeSize`. Passing the whole
+/// payload to the bitstream reader would fail with `BadMagic`. A payload that
+/// already begins with the `BC` magic is accepted as-is, which is what the
+/// unit fixtures use.
+fn naked_bitcode(payload: &[u8]) -> Option<&[u8]> {
+    const BC_MAGIC: &[u8; 4] = b"BC\xc0\xde";
+    if payload.len() >= 4 && &payload[0..4] == BC_MAGIC {
+        return Some(payload);
+    }
+    if payload.len() < 24 || &payload[8..12] != b"DXIL" {
+        return None;
+    }
+    let offset = read_u32(payload, 16)? as usize;
+    let size = read_u32(payload, 20)? as usize;
+    let start = 8usize.checked_add(offset)?;
+    let end = start.checked_add(size)?;
+    payload.get(start..end)
+}
+
 /// Walk the `DXBC` chunk table.
 ///
 /// The container is `DXBC` magic, a 16-byte hash, a version, the container
@@ -354,9 +378,11 @@ pub fn lower_atomic64_to_32(
         return Lowering::Unknown;
     };
 
-    let report = match dxbc_accc::dxil_bitcode::inspect_bitcode_report(dxil.payload) {
-        Ok(r) => r,
-        Err(_) => return Lowering::Unknown,
+    let report = match naked_bitcode(dxil.payload)
+        .and_then(|bc| dxbc_accc::dxil_bitcode::inspect_bitcode_report(bc).ok())
+    {
+        Some(r) => r,
+        None => return Lowering::Unknown,
     };
 
     match report.support {
@@ -432,9 +458,11 @@ pub fn lower_atomic64_detected(bytes: &[u8], target: AtomicTarget, cap: u32) -> 
     let Some(dxil) = find_chunk(&chunks, DXIL_FOURCC) else {
         return Lowering::Unknown;
     };
-    let report = match dxbc_accc::dxil_bitcode::inspect_bitcode_report(dxil.payload) {
-        Ok(r) => r,
-        Err(_) => return Lowering::Unknown,
+    let report = match naked_bitcode(dxil.payload)
+        .and_then(|bc| dxbc_accc::dxil_bitcode::inspect_bitcode_report(bc).ok())
+    {
+        Some(r) => r,
+        None => return Lowering::Unknown,
     };
 
     match report.support {

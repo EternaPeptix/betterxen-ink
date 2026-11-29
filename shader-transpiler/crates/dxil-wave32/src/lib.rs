@@ -105,6 +105,30 @@ struct Chunk<'a> {
     header_offset: usize,
 }
 
+/// Resolve the naked LLVM bitcode inside a `DXIL` chunk payload.
+///
+/// A shipped container's `DXIL` chunk holds a `DxilProgramHeader`, not bare
+/// bitcode: `[0..4]` program version, `[4..8]` program size in dwords,
+/// `[8..12]` the `DXIL` magic, `[16..20]` `BitcodeOffset` (relative to the
+/// magic at payload byte 8) and `[20..24]` `BitcodeSize`. Passing the whole
+/// payload to the bitstream reader would fail with `BadMagic`. A payload that
+/// already begins with the `BC` magic is accepted as-is, which is what the
+/// unit fixtures use.
+fn naked_bitcode(payload: &[u8]) -> Option<&[u8]> {
+    const BC_MAGIC: &[u8; 4] = b"BC\xc0\xde";
+    if payload.len() >= 4 && &payload[0..4] == BC_MAGIC {
+        return Some(payload);
+    }
+    if payload.len() < 24 || &payload[8..12] != b"DXIL" {
+        return None;
+    }
+    let offset = read_u32(payload, 16)? as usize;
+    let size = read_u32(payload, 20)? as usize;
+    let start = 8usize.checked_add(offset)?;
+    let end = start.checked_add(size)?;
+    payload.get(start..end)
+}
+
 /// Walk the DXBC chunk table.
 ///
 /// The container starts with `DXBC` magic, a 16-byte hash, a 4-byte
@@ -166,14 +190,16 @@ fn find_wave_operations(bitcode: &[u8]) -> Vec<String> {
     // This is the structurally safe direction: anything the reader cannot
     // resolve is treated as a wave operation, so an uncertain module is
     // refused rather than silently lowered.
-    match dxbc_accc::dxil_bitcode::inspect_bitcode_report(bitcode) {
-        Ok(report) => {
+    match naked_bitcode(bitcode)
+        .and_then(|bc| dxbc_accc::dxil_bitcode::inspect_bitcode_report(bc).ok())
+    {
+        Some(report) => {
             let mut ops = report.wave_ops;
             ops.sort();
             ops.dedup();
             ops
         }
-        Err(_) => vec!["unresolved bitcode".to_string()],
+        None => vec!["unresolved bitcode".to_string()],
     }
 }
 
