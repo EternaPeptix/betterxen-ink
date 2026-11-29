@@ -129,6 +129,28 @@ bool file_contains(const char* path, const char* needle) {
 
 } // namespace
 
+/* "tile %04d ok;" for i % 97, i = 0..399 (5200 bytes), zlib-compressed at level 9 by CPython's
+ * zlib module; a dynamic-Huffman deflate block. */
+constexpr size_t kZlibPlainSize = 5200;
+const uint8_t kZlibStream[] = {
+    0x78, 0xda, 0xed, 0xd4, 0x2b, 0x4e, 0x05, 0x40, 0x10, 0x44, 0xd1, 0xad, 0xbc, 0x25, 0xd0, 0xf3,
+    0xe9, 0x9e, 0x09, 0xeb, 0x41, 0x10, 0x48, 0x30, 0x6f, 0xff, 0x01, 0x81, 0x38, 0x68, 0x6c, 0x97,
+    0x2b, 0x77, 0xd4, 0x7d, 0xbe, 0x7f, 0xbe, 0x3d, 0x5e, 0x7e, 0xf6, 0xf8, 0xfa, 0x78, 0x7d, 0xfe,
+    0x9e, 0xf0, 0x0c, 0xcf, 0xf4, 0x2c, 0xcf, 0xf6, 0xa4, 0xa7, 0x3c, 0xc7, 0x73, 0x39, 0xa1, 0x20,
+    0x14, 0x84, 0x82, 0x50, 0x10, 0x0a, 0x42, 0x41, 0x28, 0x08, 0x05, 0xa1, 0x20, 0x14, 0x0c, 0x05,
+    0x43, 0xc1, 0x50, 0x30, 0x14, 0x0c, 0x05, 0x43, 0xc1, 0x50, 0x30, 0x14, 0x0c, 0x05, 0x43, 0xc1,
+    0x54, 0x30, 0x15, 0x4c, 0x05, 0x53, 0xc1, 0x54, 0x30, 0x15, 0x4c, 0x05, 0x53, 0xc1, 0x54, 0x30,
+    0x15, 0x2c, 0x05, 0x4b, 0xc1, 0x52, 0xb0, 0x14, 0x2c, 0x05, 0x4b, 0xc1, 0x52, 0xb0, 0x14, 0x2c,
+    0x05, 0x4b, 0xc1, 0x56, 0xb0, 0x15, 0x6c, 0x05, 0x5b, 0xc1, 0x56, 0xb0, 0x15, 0x6c, 0x05, 0x5b,
+    0xc1, 0x56, 0xb0, 0x15, 0xa4, 0x82, 0x54, 0x90, 0x0a, 0x52, 0x41, 0x2a, 0x48, 0x05, 0xa9, 0x20,
+    0x15, 0xa4, 0x82, 0x54, 0x50, 0x0a, 0x4a, 0x41, 0x29, 0x28, 0x05, 0xa5, 0xa0, 0x14, 0x94, 0x82,
+    0x52, 0x50, 0x0a, 0x4a, 0xc1, 0x51, 0x70, 0x14, 0x1c, 0x05, 0x47, 0xc1, 0x51, 0x70, 0x14, 0x1c,
+    0x05, 0x47, 0xc1, 0x51, 0x70, 0x14, 0x5c, 0x05, 0x57, 0xc1, 0x55, 0x70, 0x15, 0x5c, 0x05, 0x57,
+    0xc1, 0xfd, 0x53, 0xa4, 0x8e, 0x5d, 0xc7, 0xae, 0x63, 0xd7, 0xb1, 0xeb, 0xd8, 0x75, 0xec, 0x3a,
+    0x76, 0x1d, 0xbb, 0x8e, 0x5d, 0xc7, 0xae, 0x63, 0xd7, 0xb1, 0xeb, 0xd8, 0x75, 0xec, 0x3a, 0x76,
+    0xff, 0x8a, 0xdd, 0x37, 0x11, 0xdb, 0xee, 0x70,
+};
+
 int main() {
     /* BX_LOG_FILE must name the log before launch (bx-cli run --log): the log checks
      * below are the only evidence for the BX_VTABLE_STUB_LOG records. */
@@ -233,15 +255,70 @@ int main() {
               static_cast<unsigned long>(status->GetHResult(0)));
         check(std::memcmp(dest, payload + 64, sizeof(dest)) == 0, "file read bytes must match payload[64..192]");
 
-        /* Compressed request must fail with E_NOTIMPL and log stub. */
-        XboxRequest comp_req = req;
-        comp_req.options = 1;
-        file_q->EnqueueRequest(&comp_req);
+        /* DSTORAGE_REQUEST_OPTIONS.BcpackMode (bits 1-4) has no decoder: E_NOTIMPL and a stub log. */
+        XboxRequest bcpack_req = req;
+        bcpack_req.options = 1ull << 1;
+        file_q->EnqueueRequest(&bcpack_req);
         file_q->EnqueueStatus(status, 1);
         file_q->Submit();
-        check(wait_complete(status, 1), "compressed request status must complete");
-        check(status->GetHResult(1) == E_NOTIMPL, "compressed request must report E_NOTIMPL (hr=0x%08lx)",
+        check(wait_complete(status, 1), "BCPack request status must complete");
+        check(status->GetHResult(1) == E_NOTIMPL, "BCPack request must report E_NOTIMPL (hr=0x%08lx)",
               static_cast<unsigned long>(status->GetHResult(1)));
+
+        /* A zlib request must be smaller than its output (GDK DirectStorage compression rules). */
+        XboxRequest same_size = req;
+        same_size.options = 1;
+        file_q->EnqueueRequest(&same_size);
+        file_q->EnqueueStatus(status, 1);
+        file_q->Submit();
+        check(wait_complete(status, 1), "same-size zlib request status must complete");
+        check(status->GetHResult(1) == E_DSTORAGE_INVALID_DESTINATION_SIZE,
+              "a zlib request whose source is not smaller than its destination must be rejected (hr=0x%08lx)",
+              static_cast<unsigned long>(status->GetHResult(1)));
+
+        /* A zlib request whose source is a file, at a non-zero offset (how titles stream packed
+         * data): the stream is read from the file and inflated into the destination. */
+        WCHAR zlib_file[MAX_PATH] = {};
+        check(GetTempFileNameW(temp_dir, L"bxz", 0, zlib_file) != 0, "GetTempFileNameW (zlib) must succeed");
+        HANDLE zraw = CreateFileW(zlib_file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(zraw != INVALID_HANDLE_VALUE, "CreateFileW for the zlib payload must succeed");
+        if (zraw != INVALID_HANDLE_VALUE) {
+            uint8_t prefix[100];
+            std::memset(prefix, 0xCC, sizeof(prefix));
+            DWORD written = 0;
+            check(WriteFile(zraw, prefix, sizeof(prefix), &written, nullptr) && written == sizeof(prefix) &&
+                      WriteFile(zraw, kZlibStream, sizeof(kZlibStream), &written, nullptr) &&
+                      written == sizeof(kZlibStream),
+                  "WriteFile must write the zlib payload");
+            CloseHandle(zraw);
+        }
+        IXboxDStorageFile* zfile = nullptr;
+        hr = factory->OpenFile(zlib_file, kXboxFileIid, reinterpret_cast<void**>(&zfile));
+        check(hr == S_OK && zfile, "OpenFile(zlib payload) must succeed (hr=0x%08lx)", static_cast<unsigned long>(hr));
+        if (zfile) {
+            static char expected_text[kZlibPlainSize + 1];
+            for (int i = 0, at = 0; i < 400; ++i) {
+                at += std::snprintf(expected_text + at, sizeof(expected_text) - at, "tile %04d ok;", i % 97);
+            }
+            static uint8_t file_inflated[kZlibPlainSize];
+            XboxRequest fz{};
+            fz.options = 1;   // ZlibDecompress, file source
+            fz.destination = file_inflated;
+            fz.destination_size = kZlibPlainSize;
+            fz.source_ptr = zfile;
+            fz.file_offset = 100;
+            fz.source_size = sizeof(kZlibStream);
+            file_q->EnqueueRequest(&fz);
+            file_q->EnqueueStatus(status, 1);
+            file_q->Submit();
+            check(wait_complete(status, 1) && status->GetHResult(1) == S_OK,
+                  "file-source zlib request must succeed (hr=0x%08lx)", static_cast<unsigned long>(status->GetHResult(1)));
+            check(std::memcmp(file_inflated, expected_text, kZlibPlainSize) == 0,
+                  "file-source zlib request must inflate to the expected text");
+            zfile->Close();
+            zfile->Release();
+        }
+        DeleteFileW(zlib_file);
 
         /* The Xbox output layout is unverified. A PC-sized test buffer
          * detects any accidental writes while keeping the test memory safe. */
@@ -283,6 +360,79 @@ int main() {
         check(status->GetHResult(0) == S_OK, "memory copy status must be S_OK (hr=0x%08lx)",
               static_cast<unsigned long>(status->GetHResult(0)));
         check(std::memcmp(dest, payload + 32, sizeof(dest)) == 0, "memory copy bytes must match payload[32..96]");
+
+        /* ZlibDecompress (bit 0): an RFC 1950 stream produced by an independent zlib encoder,
+         * checked against plain text this test builds itself. */
+        static char expected[kZlibPlainSize + 1];
+        for (int i = 0, at = 0; i < 400; ++i) at += std::snprintf(expected + at, sizeof(expected) - at, "tile %04d ok;", i % 97);
+        static uint8_t inflated[kZlibPlainSize];
+        XboxRequest zreq{};
+        zreq.options = 0x400000ull | 1ull;
+        zreq.destination = inflated;
+        zreq.destination_size = kZlibPlainSize;
+        zreq.source_ptr = const_cast<uint8_t*>(kZlibStream);
+        zreq.source_size = sizeof(kZlibStream);
+        mem_q->EnqueueRequest(&zreq);
+        mem_q->EnqueueStatus(status, 1);
+        mem_q->Submit();
+        check(wait_complete(status, 1) && status->GetHResult(1) == S_OK, "zlib request must succeed (hr=0x%08lx)",
+              static_cast<unsigned long>(status->GetHResult(1)));
+        check(std::memcmp(inflated, expected, kZlibPlainSize) == 0, "zlib request must inflate to the expected text");
+
+        /* DSTORAGE_QUEUE_OPTIONS.AutoSubmitDisabled (flags bit 0, authorized GDK documentation):
+         * enqueued work waits for Submit. Without it the queue submits by itself once half full
+         * (public DirectStorage behaviour). Observed through the destination bytes. */
+        auto copied = [&](const uint8_t* dst, DWORD wait_ms) {
+            for (DWORD waited = 0;; waited += 10) {
+                if (std::memcmp(dst, payload + 32, 16) == 0) return true;
+                if (waited >= wait_ms) return false;
+                Sleep(10);
+            }
+        };
+        for (const UINT64 flags : {UINT64{1}, UINT64{0}}) {
+            XboxQueueDesc qd{};
+            qd.source_type = 1;
+            qd.capacity = 4;
+            qd.priority = 1;
+            qd.name = flags ? "xbox_held_queue" : "xbox_auto_queue";
+            qd.flags = flags;
+            IXboxDStorageQueue* q = nullptr;
+            check(factory->CreateQueueX(&qd, kXboxQueueIid, reinterpret_cast<void**>(&q)) == S_OK && q,
+                  "CreateQueueX(capacity 4, flags %llu) must succeed", static_cast<unsigned long long>(flags));
+            if (!q) continue;
+            static uint8_t held_dst[2][16];
+            std::memset(held_dst, 0, sizeof(held_dst));
+            for (auto& dst : held_dst) {
+                XboxRequest r{};
+                r.options = 0x400000ull;
+                r.destination = dst;
+                r.destination_size = sizeof(dst);
+                r.source_ptr = payload + 32;
+                r.source_size = sizeof(dst);
+                q->EnqueueRequest(&r);
+            }
+            if (flags) {
+                check(!copied(held_dst[1], 300), "AutoSubmitDisabled: two of four slots filled must not run before Submit");
+                q->Submit();
+            }
+            check(copied(held_dst[0], 5000) && copied(held_dst[1], 5000),
+                  flags ? "AutoSubmitDisabled: requests must run after Submit"
+                        : "without AutoSubmitDisabled a half-full queue must submit by itself");
+            q->Close();
+            q->Release();
+        }
+
+        /* A corrupted stream fails with the DirectStorage decompression error, not silently. */
+        static uint8_t corrupted[sizeof(kZlibStream)];
+        std::memcpy(corrupted, kZlibStream, sizeof(corrupted));
+        corrupted[sizeof(corrupted) - 1] ^= 0xFF;   // the Adler-32 trailer
+        zreq.source_ptr = corrupted;
+        mem_q->EnqueueRequest(&zreq);
+        mem_q->EnqueueStatus(status, 1);
+        mem_q->Submit();
+        check(wait_complete(status, 1) && status->GetHResult(1) == E_DSTORAGE_DECOMPRESSION_ERROR,
+              "a corrupted zlib stream must report E_DSTORAGE_DECOMPRESSION_ERROR (hr=0x%08lx)",
+              static_cast<unsigned long>(status->GetHResult(1)));
 
         /* A rejected null fence still signals the queue's error event. */
         mem_q->EnqueueSignal(nullptr, 1);
@@ -425,8 +575,9 @@ int main() {
               "log must record that Xbox SetStagingBufferSize has no effect");
         check(file_contains(log_path, "dstorage_queue_closed"),
               "log must record the request enqueued after Close as dropped");
-        check(file_contains(log_path, "IDStorageQueueX[3]::EnqueueRequest_compressed"),
-              "log must record compressed request stub");
+        check(file_contains(log_path, "IDStorageQueueX[3]::EnqueueRequest_bcpack"),
+              "log must record the BCPack request stub");
+        check(file_contains(log_path, "dstorage_zlib_failed"), "log must record the corrupted zlib stream");
         check(file_contains(log_path, "IDStorageQueueX[10]::RetrieveErrorRecord"),
               "log must record the unimplemented Xbox error-record output");
         const auto check_rejection = [&](const char* method, HRESULT hr) {
