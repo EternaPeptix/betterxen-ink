@@ -880,7 +880,8 @@ int main(int argc, char** argv) {
         dsp_closed = deact_hr == S_OK && XDspDisconnect(dsp) == S_OK;
     }
     bool apu_closed = apu_conn ? XApuDisconnect(apu_conn) == S_OK : true;
-    release_com(acp_hal);
+    /* IAcpHal is not COM: Release is its sixth slot and returns nothing. */
+    if (acp_hal) reinterpret_cast<void(WINAPI*)(void*)>((*static_cast<void* const* const*>(acp_hal))[5])(acp_hal);
     release_com(dstorage_factory);
     if (psm_constrained_reg) UnregisterAppConstrainedChangeNotification(psm_constrained_reg);
     if (psm_state_reg) UnregisterAppStateChangeNotification(psm_state_reg);

@@ -1,29 +1,52 @@
 #include <windows.h>
 #include <unknwn.h>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <new>
 
 #include "bx_log.h"
 
 namespace {
-class AcpHal final : public IUnknown {
-    LONG refs = 1;
+// IAcpHal (authorized GDK documentation; slot order derived from it): not a COM interface. Its
+// six methods are Connect(numCommands, numMessages), Disconnect(), SubmitCommand(command,
+// commandId, audioFrame, data, notification), PopMessage(ACP_MESSAGE*), GetNumMessages() and
+// Release(). BetterXen has no audio control processor: commands are accepted and logged once,
+// and no message ever arrives.
+class AcpHal {
+    UINT32 commands_ = 0, messages_ = 0;
+    bool connected_ = false;
 public:
-    HRESULT WINAPI QueryInterface(REFIID iid, void** out) override {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (iid != IID_IUnknown) return E_NOINTERFACE;
-        AddRef();
-        *out = this;
+    virtual HRESULT WINAPI Connect(UINT32 num_commands, UINT32 num_messages) {
+        if (connected_) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+        commands_ = num_commands;
+        messages_ = num_messages;
+        connected_ = true;
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "commands=%u messages=%u (no ACP processing)", num_commands, num_messages);
+        bx_log_emit(BX_LOG_INFO, "acphal", "connect", detail);
         return S_OK;
     }
-    ULONG WINAPI AddRef() override { return InterlockedIncrement(&refs); }
-    ULONG WINAPI Release() override {
-        ULONG left = InterlockedDecrement(&refs);
-        if (!left) delete this;
-        return left;
+    virtual HRESULT WINAPI Disconnect() {
+        connected_ = false;
+        return S_OK;
     }
+    virtual HRESULT WINAPI SubmitCommand(UINT32 command, UINT64, UINT32, const void*, UINT32) {
+        if (!connected_) return E_UNEXPECTED;
+        static LONG logged = 0;
+        if (InterlockedIncrement(&logged) == 1) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "first command type %u accepted; ACP commands are not processed", command);
+            bx_log_emit(BX_LOG_WARN, "acphal", "submit_command", detail);
+        }
+        return S_OK;
+    }
+    virtual bool WINAPI PopMessage(void*) { return false; }
+    virtual UINT32 WINAPI GetNumMessages() { return 0; }
+    virtual void WINAPI Release() { delete this; }
+    virtual ~AcpHal() = default;
 };
 
 // Sorted synthetic address ranges. Zero is reserved for failed lookups.
@@ -47,19 +70,77 @@ HRESULT WINAPI AcpHalCreate(void** out) {
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
-// NDA constraint: the public Microsoft Learn page for AcpHal is gated behind
-// an Xbox developer NDA, so the true signatures and context layout are unknown
-// from public sources. BetterXen therefore returns E_NOTIMPL (not the console's
-// behaviour) and keeps the stub log so bx-cli trace still surfaces the call.
-HRESULT WINAPI AcpHalAllocateShapeContexts(void* context) {
-    (void)context;
-    BX_STUB_LOG("AcpHal.dll", "AcpHalAllocateShapeContexts");
-    return E_NOTIMPL;
+HRESULT WINAPI ApuAlloc(void** va, uint32_t* apu, uint32_t size, uint32_t alignment);
+HRESULT WINAPI ApuFree(void* va);
+
+// AcpHalAllocateShapeContexts(SHAPE_CONTEXTS*) / AcpHalReleaseShapeContexts() (authorized GDK
+// documentation; layout and element sizes derived from it, no header text): the caller fills six
+// counts, the call allocates each array from the APU heap and returns its CPU pointer and APU
+// address. Allocating twice without a release fails with ACP_E_ALREADY_ALLOCATED.
+struct ShapeContexts {
+    uint32_t counts[6];      // SRC, EQ/Comp, Filt/Vol, DMA, XMA, PCM
+    void* arrays[6];         // CPU pointers, same order
+    uint32_t apu[6];         // APU addresses, same order
+};
+static_assert(sizeof(ShapeContexts) == 96, "SHAPE_CONTEXTS is 96 bytes");
+static_assert(offsetof(ShapeContexts, arrays) == 24 && offsetof(ShapeContexts, apu) == 72, "SHAPE_CONTEXTS layout");
+constexpr uint32_t kShapeElementBytes[6] = {32, 160, 32, 16, 64, 32};
+constexpr HRESULT kAcpAlreadyAllocated = static_cast<HRESULT>(0x8AC80001);
+constexpr uint32_t kDefaultApuHeapBytes = 64u << 20;
+
+void* shape_arrays[6];
+bool shape_allocated = false;
+
+HRESULT WINAPI AcpHalAllocateShapeContexts(void* argument) {
+    auto* contexts = static_cast<ShapeContexts*>(argument);
+    if (!contexts) return E_INVALIDARG;
+    if (shape_allocated) return kAcpAlreadyAllocated;
+    for (int i = 0; i < 6; ++i) {
+        if (contexts->counts[i] > (0xFFFFFFFFu / kShapeElementBytes[i])) return E_INVALIDARG;
+    }
+    {
+        // The console has a default non-cached APU heap; create one when the title made none.
+        std::lock_guard guard(heap_lock);
+        if (!heap_created) {
+            capacity = kDefaultApuHeapBytes;
+            used = 0;
+            heap_created = true;
+            bx_log_emit(BX_LOG_INFO, "acphal", "apu_default_heap", "no ApuCreateHeap before shape contexts: 64 MB default heap");
+        }
+    }
+    void* arrays[6] = {};
+    uint32_t apu[6] = {};
+    for (int i = 0; i < 6; ++i) {
+        if (!contexts->counts[i]) continue;
+        const uint32_t bytes = contexts->counts[i] * kShapeElementBytes[i];
+        const HRESULT hr = ApuAlloc(&arrays[i], &apu[i], bytes, 64);
+        if (FAILED(hr)) {
+            for (int j = 0; j < i; ++j) ApuFree(arrays[j]);
+            return E_OUTOFMEMORY;
+        }
+        std::memset(arrays[i], 0, bytes);
+    }
+    for (int i = 0; i < 6; ++i) {
+        contexts->arrays[i] = arrays[i];
+        contexts->apu[i] = apu[i];
+        shape_arrays[i] = arrays[i];
+    }
+    shape_allocated = true;
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "src=%u eqcomp=%u filtvol=%u dma=%u xma=%u pcm=%u", contexts->counts[0],
+                  contexts->counts[1], contexts->counts[2], contexts->counts[3], contexts->counts[4], contexts->counts[5]);
+    bx_log_emit(BX_LOG_INFO, "acphal", "shape_contexts_allocated", detail);
+    return S_OK;
 }
 
 HRESULT WINAPI AcpHalReleaseShapeContexts(void) {
-    BX_STUB_LOG("AcpHal.dll", "AcpHalReleaseShapeContexts");
-    return E_NOTIMPL;
+    if (!shape_allocated) return S_OK;
+    for (void*& array : shape_arrays) {
+        ApuFree(array);
+        array = nullptr;
+    }
+    shape_allocated = false;
+    return S_OK;
 }
 
 HRESULT WINAPI ApuCreateHeap(uint32_t cached, uint32_t non_cached) {
