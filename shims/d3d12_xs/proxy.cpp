@@ -9,6 +9,7 @@
 
 #include "presentx.h"
 
+#include "console_shaders.h"
 #include "shader_gate.h"
 
 /* {6B1D5C0E-2F4A-4E0B-9A57-3C0E5D7B1A42}: private to this DLL, never handed to a host object. */
@@ -444,11 +445,24 @@ HRESULT STDMETHODCALLTYPE BxDeviceProxy::CreateGraphicsPipelineState(const D3D12
         log_created("graphics pipeline state", hr);
         return hr;
     }
+    /*
+     * M3-D2: a graphics pipeline whose VS and PS are both console (ACCC-only) shaders, when
+     * BX_CONSOLE_SHADERS=1, is translated to HLSL and compiled to DXIL before the per-stage
+     * gate sees it. The pair step has to happen here: the gate is per stage, and
+     * bx_shader_translate_pair needs both. On success the gate then classifies ordinary DXIL;
+     * on failure the stages are left untouched, so the gate refuses them exactly as before.
+     */
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC admitted = *desc;
+    std::vector<uint8_t> console_vs;
+    std::vector<uint8_t> console_ps;
+    console_prepare_pair(admitted, console_vs, console_ps);
     /* M2 shader format gate (#466): every stage is classified; an ACCC-only stage fails the PSO. */
     BxShaderGate gate;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC admitted = *desc;
-    HRESULT gated = gate.admit("graphics", "VS", desc->VS, admitted.VS);
-    if (SUCCEEDED(gated)) gated = gate.admit("graphics", "PS", desc->PS, admitted.PS);
+    /* `admitted.VS`/`admitted.PS` are the sources: the original bytecode, or the compiled
+     * DXIL `console_prepare_pair` substituted above. Classifying the originals here would
+     * refuse the very pipeline the pair step just replaced. */
+    HRESULT gated = gate.admit("graphics", "VS", admitted.VS, admitted.VS);
+    if (SUCCEEDED(gated)) gated = gate.admit("graphics", "PS", admitted.PS, admitted.PS);
     if (SUCCEEDED(gated)) gated = gate.admit("graphics", "DS", desc->DS, admitted.DS);
     if (SUCCEEDED(gated)) gated = gate.admit("graphics", "HS", desc->HS, admitted.HS);
     if (SUCCEEDED(gated)) gated = gate.admit("graphics", "GS", desc->GS, admitted.GS);
