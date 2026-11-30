@@ -369,7 +369,16 @@ bool console_prepare_pair(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, std::vector<
     }
     // Capture the origin container's `PSV0` **before** the stage is replaced: the compiled
     // DXIL carries none, and the gate must not lose a `[WaveSize(64)]` constraint.
-    carried = console_wave_lanes(desc.VS);
+    // Capture **both** stages' `PSV0` lanes before the swap: a `[WaveSize(64)]`
+    // constraint can live on the pixel shader alone, and carrying only the VS
+    // lanes would let a PS-only wide-wave pipeline through. The wider of the
+    // two is the constraint the gate must enforce.
+    const BxCarriedWaveLanes vs_lanes = console_wave_lanes(desc.VS);
+    const BxCarriedWaveLanes ps_lanes = console_wave_lanes(desc.PS);
+    carried = vs_lanes;
+    if (ps_lanes.known && (!vs_lanes.known || ps_lanes.min > vs_lanes.min)) {
+        carried = ps_lanes;
+    }
     std::string reason;
     if (!console_translate_and_compile(desc.VS, desc.PS, vs_storage, ps_storage, reason)) {
         console_log_once("console_pair_refused", BX_LOG_WARN, reason.c_str());

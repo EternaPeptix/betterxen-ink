@@ -136,6 +136,33 @@ int main() {
     CHECK(merged.has_lanes && merged.lanes_min == 32, "the bytecode's lanes win");
     CHECK(!merged.carried, "the bytecode path is not marked carried");
 
+    /* 5. A wave constraint can live on the **pixel** shader alone. Carrying only
+     *    the VS lanes would let a PS-only `[WaveSize(64)]` pipeline through.
+     *    This calls the real `console_prepare_pair`, so it fails if the
+     *    capture ignores the PS stage. */
+    {
+        const auto narrow_vs = console_container(0, 0);
+        const auto wide_ps = console_container(64, 64);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.VS.pShaderBytecode = narrow_vs.data();
+        desc.VS.BytecodeLength = static_cast<UINT>(narrow_vs.size());
+        desc.PS.pShaderBytecode = wide_ps.data();
+        desc.PS.BytecodeLength = static_cast<UINT>(wide_ps.size());
+        std::vector<uint8_t> vs_storage;
+        std::vector<uint8_t> ps_storage;
+        BxCarriedWaveLanes carried_pair;
+        // The pair may refuse (no dxcompiler here); either way the capture has
+        // already happened, which is what this checks.
+        (void)console_prepare_pair(desc, vs_storage, ps_storage, carried_pair);
+        CHECK(carried_pair.known && carried_pair.min == 64,
+              "a PS-only wide wave must be carried, not lost with the VS lanes");
+        BxShaderGate gate_ps;
+        gate_ps.carry_wave_lanes(&carried_pair);
+        D3D12_SHADER_BYTECODE out_ps{};
+        const HRESULT hr_ps = gate_ps.admit("graphics", "PS", wide_ps.empty() ? desc.PS : desc.PS, out_ps);
+        CHECK(hr_ps == E_NOTIMPL, "a PS-only wide-wave pipeline must be refused with E_NOTIMPL");
+    }
+
     std::printf("wave_lanes: %d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }
