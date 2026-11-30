@@ -579,6 +579,26 @@ impl Bitstream {
         type_id: u64,
         params_len: u32,
     ) -> Result<DeclaredFunction> {
+        // Both insertions happen before the renumbering pass, so a refusal
+        // there would otherwise leave the appended ENTRY and FUNCTION in place
+        // with a partially renumbered body. Snapshot and restore, so a failed
+        // declaration leaves the stream exactly as it was.
+        let snapshot = self.clone();
+        match self.declare_function_inner(name, type_id, params_len) {
+            Ok(declared) => Ok(declared),
+            Err(error) => {
+                *self = snapshot;
+                Err(error)
+            }
+        }
+    }
+
+    fn declare_function_inner(
+        &mut self,
+        name: &str,
+        type_id: u64,
+        params_len: u32,
+    ) -> Result<DeclaredFunction> {
         if name.is_empty() || name.as_bytes().contains(&0) {
             return Err(BitstreamError::Invalid(
                 "function name must be non-empty and NUL-free",
@@ -895,6 +915,18 @@ impl Bitstream {
     /// the same per-record model the renumbering pass uses, so a caller can
     /// compute a correct `raw` for a record it is about to insert before
     /// `record_index` without re-deriving the model.
+    ///
+    /// ## Zero-parameter function bodies only — a measured limit
+    ///
+    /// A function body's value list also begins with **one value per
+    /// function parameter**, which the DXIL reader pushes before the body
+    /// (`dxil_bitcode.rs`, the `for type_id in params` loop). This crate's
+    /// bitstream layer does not parse the `TYPE` block, so it cannot recover
+    /// the parameter count and does **not** add it. On
+    /// `dxc_atomic64_buffer.bc` — whose `main` takes no parameters — the
+    /// result is exact. On `dx64.bc`, whose `main` takes 5, the answer is
+    /// low by 5 and must not be trusted. Add the parameter count at the call
+    /// site, or extend this method when the `TYPE` block is parsed here.
     pub fn inst_num_at(&self, record_index: usize) -> Option<u64> {
         let mut next_value = self.module_value_count();
         let mut in_function = false;
@@ -3226,6 +3258,7 @@ mod tests_inst_num {
     use super::*;
 
     const DXC_ATOMIC64: &[u8] = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
+    const DX64_FOR_PARAMS: &[u8] = include_bytes!("../tests/fixtures/dx64.bc");
 
     #[test]
     fn module_value_count_matches_the_readers_first_inst_num() {
@@ -3253,6 +3286,62 @@ mod tests_inst_num {
         assert_eq!(calls.len(), 8, "fixture has eight INST_CALLs");
         assert_eq!(stream.inst_num_at(calls[0]), Some(35));
         assert_eq!(stream.inst_num_at(calls[7]), Some(54));
+    }
+
+    #[test]
+    fn a_failed_declaration_leaves_the_stream_unchanged() {
+        // `declare_function` inserts the VST entry and the FUNCTION record
+        // *before* it renumbers, so a refusal there must roll the stream back
+        // or the appended records stay behind with a partly renumbered body.
+        // Measured before the rollback: bytes 1512 -> 1552, module value count
+        // 18 -> 19, and the first INST_CALL's callee decoded to the wrong
+        // function. The stream still re-parsed, so the corruption was silent.
+        let mut stream = Bitstream::parse(DXC_ATOMIC64).expect("parse");
+        stream
+            .declare_function("dx.op.barrier", 1, 0)
+            .expect("first declaration succeeds");
+        let before = stream.clone().into_bytes();
+        let before_count = stream.module_value_count();
+        assert!(
+            stream.declare_function("dx.op.barrier", 1, 0).is_err(),
+            "the second declaration is refused"
+        );
+        assert_eq!(
+            stream.clone().into_bytes(),
+            before,
+            "bytes must be restored"
+        );
+        assert_eq!(stream.module_value_count(), before_count);
+        assert_eq!(
+            stream.records().count(),
+            Bitstream::parse(&before).unwrap().records().count()
+        );
+    }
+
+    #[test]
+    fn inst_num_at_does_not_include_function_parameters() {
+        // A measured limit, pinned so it cannot be mistaken for exact. The DXIL
+        // reader pushes one value per function parameter before the body;
+        // `inst_num_at` cannot, because this layer does not parse the TYPE
+        // block. `dx64.bc`'s `main` takes 5, so the answer is low by 5.
+        let stream = Bitstream::parse(DX64_FOR_PARAMS).expect("parse");
+        let first_call = stream
+            .records()
+            .enumerate()
+            .find(|(_, record)| record.block_id == Some(12) && record.code == 34)
+            .map(|(index, _)| index)
+            .expect("dx64 has an INST_CALL");
+        // dx64's module value count is 2 and its function-level constants add
+        // 4, so the writer reaches 6. The reader reaches 11 there: 2 module
+        // values + 5 parameters + 4 constants. The gap of 5 is the parameter
+        // count exactly.
+        assert_eq!(stream.module_value_count(), 2);
+        assert_eq!(stream.inst_num_at(first_call), Some(6));
+        assert_eq!(
+            stream.inst_num_at(first_call).unwrap() + 5,
+            11,
+            "low by the 5 parameters of dx64's main, whose reader inst_num is 11"
+        );
     }
 
     #[test]
