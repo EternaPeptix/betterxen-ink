@@ -157,6 +157,43 @@ pub const SOP2_UINT: &[(&str, &str)] = &[
     ("s_max_u32", "max({a}, {b})"),
 ];
 
+/// SOPC comparisons that set the scalar condition code `scc`. The template
+/// is a boolean expression over two `uint`/`int` expressions; `scc` becomes
+/// `1u` when it holds and `0u` otherwise. `s_cbranch_scc0`/`scc1` then test
+/// it.
+///
+/// These other SOPC forms also write `scc` on hardware but are **not**
+/// modelled here. They used to translate silently, leaving `scc` at whatever
+/// the previous setter left, so a following `s_cbranch_scc*` tested a **stale
+/// value** — a wrong translation rather than a refusal. They now refuse by
+/// name; see [`SCC_SETTERS_UNMODELLED`].
+pub const SOPC_COMPARE: &[(&str, &str)] = &[
+    ("s_cmp_eq_i32", "(int){a} == (int){b}"),
+    ("s_cmp_lg_i32", "(int){a} != (int){b}"),
+    ("s_cmp_gt_i32", "(int){a} > (int){b}"),
+    ("s_cmp_ge_i32", "(int){a} >= (int){b}"),
+    ("s_cmp_lt_i32", "(int){a} < (int){b}"),
+    ("s_cmp_le_i32", "(int){a} <= (int){b}"),
+    ("s_cmp_eq_u32", "{a} == {b}"),
+    ("s_cmp_lg_u32", "{a} != {b}"),
+    ("s_cmp_gt_u32", "{a} > {b}"),
+    ("s_cmp_ge_u32", "{a} >= {b}"),
+    ("s_cmp_lt_u32", "{a} < {b}"),
+    ("s_cmp_le_u32", "{a} <= {b}"),
+];
+
+/// SOPC forms that write `scc` on hardware but are not modelled here. A
+/// translated `s_cbranch_scc*` after one of these would test a **stale**
+/// `scc`, so each refuses by name rather than translating silently.
+pub const SCC_SETTERS_UNMODELLED: &[&str] = &[
+    "s_bitcmp0_b32",
+    "s_bitcmp1_b32",
+    "s_bitcmp0_b64",
+    "s_bitcmp1_b64",
+    "s_cmp_eq_u64",
+    "s_cmp_lg_u64",
+];
+
 /// Instructions with no HLSL counterpart (scheduling, waits, helper-lane bookkeeping).
 const IGNORED: &[&str] = &[
     "s_waitcnt",
@@ -169,6 +206,191 @@ const IGNORED: &[&str] = &[
     "s_endpgm",
     "v_nop",
 ];
+
+/// Branch opcodes this module recognises. Everything else in SOPP is not a
+/// branch and is left to the linear pass.
+fn is_branch(name: &str) -> bool {
+    matches!(
+        name,
+        "s_branch"
+            | "s_cbranch_scc0"
+            | "s_cbranch_scc1"
+            | "s_cbranch_vccz"
+            | "s_cbranch_vccnz"
+            | "s_cbranch_execz"
+            | "s_cbranch_execnz"
+            | "s_cbranch_cdbgsys"
+            | "s_cbranch_cdbguser"
+            | "s_cbranch_cdbgsys_or_user"
+            | "s_cbranch_cdbgsys_and_user"
+    )
+}
+
+/// What a conditional branch tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    /// `s_cbranch_scc0` / `scc1`: the scalar condition code. `true` is `scc1`.
+    Scc(bool),
+    /// `s_cbranch_vccz` / `vccnz`. `true` is `vccnz`.
+    Vcc(bool),
+    /// `s_cbranch_execz` / `execnz`. `true` is `execnz`.
+    Exec(bool),
+}
+
+/// How a basic block ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Terminator {
+    /// `s_branch`.
+    Goto(usize),
+    /// A conditional branch: `taken` when `condition` holds, else
+    /// `fall_through`.
+    Branch {
+        condition: Condition,
+        taken: usize,
+        fall_through: usize,
+    },
+    /// `s_endpgm` or the end of the stream.
+    End,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    /// Half-open instruction range.
+    start: usize,
+    end: usize,
+    terminator: Terminator,
+}
+
+#[derive(Debug, Clone)]
+struct Flow {
+    blocks: Vec<Block>,
+    /// Instruction index a block starts at -> its case number.
+    number_of: BTreeMap<usize, usize>,
+}
+
+/// Split a branchy instruction stream into basic blocks.
+///
+/// Returns `None` for a branch-free stream, which keeps the straight-line
+/// path and its output byte-identical.
+fn control_flow(insts: &[Inst]) -> Result<Option<Flow>, Unsupported> {
+    if !insts.iter().any(|inst| is_branch(inst.name)) {
+        return Ok(None);
+    }
+    // Distinct dword offsets, so a branch target can be mapped to an
+    // instruction index.
+    let dword_of: Vec<usize> = insts
+        .iter()
+        .scan(0usize, |at, inst| {
+            let here = *at;
+            *at += inst.words.len();
+            Some(here)
+        })
+        .collect();
+    let mut index_of: BTreeMap<usize, usize> = BTreeMap::new();
+    for (index, dword) in dword_of.iter().enumerate() {
+        index_of.insert(*dword, index);
+    }
+
+    let mut starts: BTreeSet<usize> = BTreeSet::new();
+    starts.insert(0);
+    let mut terminators: BTreeMap<usize, (Terminator, usize)> = BTreeMap::new();
+    for (index, inst) in insts.iter().enumerate() {
+        if !is_branch(inst.name) {
+            continue;
+        }
+        starts.insert(index + 1);
+        // SOPP simm16 is a **signed dword offset from the instruction after
+        // the branch** — measured with `llvm-mc`: a branch at dword 2
+        // targeting dword 0 encodes `simm16 = -3` (`BF82FFFD`).
+        let Some(&simm16) = inst.ops.first().and_then(|op| match op {
+            Operand::Int(v) => Some(v),
+            _ => None,
+        }) else {
+            return refuse(format!("branch without an immediate target: '{inst}'"));
+        };
+        let here = dword_of[index];
+        let next = here + inst.words.len();
+        let target_dword = next as i64 + i64::from(simm16);
+        let Some(&target_index) = usize::try_from(target_dword)
+            .ok()
+            .and_then(|dword| index_of.get(&dword))
+        else {
+            return refuse(format!(
+                "branch target {target_dword} dwords from the start of the shader is not an instruction start: '{inst}'"
+            ));
+        };
+        let terminator = match inst.name {
+            "s_branch" => Terminator::Goto(target_index),
+            "s_cbranch_scc0" => Terminator::Branch {
+                condition: Condition::Scc(false),
+                taken: target_index,
+                fall_through: index + 1,
+            },
+            "s_cbranch_scc1" => Terminator::Branch {
+                condition: Condition::Scc(true),
+                taken: target_index,
+                fall_through: index + 1,
+            },
+            "s_cbranch_vccz" => Terminator::Branch {
+                condition: Condition::Vcc(false),
+                taken: target_index,
+                fall_through: index + 1,
+            },
+            "s_cbranch_vccnz" => Terminator::Branch {
+                condition: Condition::Vcc(true),
+                taken: target_index,
+                fall_through: index + 1,
+            },
+            "s_cbranch_execz" => Terminator::Branch {
+                condition: Condition::Exec(false),
+                taken: target_index,
+                fall_through: index + 1,
+            },
+            "s_cbranch_execnz" => Terminator::Branch {
+                condition: Condition::Exec(true),
+                taken: target_index,
+                fall_through: index + 1,
+            },
+            // Debugger-visible conditional branches depend on the debug trap
+            // flags, which no host shader has. Named refusals.
+            other => {
+                return refuse(format!(
+                    "branch condition '{other}' (debug-system condition, not modelled)"
+                ));
+            }
+        };
+        starts.insert(target_index);
+        terminators.insert(index, (terminator, target_index));
+    }
+
+    let starts: Vec<usize> = starts
+        .into_iter()
+        .filter(|start| *start < insts.len())
+        .collect();
+    let mut blocks = Vec::with_capacity(starts.len());
+    let mut number_of = BTreeMap::new();
+    for (number, &start) in starts.iter().enumerate() {
+        let end = starts.get(number + 1).copied().unwrap_or(insts.len());
+        number_of.insert(start, number);
+        let terminator = match insts.get(end - 1) {
+            Some(last) if is_branch(last.name) => terminators
+                .get(&(end - 1))
+                .map(|(t, _)| *t)
+                .expect("branch terminator"),
+            Some(last) if last.name.starts_with("s_endpgm") => Terminator::End,
+            _ => match starts.get(number + 1) {
+                Some(&next) => Terminator::Goto(next),
+                None => Terminator::End,
+            },
+        };
+        blocks.push(Block {
+            start,
+            end,
+            terminator,
+        });
+    }
+    Ok(Some(Flow { blocks, number_of }))
+}
 
 /// The execution mask register of a 64-lane (`exec`) or 32-lane (`exec_lo`) wave.
 fn is_exec(op: &Operand) -> bool {
@@ -206,6 +428,15 @@ pub struct Translator {
     nexp: usize,
     ntmp: usize,
     tmps: Vec<(usize, usize)>,
+    /// Indentation of `emit`, in 4-space units. 1 for straight-line code; the
+    /// control-flow state machine raises it inside a `case` body.
+    indent: usize,
+    /// Declarations that must precede the body (export variables the state
+    /// machine assigns inside a `case` and reads after the loop). Empty for
+    /// straight-line shaders, so their output is unchanged.
+    pre_lines: Vec<String>,
+    /// Whether `scc` was read by a translated compare or branch.
+    used_scc: bool,
 }
 
 impl Translator {
@@ -227,11 +458,21 @@ impl Translator {
             nexp: 0,
             ntmp: 0,
             tmps: Vec::new(),
+            indent: 1,
+            pre_lines: Vec::new(),
+            used_scc: false,
         }
     }
 
     fn emit(&mut self, s: impl AsRef<str>) {
-        self.lines.push(format!("    {}", s.as_ref()));
+        self.lines
+            .push(format!("{}{}", "    ".repeat(self.indent), s.as_ref()));
+    }
+
+    /// Emit a line at an explicit indentation (state-machine scaffolding).
+    fn emit_at(&mut self, indent: usize, s: impl AsRef<str>) {
+        self.lines
+            .push(format!("{}{}", "    ".repeat(indent), s.as_ref()));
     }
 
     /// HLSL uint expression for a 32-bit source operand; `float` wraps it in asfloat.
@@ -293,6 +534,13 @@ impl Translator {
     }
 
     pub fn run(&mut self, insts: &[Inst]) -> Result<(), Unsupported> {
+        if control_flow(insts)?.is_some() {
+            return self.run_state_machine(insts);
+        }
+        self.run_linear(insts)
+    }
+
+    fn run_linear(&mut self, insts: &[Inst]) -> Result<(), Unsupported> {
         for inst in insts {
             if IGNORED.contains(&inst.name) {
                 continue;
@@ -313,6 +561,144 @@ impl Translator {
             self.step(inst)?;
         }
         Ok(())
+    }
+
+    /// Emit the shader as a numbered basic-block state machine.
+    ///
+    /// The branchy program is split into basic blocks (a block starts at
+    /// instruction 0, at every branch target, and after every branch), and
+    /// each block becomes a `case N` of a `switch (pc)` inside
+    /// `while (true)`. This form needs no CFG reconstruction, so irreducible
+    /// flow (a loop with two entries, the shape a compiler emits for
+    /// short-circuit `&&` inside a loop body) translates exactly like a
+    /// reducible one. The alternative — structured `if`/`while` — needs a
+    /// dominator tree and a loop forest, and gets irreducible flow wrong or
+    /// needs node splitting; the state machine buys generality for a
+    /// `switch` dispatch on every block transition.
+    fn run_state_machine(&mut self, insts: &[Inst]) -> Result<(), Unsupported> {
+        let flow = control_flow(insts)?.expect("caller checked for branches");
+        // Exports read *after* the loop must be declared before it: the
+        // `case` bodies assign them and a `case` scope does not outlive the
+        // `switch`.
+        let exported_after_loop: Vec<String> = self.export_targets(insts);
+        for name in &exported_after_loop {
+            self.pre_lines
+                .push(format!("float4 {name} = float4(0, 0, 0, 0);"));
+        }
+        self.emit_at(1, "uint pc = 0u;");
+        // `break` inside a `case` leaves the `switch`, not the `while`, so the
+        // end-of-program case clears `pc` and the loop tests it after dispatch.
+        self.emit_at(1, "while (true) {");
+        self.emit_at(2, "switch (pc) {");
+        for (number, block) in flow.blocks.iter().enumerate() {
+            self.emit_at(2, format!("case {number}u: {{"));
+            self.indent = 3;
+            for inst in &insts[block.start..block.end] {
+                self.translate_body_inst(inst)?;
+            }
+            // A block ends in its terminator or falls through to the next.
+            match block.terminator {
+                Terminator::Goto(target) => {
+                    self.emit_at(3, format!("pc = {}u;", flow.number_of[&target]));
+                    self.emit_at(3, "continue;");
+                }
+                Terminator::Branch {
+                    condition,
+                    taken,
+                    fall_through,
+                } => {
+                    let test = self.condition_expression(condition)?;
+                    self.emit_at(3, format!("if ({test}) {{"));
+                    self.emit_at(4, format!("pc = {}u;", flow.number_of[&taken]));
+                    self.emit_at(4, "continue;");
+                    self.emit_at(3, "}");
+                    self.emit_at(3, format!("pc = {}u;", flow.number_of[&fall_through]));
+                    self.emit_at(3, "continue;");
+                }
+                Terminator::End => {
+                    // `break` exits the `switch`; `pc` is cleared so the
+                    // post-dispatch test leaves the `while`.
+                    self.emit_at(3, "pc = 0xFFFFFFFFu;");
+                    self.emit_at(3, "break;");
+                }
+            }
+            self.indent = 1;
+            self.emit_at(2, "}");
+        }
+        self.emit_at(2, "}");
+        self.emit_at(2, "if (pc == 0xFFFFFFFFu) { break; }");
+        self.emit_at(1, "}");
+        Ok(())
+    }
+
+    /// Names of the variables `export` will define, in order, without running
+    /// the body. Used to declare them ahead of the state machine.
+    fn export_targets(&self, insts: &[Inst]) -> Vec<String> {
+        let mut next = 0usize;
+        let mut names = Vec::new();
+        for inst in insts {
+            if inst.name != "exp" {
+                continue;
+            }
+            let target = inst.ops[0].to_string();
+            names.push(format!("exp{next}_{target}"));
+            next += 1;
+        }
+        names
+    }
+
+    /// Translate one instruction inside a state-machine block, allowing the
+    /// branch itself to be handled by the block terminator.
+    fn translate_body_inst(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if IGNORED.contains(&inst.name) || is_branch(inst.name) {
+            return Ok(());
+        }
+        if inst.ext.is_some() {
+            let shown = inst.to_string();
+            let name = shown.split(' ').next().unwrap_or(inst.name);
+            return refuse(format!(
+                "instruction '{name}' (SDWA/DPP forms are not translated yet)"
+            ));
+        }
+        if inst.format == Format::Vop3 {
+            let m = &inst.mods;
+            if m.clamp || m.omod != 0 || m.op_sel != 0 || m.abs != 0 {
+                return refuse(format!("modifier in '{inst}'"));
+            }
+        }
+        self.step(inst)
+    }
+
+    /// The HLSL expression for a branch condition, or a refusal naming the
+    /// condition source that is not modelled.
+    fn condition_expression(&mut self, condition: Condition) -> Result<String, Unsupported> {
+        match condition {
+            Condition::Scc(is_set) => {
+                self.used_scc = true;
+                Ok(if is_set {
+                    "scc != 0u".to_string()
+                } else {
+                    "scc == 0u".to_string()
+                })
+            }
+            // `vcc` and `exec` are per-lane masks, so branching on them is
+            // divergent control flow. HLSL has no per-lane `if`: a translated
+            // `if (vcc)` would take both paths for every lane. Refuse.
+            Condition::Vcc(nonzero) => refuse(if nonzero {
+                "branch condition 's_cbranch_vccnz' (per-lane mask; divergent control flow)"
+                    .to_string()
+            } else {
+                "branch condition 's_cbranch_vccz' (per-lane mask; divergent control flow)"
+                    .to_string()
+            }),
+            Condition::Exec(nonzero) => refuse(if nonzero {
+                "branch condition 's_cbranch_execnz' (per-lane mask; divergent control flow)"
+                    .to_string()
+            } else {
+                "branch condition 's_cbranch_execz' (per-lane mask; divergent control flow)"
+                    .to_string()
+            }),
+        }
     }
 
     fn table_of(&self, base: &Operand) -> Result<&'static str, Unsupported> {
@@ -498,6 +884,20 @@ impl Translator {
         }
         // `s_and_b32 exec_lo, exec_lo, sN`: the 32-lane form of the mask restore below.
         if name == "s_and_b32" && is_exec(&ops[0]) && is_exec(&ops[1]) {
+            return Ok(());
+        }
+        if SCC_SETTERS_UNMODELLED.contains(&name) {
+            return refuse(format!(
+                "'{name}' sets scc but is not modelled; a following s_cbranch_scc* would test a stale value"
+            ));
+        }
+        if let Some(&(_, t)) = SOPC_COMPARE.iter().find(|(n, _)| *n == name) {
+            // SOPC has **no destination**: `s_cmp_* src0, src1` writes `scc`,
+            // so the two sources are `ops[0]` and `ops[1]`, not `source(i)`.
+            let a = self.src(&inst.ops[0], false, false)?;
+            let b = self.src(&inst.ops[1], false, false)?;
+            self.used_scc = true;
+            self.emit(format!("scc = {} ? 1u : 0u;", fill(t, &a, &b)));
             return Ok(());
         }
         if let Some(&(_, t)) = SOP2_UINT.iter().find(|(n, _)| *n == name) {
@@ -830,7 +1230,13 @@ impl Translator {
         // Registers are reused after an export: take the values now.
         let name = format!("exp{}_{target}", self.nexp);
         self.nexp += 1;
-        self.emit(format!("float4 {name} = float4({});", ex.join(", ")));
+        if self.pre_lines.is_empty() {
+            self.emit(format!("float4 {name} = float4({});", ex.join(", ")));
+        } else {
+            // State-machine mode: the variable is declared before the `while`
+            // so it survives the `case` scope, so this assigns it.
+            self.emit(format!("{name} = float4({});", ex.join(", ")));
+        }
         self.exports.insert(
             target,
             ["x", "y", "z", "w"]
@@ -876,6 +1282,9 @@ impl Translator {
             }
         }
         decl.extend(self.used_s.iter().map(|n| format!("uint s{n} = 0;")));
+        if self.used_scc {
+            decl.push("uint scc = 0;".to_string());
+        }
         for &(n, count) in &self.tmps {
             decl.extend((0..count).map(|i| format!("uint t{n}_{i} = 0;")));
         }
@@ -925,6 +1334,7 @@ pub fn build_vs(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
     src.push(format!("struct VSOut {{ {}; }};", outs.join("; ")));
     src.push(format!("VSOut main({}) {{", ins.join(", ")));
     src.extend(t.regs());
+    src.extend(t.pre_lines.iter().cloned());
     src.extend(t.lines.iter().cloned());
     src.push("    VSOut o;".into());
     let Some(pos) = t.exports.get("pos0") else {
@@ -956,6 +1366,7 @@ pub fn build_ps(t: &Translator, vs_params: &[String]) -> Result<String, Unsuppor
     let mut src = t.resources();
     src.push(format!("float4 main({}) : SV_Target0 {{", ins.join(", ")));
     src.extend(t.regs());
+    src.extend(t.pre_lines.iter().cloned());
     src.extend(t.lines.iter().cloned());
     src.push(format!("    return float4({});\n}}", mrt0.join(", ")));
     Ok(src.join("\n") + "\n")

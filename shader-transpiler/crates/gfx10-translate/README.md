@@ -1,6 +1,10 @@
 # gfx10-translate
 
-BetterXen's own translator for console shaders (roadmap, Picture stage): GFX10.3 (RDNA 2) machine code to HLSL, which the public DXC compiles to DXIL for D3DMetal. It is mechanical: one rule per instruction, registers as variables. Control flow is not translated yet.
+BetterXen's own translator for console shaders (roadmap, Picture stage): GFX10.3 (RDNA 2) machine code to HLSL, which the public DXC compiles to DXIL for D3DMetal. It is mechanical: one rule per instruction, registers as variables.
+
+**Control flow.** A shader with no branches takes the linear path and produces byte-identical HLSL to before. A shader with branches is split into **basic blocks** and emitted as a **numbered-block state machine**: `uint pc`, `while (true) { switch (pc) { case N: ... } }`, with each block assigning `pc` and `continue`-ing. This form needs no CFG reconstruction, so **irreducible flow** (a loop with two entries, e.g. short-circuit `&&` inside a loop body) translates exactly like reducible flow. `s_endpgm` clears `pc` and the loop tests it after dispatch, because `break` inside a `case` leaves only the `switch`. Exports read after the loop are declared before it.
+
+**Conditions.** `s_cbranch_scc0`/`scc1` test the scalar condition code `scc`, which the SOPC compares (`s_cmp_eq/lg/gt/ge/lt/le_{i32,u32}`) now write as `scc = <test> ? 1u : 0u`. **Per-lane masks (`vcc`, `exec`) are *not* lowered** — a translated `if` would take both paths for every lane — so `s_cbranch_vccz`/`vccnz`/`execz`/`execnz` **refuse by name**. `s_cbranch_cdbgsys*` **refuses by name** (debug-system condition, not modelled). A branch target that is not an instruction start is refused, not guessed. `s_bitcmp*` and `s_cmp_*_u64` are not modelled.
 
 | Module | Job |
 | --- | --- |
