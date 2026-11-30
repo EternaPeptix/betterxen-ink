@@ -160,7 +160,13 @@ pub const SOP2_UINT: &[(&str, &str)] = &[
 /// SOPC comparisons that set the scalar condition code `scc`. The template
 /// is a boolean expression over two `uint`/`int` expressions; `scc` becomes
 /// `1u` when it holds and `0u` otherwise. `s_cbranch_scc0`/`scc1` then test
-/// it. `s_bitcmp*` and `s_cmp_*_u64` are not modelled.
+/// it.
+///
+/// These other SOPC forms also write `scc` on hardware but are **not**
+/// modelled here. They used to translate silently, leaving `scc` at whatever
+/// the previous setter left, so a following `s_cbranch_scc*` tested a **stale
+/// value** — a wrong translation rather than a refusal. They now refuse by
+/// name; see [`SCC_SETTERS_UNMODELLED`].
 pub const SOPC_COMPARE: &[(&str, &str)] = &[
     ("s_cmp_eq_i32", "(int){a} == (int){b}"),
     ("s_cmp_lg_i32", "(int){a} != (int){b}"),
@@ -174,6 +180,18 @@ pub const SOPC_COMPARE: &[(&str, &str)] = &[
     ("s_cmp_ge_u32", "{a} >= {b}"),
     ("s_cmp_lt_u32", "{a} < {b}"),
     ("s_cmp_le_u32", "{a} <= {b}"),
+];
+
+/// SOPC forms that write `scc` on hardware but are not modelled here. A
+/// translated `s_cbranch_scc*` after one of these would test a **stale**
+/// `scc`, so each refuses by name rather than translating silently.
+pub const SCC_SETTERS_UNMODELLED: &[&str] = &[
+    "s_bitcmp0_b32",
+    "s_bitcmp1_b32",
+    "s_bitcmp0_b64",
+    "s_bitcmp1_b64",
+    "s_cmp_eq_u64",
+    "s_cmp_lg_u64",
 ];
 
 /// Instructions with no HLSL counterpart (scheduling, waits, helper-lane bookkeeping).
@@ -867,6 +885,11 @@ impl Translator {
         // `s_and_b32 exec_lo, exec_lo, sN`: the 32-lane form of the mask restore below.
         if name == "s_and_b32" && is_exec(&ops[0]) && is_exec(&ops[1]) {
             return Ok(());
+        }
+        if SCC_SETTERS_UNMODELLED.contains(&name) {
+            return refuse(format!(
+                "'{name}' sets scc but is not modelled; a following s_cbranch_scc* would test a stale value"
+            ));
         }
         if let Some(&(_, t)) = SOPC_COMPARE.iter().find(|(n, _)| *n == name) {
             // SOPC has **no destination**: `s_cmp_* src0, src1` writes `scc`,

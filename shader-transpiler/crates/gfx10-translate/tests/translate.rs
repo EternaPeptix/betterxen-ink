@@ -209,6 +209,10 @@ const S_CBRANCH_CDBGUSER: u32 = 24;
 const S_CBRANCH_CDBGSYS_OR_USER: u32 = 25;
 const S_CBRANCH_CDBGSYS_AND_USER: u32 = 26;
 const S_ENDPGM: u32 = 0xBF810000;
+/// `s_bitcmp1_b32 s0, s1` (SOPC opcode 13).
+const S_BITCMP1_B32: u32 = 0xBF0D0100;
+/// `s_cmp_eq_u64 s0, s1` (SOPC opcode 18).
+const S_CMP_EQ_U64: u32 = 0xBF120100;
 
 /// `s_mov_b32 s0, 1` — encodings from `llvm-mc -arch=amdgcn -mcpu=gfx1030`.
 const S_MOV_S0_1: u32 = 0xBE800381;
@@ -392,4 +396,33 @@ fn a_branch_free_shader_produces_byte_identical_hlsl() {
     // No state-machine scaffolding may leak into a branch-free shader.
     assert!(!t.ps_hlsl.contains("switch (pc)"), "{}", t.ps_hlsl);
     assert!(!t.vs_hlsl.contains("switch (pc)"), "{}", t.vs_hlsl);
+}
+
+/// `s_bitcmp1_b32` and `s_cmp_eq_u64` write `scc` on hardware but are not
+/// modelled, so a following `s_cbranch_scc*` would test a **stale** value.
+/// Before this guard they translated silently; each must now refuse by name.
+#[test]
+fn scc_setters_that_are_unmodelled_refuse_by_name() {
+    for (name, word) in [
+        ("s_bitcmp1_b32", S_BITCMP1_B32),
+        ("s_cmp_eq_u64", S_CMP_EQ_U64),
+    ] {
+        let words = [
+            word,
+            sopp(S_CBRANCH_SCC0, 1),
+            V_MOV_V0_S0,
+            EXP_MRT0_V0[0],
+            EXP_MRT0_V0[1],
+            S_ENDPGM,
+        ];
+        let err = ps_with(&words).expect_err("an unmodelled scc setter must refuse");
+        assert!(
+            err.contains(name),
+            "the refusal must name '{name}', got: {err}"
+        );
+        assert!(
+            err.contains("stale"),
+            "the refusal must say why (a stale scc), got: {err}"
+        );
+    }
 }
