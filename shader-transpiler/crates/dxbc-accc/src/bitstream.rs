@@ -956,7 +956,9 @@ impl Bitstream {
     /// gives **35** at the first `INST_CALL` and **54** at the last;
     /// `dx64.bc` (5 parameters) now gives **11**, which is the reader's own
     /// `next_value` there — it returned **6** before this method counted
-    /// parameters. `dx32.bc` returns **9**.
+    /// parameters on the definition, which is what the reader pairs a body
+    /// with. **Measured:** `dx64.bc` returns **7** and `dx32.bc` returns
+    /// **5**, both matching the reader's own `next_value`.
     ///
     /// ## Refusals
     ///
@@ -965,10 +967,18 @@ impl Bitstream {
     /// declaration, or when `record_index` is out of range. It does **not**
     /// fall back to the zero-parameter answer.
     ///
-    /// Remaining limit: a body is matched to the next non-declaration
-    /// `MODULE_CODE_FUNCTION`, as the reader does, so a stream whose bodies
-    /// are not in declaration order is refused (`None`) rather than
-    /// mis-numbered.
+    /// Declarations are skipped, matching the reader: a `MODULE_CODE_FUNCTION`
+    /// whose `isproto`/`is_declaration` operand is non-zero has no body, so it
+    /// contributes no parameter count. Getting this wrong pairs a declaration's
+    /// signature with the *next* body — on `dx64.bc` the declaration
+    /// `dx.op.atomicBinOp.i64` takes 5 parameters while the definition `f`
+    /// takes 1, which made an earlier version return 11 where the reader
+    /// reaches 7.
+    ///
+    /// Remaining limit: a body is paired positionally with the next
+    /// **non-declaration** `MODULE_CODE_FUNCTION`, as the reader does, so a
+    /// stream whose bodies are not in declaration order is mis-numbered rather
+    /// than refused.
     pub fn inst_num_at(&self, record_index: usize) -> Option<u64> {
         let params = self.function_parameter_counts()?;
         let mut next_value = self.module_value_count();
@@ -986,7 +996,11 @@ impl Bitstream {
                         // DXIL reader matches each body to the next
                         // non-declaration. A body's value list starts with one
                         // value per parameter (`dxil_bitcode::parse_function`).
-                        next_value += definitions.next()??;
+                        // `None` entries are declarations, which have no body. Skip
+                        // them so the count consumed here belongs to the
+                        // *definition* this FUNCTION_BLOCK pairs with.
+                        let count = definitions.by_ref().flatten().next()?;
+                        next_value += count;
                     }
                     // DECLAREBLOCKS defines no value; the other instruction
                     // codes follow `function_record_value_count`.
@@ -1038,6 +1052,26 @@ impl Bitstream {
             } else {
                 *record.operands.first()?
             };
+            // `isproto`/`is_declaration` is operand 2 of the legacy
+            // layout (`[type_id, cc, isproto, ...]`), i.e. operand 4 once
+            // the v2 STRTAB prefix is sliced off. A **declaration** has no
+            // body, so it must not consume a parameter count: the reader
+            // skips declarations before pairing a FUNCTION_BLOCK with its
+            // module record (`dxil_bitcode::parse_function`). Pushing `None`
+            // here and skipping `None`s in `inst_num_at` reproduces that.
+            // Getting this wrong pairs a declaration's signature with the
+            // *next* body: on `dx64.bc` the declaration `dx.op.atomicBinOp.i64`
+            // takes 5 parameters while the definition `f` takes 1, which made
+            // `inst_num_at` return 11 where the reader reaches 7.
+            let is_declaration = if self.module_version().unwrap_or(0) >= 2 {
+                *record.operands.get(4)? != 0
+            } else {
+                *record.operands.get(2)? != 0
+            };
+            if is_declaration {
+                counts.push(None);
+                continue;
+            }
             let type_id = usize::try_from(type_id).ok()?;
             let (code, operands) = slots.get(type_id)?;
             if *code != TYPE_CODE_FUNCTION && *code != TYPE_CODE_FUNCTION_OLD {
@@ -3454,11 +3488,15 @@ mod tests_inst_num {
 
     #[test]
     fn inst_num_at_includes_function_parameters() {
-        // `dx64.bc`'s `main` takes **5** parameters. The DXIL reader pushes one
-        // value per parameter before the body, so its `next_value` at the first
-        // `INST_CALL` is **11**: 2 module values + 5 parameters + 4
-        // function-level constants. `inst_num_at` must agree — it returned **6**
-        // before it counted parameters, which was low by exactly 5.
+        // `dx64.bc` has a **declaration before its definition**: FUNCTION
+        // record 0 is `dx.op.atomicBinOp.i64` with `isproto=1` (a declaration,
+        // 5 parameters) and record 1 is `f` with `isproto=0` (the definition,
+        // **1** parameter). The reader skips declarations before pairing a body
+        // with its module record, so its `next_value` at the first `INST_CALL`
+        // is **7**: 2 module values + 1 parameter + 4 function-level
+        // constants. `inst_num_at` returned **6** before it counted
+        // parameters, and **11** while it paired the *declaration's* 5 with
+        // the body — both wrong.
         let stream = Bitstream::parse(DX64_FOR_PARAMS).expect("parse");
         let first_call = stream
             .records()
@@ -3469,8 +3507,8 @@ mod tests_inst_num {
         assert_eq!(stream.module_value_count(), 2);
         assert_eq!(
             stream.inst_num_at(first_call),
-            Some(11),
-            "2 module values + 5 parameters + 4 constants = 11, the reader's next_value"
+            Some(7),
+            "2 module values + 1 parameter (f, not the declaration) + 4 constants = 7, the reader's next_value"
         );
     }
 
