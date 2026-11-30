@@ -39,7 +39,10 @@ std::atomic<uint64_t> g_amd_traps[kAmdKinds]{};
 bx_runtime_config_t g_config = {
     BX_ABI_VERSION,
     BX_PROFILE_LOCKHART,
-    BX_LOG_INFO,
+    /* Routine INFO chatter (pso_shader, create, call) is opt-in: it costs a
+     * critical section and a WriteFile per record, on the PSO-creation path.
+     * Warnings and errors stay on by default. Set BX_LOG_LEVEL=info to see it. */
+    BX_LOG_WARN,
     8ULL * 1024ULL * 1024ULL * 1024ULL, /* Default 8 GiB Lockhart title budget */
     0u,
     1u,
@@ -171,7 +174,12 @@ void log_sampled_trap(const char* event, uint64_t count, uint64_t rip, size_t le
                       "rip=0x%016llx len=%zu total_traps=%llu",
                       static_cast<unsigned long long>(rip), len,
                       static_cast<unsigned long long>(count));
-        bx_log_emit(BX_LOG_INFO, "runtime_veh", event, msg);
+        /*
+         * WARN, not INFO: a trapped guest instruction is a real compatibility
+         * event, and the default level is WARN. The record is already sampled
+         * (first hit, then powers of two), so it is not a hot-path cost.
+         */
+        bx_log_emit(BX_LOG_WARN, "runtime_veh", event, msg);
     }
 }
 
