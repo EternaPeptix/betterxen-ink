@@ -3167,17 +3167,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod zz_mvc {
-    use super::*;
-    #[test]
-    fn probe_module_value_count() {
-        let fx = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
-        let s = Bitstream::parse(fx).unwrap();
-        println!("MVC={} (expect 16)", s.module_value_count());
-    }
-}
-
-#[cfg(test)]
 mod tests_inst_num {
     use super::*;
     use crate::dxil_bitcode::{Atomic64Support, AtomicOp, inspect_bitcode_report};
