@@ -3420,12 +3420,21 @@ mod tests_inst_num {
     }
 
     #[test]
-    fn a_seven_parameter_function_type_lets_the_cas_call_resolve() {
+    fn a_seven_parameter_function_type_lets_a_seven_argument_call_parse() {
         // `dx.op.atomicCompareExchange.i32` takes 7 i32 arguments, and
-        // `parse_call` requires the argument count to match `fnty` exactly.
-        // The fixture's TYPE block has no such signature, so append one:
-        // `i32 (i32 x 7)` at index 24, NUMENTRY 24 -> 25. Then declare the
-        // intrinsic against it and insert a real 7-argument INST_CALL.
+        // `parse_call` requires the argument count to match `fnty` exactly
+        // (more makes the whole module `Unknown`; fewer is
+        // `Invalid("missing argument")`). The fixture's TYPE block has no such
+        // signature, so append one: `i32 (i32 x 7)` at index 24,
+        // NUMENTRY 24 -> 25. Then declare the intrinsic against it and insert
+        // a real 7-argument INST_CALL.
+        //
+        // What this proves is the **arity contract and the record shape**, not
+        // that the reader models the CAS: `dxil_bitcode` resolves only
+        // `dx.op.atomicBinOp.*`, so a `dx.op.atomicCompareExchange.i32` call
+        // parses cleanly and is otherwise ignored. The module's own atomics
+        // therefore still report unchanged because the new call is inert, not
+        // because it was interpreted. Modelling opcode 79 is separate work.
         let baseline_report = inspect_bitcode_report(DXC_ATOMIC64).expect("baseline report");
         assert_eq!(baseline_report.support, Atomic64Support::Present);
         assert!(baseline_report.ops.contains(&AtomicOp::Add));
