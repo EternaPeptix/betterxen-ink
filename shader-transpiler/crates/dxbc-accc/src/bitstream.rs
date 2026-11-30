@@ -3417,31 +3417,3 @@ mod tests_inst_num {
         assert!(report.ops.contains(&AtomicOp::Add));
     }
 }
-
-#[cfg(test)]
-mod zz_accept {
-    use super::*;
-    #[test]
-    fn accept_three_declarations() {
-        let fx = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
-        let mut s = Bitstream::parse(fx).unwrap();
-        let base = crate::dxil_bitcode::inspect_bitcode_report(fx).unwrap();
-        println!("BASE support={:?} ops={:?} n={}", base.support, base.ops, base.ops.len());
-        for (name, ty) in [("dx.op.barrier", 1u64), ("dx.op.barrier", 1), ("dx.op.atomicCompareExchange.i32", 4)] {
-            match s.declare_function(name, ty, 0) {
-                Ok(_) => println!("DECL OK {name}"),
-                Err(e) => println!("DECL ERR {name}: {e:?}"),
-            }
-        }
-        s.assert_span_coverage().expect("coverage");
-        let bytes = s.clone().into_bytes();
-        println!("LEN baseline={} after={}", fx.len(), bytes.len());
-        let re = Bitstream::parse(&bytes).expect("reparse");
-        assert_eq!(re.into_bytes(), bytes, "byte-identical");
-        match crate::dxil_bitcode::inspect_bitcode_report(&bytes) {
-            Ok(r) => println!("AFTER support={:?} ops={:?}", r.support, r.ops),
-            Err(e) => println!("AFTER err={e:?}"),
-        }
-        std::fs::write("/tmp/vbr-out.bc", &bytes).unwrap();
-    }
-}
