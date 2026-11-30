@@ -397,6 +397,7 @@ pub const VOP1_FLOAT: &[(&str, &str)] = &[
     ("v_cvt_f32_u32", "(float)asuint({a})"),
     ("v_cvt_f32_i32", "(float)asint({a})"),
     ("v_sin_f32", "sin({a} * 6.2831853f)"),
+    ("v_rcp_iflag_f32", "(1.0f / {a})"),
     ("v_cos_f32", "cos({a} * 6.2831853f)"),
 ];
 
@@ -415,6 +416,44 @@ pub const SOP2_UINT: &[(&str, &str)] = &[
     ("s_lshr_b32", "({a} >> ({b} & 31u))"),
     ("s_min_u32", "min({a}, {b})"),
     ("s_max_u32", "max({a}, {b})"),
+    // Signed forms: the same bits for add and subtract; signed compare for min and max.
+    ("s_add_i32", "({a} + {b})"),
+    ("s_sub_i32", "({a} - {b})"),
+    ("s_min_i32", "(uint)min((int){a}, (int){b})"),
+    ("s_max_i32", "(uint)max((int){a}, (int){b})"),
+];
+
+/// One-source conversions from a uint expression `{a}` to a float result.
+pub const VOP1_FROM_UINT: &[(&str, &str)] = &[
+    ("v_cvt_f32_ubyte0", "(float)({a} & 0xffu)"),
+    ("v_cvt_f32_ubyte1", "(float)(({a} >> 8) & 0xffu)"),
+    ("v_cvt_f32_ubyte2", "(float)(({a} >> 16) & 0xffu)"),
+    ("v_cvt_f32_ubyte3", "(float)({a} >> 24)"),
+];
+
+/// One-source conversions from a float expression `{a}` to a uint result. v_cvt_u32_f32 rounds
+/// toward zero and clamps as the ISA defines: NaN and negative values give 0, values of 2^32 and
+/// above give 0xffffffff.
+pub const VOP1_TO_UINT: &[(&str, &str)] = &[(
+    "v_cvt_u32_f32",
+    "(isnan({a}) ? 0u : ({a} >= 4294967296.0f ? 0xffffffffu : (uint)max({a}, 0.0f)))",
+)];
+
+/// Three-source integer operations (VOP3 only): `{a}`, `{b}`, `{c}` are uint expressions.
+/// v_bfe_u32 extracts {c}[4:0] bits from bit {b}[4:0]; a width of 0 gives 0.
+pub const VOP3_UINT3: &[(&str, &str)] = &[
+    ("v_lshl_add_u32", "(({a} << ({b} & 31u)) + {c})"),
+    ("v_add_lshl_u32", "(({a} + {b}) << ({c} & 31u))"),
+    ("v_lshl_or_b32", "(({a} << ({b} & 31u)) | {c})"),
+    ("v_and_or_b32", "(({a} & {b}) | {c})"),
+    ("v_or3_b32", "({a} | {b} | {c})"),
+    ("v_xor3_b32", "({a} ^ {b} ^ {c})"),
+    ("v_add3_u32", "({a} + {b} + {c})"),
+    ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
+    (
+        "v_bfe_u32",
+        "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
+    ),
 ];
 
 /// SOPC comparisons that set the scalar condition code `scc`. The template
@@ -687,6 +726,13 @@ fn res_suffix(table: u32, entry: u32) -> String {
 
 fn fill(template: &str, a: &str, b: &str) -> String {
     template.replace("{a}", a).replace("{b}", b)
+}
+
+fn fill3(template: &str, a: &str, b: &str, c: &str) -> String {
+    template
+        .replace("{a}", a)
+        .replace("{b}", b)
+        .replace("{c}", c)
 }
 
 pub struct Translator {
@@ -1633,6 +1679,30 @@ impl Translator {
         if let Some(&(_, t)) = SOP2_UINT.iter().find(|(n, _)| *n == name) {
             return self.sop2(inst, t);
         }
+        if let Some(&(_, t)) = VOP1_FROM_UINT.iter().find(|(n, _)| *n == base)
+            && !suffix.is_empty()
+        {
+            let a = self.source(inst, 0, false)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = asuint({});", fill(t, &a, "")));
+            return Ok(());
+        }
+        if let Some(&(_, t)) = VOP1_TO_UINT.iter().find(|(n, _)| *n == base)
+            && !suffix.is_empty()
+        {
+            let a = self.source(inst, 0, true)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = {};", fill(t, &a, "")));
+            return Ok(());
+        }
+        if let Some(&(_, t)) = VOP3_UINT3.iter().find(|(n, _)| *n == name) {
+            let a = self.source(inst, 0, false)?;
+            let b = self.source(inst, 1, false)?;
+            let c = self.source(inst, 2, false)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = {};", fill3(t, &a, &b, &c)));
+            return Ok(());
+        }
 
         match name {
             "s_mov_b32" => {
@@ -1832,6 +1902,15 @@ impl Translator {
                 ));
             }
             "v_interp_p1_f32_e32" => {}
+            // The value of the first active lane, as a scalar.
+            "v_readfirstlane_b32" => {
+                let a = self.source(inst, 0, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = WaveReadLaneFirst({a});"));
+            }
             // Multiply-add. v_mac/v_mad (GFX10.1 forms the console compiler still emits) are
             // unfused and v_fma* fused; HLSL `mad` lets the compiler choose, as for v_fma_f32.
             "v_mac_f32_e32" | "v_mac_f32_e64" => {

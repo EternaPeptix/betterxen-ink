@@ -538,3 +538,45 @@ fn pixel_outputs_follow_the_export_targets() {
             .contains("only a depth export to mrtz")
     );
 }
+/// Integer, conversion and lane instructions (#716). Encodings from llvm-mc (gfx1030); each
+/// expected line follows the instruction's ISA definition.
+#[test]
+fn integer_conversion_and_lane_instructions() {
+    // (instruction words, register moved to v0 before the export, expected line)
+    let cases: &[(&str, &str, &str)] = &[
+        ("81000201", "7e000200", "s0 = (s1 + s2);"),
+        (
+            "8300c201",
+            "7e000200",
+            "s0 = (uint)min((int)s1, (int)4294967294u);",
+        ),
+        (
+            "7e000f01",
+            "",
+            "v0 = (isnan(asfloat(v1)) ? 0u : (asfloat(v1) >= 4294967296.0f ? 0xffffffffu : (uint)max(asfloat(v1), 0.0f)));",
+        ),
+        ("7e002301", "", "v0 = asuint((float)(v1 & 0xffu));"),
+        ("7e002701", "", "v0 = asuint((float)((v1 >> 16) & 0xffu));"),
+        ("7e005701", "", "v0 = asuint((1.0f / asfloat(v1)));"),
+        ("d7460000 04090501", "", "v0 = ((v1 << (2u & 31u)) + v2);"),
+        (
+            "d5480000 02111101",
+            "",
+            "v0 = (((4u & 31u) == 0u) ? 0u : ((8u & 31u) + (4u & 31u) >= 32u ? (v1 >> (8u & 31u)) : ((v1 >> (8u & 31u)) & ((1u << (4u & 31u)) - 1u))));",
+        ),
+        ("d54a0000 040e0501", "", "v0 = ((v1 & v2) | (~v1 & v3));"),
+        ("d76d0000 000e0501", "", "v0 = (v1 + v2 + s3);"),
+        ("7e080501", "7e000204", "s4 = WaveReadLaneFirst(v1);"),
+    ];
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    for (inst, mov, line) in cases {
+        // PS: <instruction>; [v_mov_b32_e32 v0, sN]; exp mrt0, v0, off, off, off done; s_endpgm
+        let ps = decode(&words(&format!("{inst} {mov} f8000801 00000000 bf810000"))).unwrap();
+        let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{inst}: {e}"));
+        assert!(
+            t.ps_hlsl.contains(&format!("    {line}\n")),
+            "{inst}:\n{}",
+            t.ps_hlsl
+        );
+    }
+}
