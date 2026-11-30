@@ -66,7 +66,16 @@ void write_log_line(const char* line, size_t len) {
             WriteFile(err, line, static_cast<DWORD>(len), &written, nullptr);
         }
     }
-    OutputDebugStringA(line);
+    /*
+     * `OutputDebugStringA` raises a kernel-mode exception that a debugger catches; with none attached
+     * the OS still takes the trip. Sampling once keeps the mirror for an attached debugger without
+     * paying for it per line. A debugger attached later misses the lines written before it, which
+     * the file log covers anyway.
+     */
+    static const bool debugger_attached = IsDebuggerPresent() != FALSE;
+    if (debugger_attached) {
+        OutputDebugStringA(line);
+    }
     if (g_log_lock_ready) {
         LeaveCriticalSection(&g_log_lock);
     }
