@@ -47,19 +47,74 @@ namespace {
  * host-internal and newer interfaces keep working, but the pointer it returns is NOT proxied:
  * that is logged every time so the gap is visible in `bx-cli trace`.
  */
+/*
+ * A failed QI is remembered once per (leaf, IID). Capability probing means a title asks for
+ * interfaces it does not need, and each refused ask used to cost a GUID format, a snprintf, a
+ * process-wide critical section and a WriteFile. A successful-but-unproxied answer is still
+ * logged **every time**: that is a real gap the pointer escapes through, not probe noise.
+ */
+constexpr size_t kQiUnsupportedCap = 256; /* open-addressed slots; a power of two */
+struct QiUnsupported {
+    const char* leaf;
+    GUID iid;
+    bool used;
+};
+QiUnsupported g_qi_unsupported[kQiUnsupportedCap];
+size_t g_qi_unsupported_count = 0;
+SRWLOCK g_qi_unsupported_lock = SRWLOCK_INIT;
+
+size_t qi_hash(const char* leaf, REFIID riid) {
+    const uint64_t p = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(leaf));
+    uint64_t h = (p >> 4) ^ uint64_t{riid.Data1} ^ (uint64_t{riid.Data2} << 32) ^
+                 (uint64_t{riid.Data3} << 48);
+    for (unsigned char b : riid.Data4) {
+        h = (h * 0x100000001B3ull) ^ b;
+    }
+    h ^= h >> 29;
+    return static_cast<size_t>(h) & (kQiUnsupportedCap - 1);
+}
+
+/* Returns true when this (leaf, IID) has not been reported yet. */
+bool first_qi_unsupported(const char* leaf, REFIID riid) {
+    AcquireSRWLockExclusive(&g_qi_unsupported_lock);
+    const size_t start = qi_hash(leaf, riid);
+    bool report = true;
+    for (size_t probe = 0; probe < kQiUnsupportedCap; ++probe) {
+        QiUnsupported& entry = g_qi_unsupported[(start + probe) & (kQiUnsupportedCap - 1)];
+        if (!entry.used) {
+            if (g_qi_unsupported_count < kQiUnsupportedCap) {
+                entry.leaf = leaf;
+                entry.iid = riid;
+                entry.used = true;
+                ++g_qi_unsupported_count;
+            }
+            break;
+        }
+        if (entry.leaf == leaf && entry.iid == riid) {
+            report = false;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_qi_unsupported_lock);
+    return report;
+}
+
 HRESULT query_host_unproxied(IUnknown* host, const char* leaf, REFIID riid, void** ppv) {
     char guid[40];
-    bx_format_guid(riid, guid, sizeof(guid));
     char detail[160];
     HRESULT hr = host ? host->QueryInterface(riid, ppv) : E_NOINTERFACE;
     if (hr == S_OK && *ppv) {
+        bx_format_guid(riid, guid, sizeof(guid));
         std::snprintf(detail, sizeof(detail), "%s iid=%s served by host object without proxy", leaf, guid);
         bx_log_emit(BX_LOG_WARN, "d3d12_xs", "qi_unproxied", detail);
         return S_OK;
     }
     *ppv = nullptr;
-    std::snprintf(detail, sizeof(detail), "%s iid=%s hr=0x%08lx", leaf, guid, static_cast<unsigned long>(hr));
-    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "qi_unsupported", detail);
+    if (first_qi_unsupported(leaf, riid)) {
+        bx_format_guid(riid, guid, sizeof(guid));
+        std::snprintf(detail, sizeof(detail), "%s iid=%s hr=0x%08lx", leaf, guid, static_cast<unsigned long>(hr));
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "qi_unsupported", detail);
+    }
     return FAILED(hr) ? hr : E_NOINTERFACE;
 }
 
