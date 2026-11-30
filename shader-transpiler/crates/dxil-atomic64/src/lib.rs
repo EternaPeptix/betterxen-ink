@@ -1568,3 +1568,72 @@ mod lock_sequence_tests {
         assert_eq!(steps[2].operands[6], 0);
     }
 }
+
+#[cfg(test)]
+mod value_defining_call {
+    use dxbc_accc::bitstream::{
+        Bitstream, CallOperands, InsertPosition, InsertedValueSemantics, RecordTarget,
+    };
+
+    /// A real `dx.op.atomicCompareExchange.i32` call returns `i32`, so it
+    /// **defines** an SSA value. Inserting one must keep the module's atomic
+    /// report intact, and the VBR operand it shifts must be allowed to grow.
+    ///
+    /// `fnty` must match the call's argument count exactly: the reader
+    /// refuses trailing operands, and `DoesNotDefineValue` on a value-defining
+    /// call shifts every later reference, which loses the atomics.
+    #[test]
+    fn a_value_defining_inst_call_preserves_the_atomic_report() {
+        let fixture = include_bytes!("../../dxbc-accc/tests/fixtures/dxc_atomic64_buffer.bc");
+        let baseline = dxbc_accc::dxil_bitcode::inspect_bitcode_report(fixture).expect("baseline");
+        let mut s = Bitstream::parse(fixture).expect("parse");
+        // TYPE 4 is `i32 (i32, i32)`: 2 params, so the call takes 2 args.
+        s.declare_function("dx.op.atomicCompareExchange.i32", 4, 0)
+            .expect("declare");
+        let call_index = s
+            .records()
+            .enumerate()
+            .find(|(_, r)| r.code == 34)
+            .map(|(i, _)| i)
+            .expect("a call");
+        let inst_num = s.inst_num_at(call_index).expect("inst_num");
+        let target = s
+            .records()
+            .nth(call_index)
+            .map(|r| RecordTarget {
+                block_id: r.block_id,
+                code: r.code,
+                occurrence: r.occurrence,
+            })
+            .expect("target");
+        let args: Vec<u64> = (0..2).map(|_| inst_num - 31).collect();
+        s.insert_call(
+            target,
+            InsertPosition::Before,
+            CallOperands {
+                attr: 0,
+                cc: 1 << 15,
+                function_type_id: 4,
+                callee_raw: inst_num - 6,
+                args: &args,
+            },
+            InsertedValueSemantics::DefinesValues {
+                count: 1,
+                first_value_id: inst_num,
+            },
+        )
+        .expect("the value-defining insertion succeeds once a VBR may grow");
+        s.assert_span_coverage().expect("coverage");
+        let bytes = s.into_bytes();
+        assert_eq!(
+            Bitstream::parse(&bytes).expect("reparse").into_bytes(),
+            bytes,
+            "byte-identical round trip"
+        );
+        let after = dxbc_accc::dxil_bitcode::inspect_bitcode_report(&bytes).expect("report");
+        assert_eq!(after.support, baseline.support);
+        assert_eq!(after.ops, baseline.ops);
+        assert_eq!(after.atomic_targets, baseline.atomic_targets);
+        assert_eq!(after.unresolved, baseline.unresolved);
+    }
+}
