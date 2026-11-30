@@ -296,6 +296,14 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
             return S_OK;
         }
         default:
+            /* A container the classifier could not name, but which carries a
+               DXIL chunk, carries a `NOBC` header-only placeholder rather than
+               a bitstream. Handing it on lets a bitcode-less DXIL reach a
+               D3DMetal pipeline, so refuse it instead (#702 adoption). */
+            if (info.dxil_chunk_size != 0) {
+                log_gate(pso_kind, stage, len, &info, &constraints, "reject_unclassified_dxil", E_NOTIMPL);
+                return E_NOTIMPL;
+            }
             log_gate(pso_kind, stage, len, &info, &constraints, "pass_original", S_OK);
             return S_OK;
     }
