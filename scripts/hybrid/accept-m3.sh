@@ -16,7 +16,9 @@
 #   test_xcrdapi           0 pass / 1 fail
 #   test_xcrdapi_xbox      0 pass / 1 fail
 #   test_xcrdapi_abi       0 pass / 1 fail
-#   d3d12-multiqueue  0 pass / 1 fail / 77 unavailable / 3 usage
+#   d3d12-multiqueue       0 pass / 1 fail / 77 unavailable / 3 usage
+#   test_console_cache     0 pass / 1 fail   (the HLSL disk cache; no device needed)
+#   test_wave_lanes        0 pass / 1 fail   (the carried wave lanes; no device needed)
 #
 # Needs CrossOver 26.3+ with an existing win11_64 bottle, Rosetta 2, and the shim set
 # built by scripts/build-shims.sh. D3DMetal is the only backend that runs SM 6.6 DXIL,
@@ -58,7 +60,8 @@ skip() { echo "UNAVAILABLE $1"; unavailable=1; }
 
 # Both fixture families are run so the receipt covers the whole M3 gate, not one lane.
 # test_dxil_normalize is a native Rust test, not a PE32+ guest, so it runs separately.
-FIXTURES="test_xg_xs test_shader_gate test_xcrdapi test_xcrdapi_xbox test_xcrdapi_abi d3d12-multiqueue"
+FIXTURES="test_xg_xs test_shader_gate test_xcrdapi test_xcrdapi_xbox test_xcrdapi_abi \
+          d3d12-multiqueue test_console_cache test_wave_lanes"
 
 for name in $FIXTURES; do
     exe="$BIN/$name.exe"
@@ -67,8 +70,20 @@ for name in $FIXTURES; do
         continue
     fi
     # bx-cli isolates the child environment by default; the guest needs nothing else.
-    "$ROOT/target/release/bx-cli" run --bottle "$BOTTLE" --backend "$BACKEND" \
-        --shims "$BIN" --log "$LOG" --exe "$exe" >"$OUT/$name.out" 2>&1
+    # `test_console_cache` and `test_wave_lanes` exercise the opt-in console-shader
+    # path, which is unreachable unless `BX_CONSOLE_SHADERS=1`. Without it they would
+    # pass vacuously, so the flag is set for those two and only those two: the rest of
+    # the receipt must reflect the default configuration a title would see.
+    case $name in
+        test_console_cache|test_wave_lanes)
+            BX_CONSOLE_SHADERS=1 "$ROOT/target/release/bx-cli" run --bottle "$BOTTLE" --backend "$BACKEND" \
+                --shims "$BIN" --log "$LOG" --exe "$exe" >"$OUT/$name.out" 2>&1
+            ;;
+        *)
+            "$ROOT/target/release/bx-cli" run --bottle "$BOTTLE" --backend "$BACKEND" \
+                --shims "$BIN" --log "$LOG" --exe "$exe" >"$OUT/$name.out" 2>&1
+            ;;
+    esac
     status=$?
     case $status in
         0)   ok "$name (0)"
