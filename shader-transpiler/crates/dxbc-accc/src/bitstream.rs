@@ -82,6 +82,10 @@ const TYPE_BLOCK_ID: u64 = 17;
 const TYPE_CODE_NUMENTRY: u64 = 1;
 /// `TYPE_CODE_FUNCTION`, a function-signature record.
 const TYPE_CODE_FUNCTION: u64 = 21;
+/// `TYPE_CODE_FUNCTION_OLD`, the pre-LLVM-3.0 function-signature record.
+const TYPE_CODE_FUNCTION_OLD: u64 = 9;
+/// `TYPE_CODE_STRUCT_NAME`, which names the next struct and takes no slot.
+const TYPE_CODE_STRUCT_NAME: u64 = 19;
 pub const FUNC_CODE_INST_CALL: u64 = 34;
 /// `CALL_EXPLICIT_TYPE`, an LLVM `CallMarkersFlags` bit.
 pub const CALL_EXPLICIT_TYPE: u64 = 1 << 15;
@@ -931,19 +935,44 @@ impl Bitstream {
     /// compute a correct `raw` for a record it is about to insert before
     /// `record_index` without re-deriving the model.
     ///
-    /// ## Zero-parameter function bodies only — a measured limit
+    /// ## Function parameters
     ///
-    /// A function body's value list also begins with **one value per
-    /// function parameter**, which the DXIL reader pushes before the body
-    /// (`dxil_bitcode.rs`, the `for type_id in params` loop). This crate's
-    /// bitstream layer does not parse the `TYPE` block, so it cannot recover
-    /// the parameter count and does **not** add it. On
-    /// `dxc_atomic64_buffer.bc` — whose `main` takes no parameters — the
-    /// result is exact. On `dx64.bc`, whose `main` takes 5, the answer is
-    /// low by 5 and must not be trusted. Add the parameter count at the call
-    /// site, or extend this method when the `TYPE` block is parsed here.
+    /// A function body's value list begins with **one value per function
+    /// parameter**, which the DXIL reader pushes before the body
+    /// (`dxil_bitcode.rs`'s `for type_id in params` loop in
+    /// `parse_function`). This method adds them: it reads each
+    /// `MODULE_CODE_FUNCTION`'s `type_id` and takes the parameter count from
+    /// that FUNCTION type (`[vararg, return_type, param × N]`, so the operand
+    /// count minus two). Type slots are taken in order, and `STRUCT_NAME` —
+    /// which names the following `STRUCT_NAMED` — takes none, matching
+    /// [`Bitstream::append_function_type`] and `dxil_bitcode::parse_types`.
+    ///
+    /// The `type_id` slot depends on the module version:
+    /// `module_version == 1` uses the legacy 15-operand layout
+    /// `[type_id, cc, isproto, …]`, while version 2+ prefixes the `STRTAB`
+    /// name, `[name_offset, name_len, type_id, …]`.
+    ///
+    /// **Measured:** `dxc_atomic64_buffer.bc` (zero-parameter `main`) still
+    /// gives **35** at the first `INST_CALL` and **54** at the last;
+    /// `dx64.bc` (5 parameters) now gives **11**, which is the reader's own
+    /// `next_value` there — it returned **6** before this method counted
+    /// parameters. `dx32.bc` returns **9**.
+    ///
+    /// ## Refusals
+    ///
+    /// Returns `None` rather than guessing when a function's `type_id` is not
+    /// a `TYPE_CODE_FUNCTION` record, when a body has no matching module
+    /// declaration, or when `record_index` is out of range. It does **not**
+    /// fall back to the zero-parameter answer.
+    ///
+    /// Remaining limit: a body is matched to the next non-declaration
+    /// `MODULE_CODE_FUNCTION`, as the reader does, so a stream whose bodies
+    /// are not in declaration order is refused (`None`) rather than
+    /// mis-numbered.
     pub fn inst_num_at(&self, record_index: usize) -> Option<u64> {
+        let params = self.function_parameter_counts()?;
         let mut next_value = self.module_value_count();
+        let mut definitions = params.into_iter();
         let mut in_function = false;
         for (index, record) in self.records.iter().enumerate() {
             if index == record_index {
@@ -951,7 +980,14 @@ impl Bitstream {
             }
             match record.block_id {
                 Some(FUNCTION_BLOCK_ID) => {
-                    in_function = true;
+                    if !in_function {
+                        in_function = true;
+                        // LLVM emits a body only for a definition, and the
+                        // DXIL reader matches each body to the next
+                        // non-declaration. A body's value list starts with one
+                        // value per parameter (`dxil_bitcode::parse_function`).
+                        next_value += definitions.next()??;
+                    }
                     // DECLAREBLOCKS defines no value; the other instruction
                     // codes follow `function_record_value_count`.
                     next_value += u64::from(function_record_value_count(record));
@@ -966,6 +1002,57 @@ impl Bitstream {
             }
         }
         None
+    }
+
+    /// The parameter count of each `MODULE_CODE_FUNCTION`'s FUNCTION type, in
+    /// stream order, or `None` for a declaration and for a function whose
+    /// `type_id` is not a `TYPE_CODE_FUNCTION` record.
+    ///
+    /// This reproduces `dxil_bitcode`'s model: TYPE-block records take slots
+    /// in order (`STRUCT_NAME` names the next struct and takes none), and a
+    /// `TYPE_CODE_FUNCTION` record is `[vararg, return_type, param × N]`, so
+    /// its parameter count is its operand count minus two.
+    fn function_parameter_counts(&self) -> Option<Vec<Option<u64>>> {
+        // The record code and operands of every TYPE slot, in order.
+        let mut slots: Vec<(u64, Vec<u64>)> = Vec::new();
+        for record in self.records.iter() {
+            if record.block_id != Some(TYPE_BLOCK_ID) || record.code == TYPE_CODE_NUMENTRY {
+                continue;
+            }
+            if record.code == TYPE_CODE_STRUCT_NAME {
+                continue;
+            }
+            slots.push((record.code, record.operands.clone()));
+        }
+        let mut counts = Vec::new();
+        for record in self.records.iter() {
+            if record.block_id != Some(MODULE_BLOCK_ID) || record.code != MODULE_CODE_FUNCTION {
+                continue;
+            }
+            // `module_version == 1` uses the legacy 15-operand layout
+            // `[type_id, cc, isproto, ...]`. Version 2+ prefixes the STRTAB
+            // name (`[name_offset, name_len, type_id, ...]`), exactly as
+            // `dxil_bitcode::parse_function_record` consumes it.
+            let type_id = if self.module_version().unwrap_or(0) >= 2 {
+                *record.operands.get(2)?
+            } else {
+                *record.operands.first()?
+            };
+            let type_id = usize::try_from(type_id).ok()?;
+            let (code, operands) = slots.get(type_id)?;
+            if *code != TYPE_CODE_FUNCTION && *code != TYPE_CODE_FUNCTION_OLD {
+                return None;
+            }
+            let header = if *code == TYPE_CODE_FUNCTION_OLD {
+                3
+            } else {
+                2
+            };
+            counts.push(Some(
+                u64::try_from(operands.len().checked_sub(header)?).ok()?,
+            ));
+        }
+        Some(counts)
     }
 
     fn record_target(record: &BitstreamRecord) -> RecordTarget {
@@ -3366,11 +3453,12 @@ mod tests_inst_num {
     }
 
     #[test]
-    fn inst_num_at_does_not_include_function_parameters() {
-        // A measured limit, pinned so it cannot be mistaken for exact. The DXIL
-        // reader pushes one value per function parameter before the body;
-        // `inst_num_at` cannot, because this layer does not parse the TYPE
-        // block. `dx64.bc`'s `main` takes 5, so the answer is low by 5.
+    fn inst_num_at_includes_function_parameters() {
+        // `dx64.bc`'s `main` takes **5** parameters. The DXIL reader pushes one
+        // value per parameter before the body, so its `next_value` at the first
+        // `INST_CALL` is **11**: 2 module values + 5 parameters + 4
+        // function-level constants. `inst_num_at` must agree — it returned **6**
+        // before it counted parameters, which was low by exactly 5.
         let stream = Bitstream::parse(DX64_FOR_PARAMS).expect("parse");
         let first_call = stream
             .records()
@@ -3378,16 +3466,11 @@ mod tests_inst_num {
             .find(|(_, record)| record.block_id == Some(12) && record.code == 34)
             .map(|(index, _)| index)
             .expect("dx64 has an INST_CALL");
-        // dx64's module value count is 2 and its function-level constants add
-        // 4, so the writer reaches 6. The reader reaches 11 there: 2 module
-        // values + 5 parameters + 4 constants. The gap of 5 is the parameter
-        // count exactly.
         assert_eq!(stream.module_value_count(), 2);
-        assert_eq!(stream.inst_num_at(first_call), Some(6));
         assert_eq!(
-            stream.inst_num_at(first_call).unwrap() + 5,
-            11,
-            "low by the 5 parameters of dx64's main, whose reader inst_num is 11"
+            stream.inst_num_at(first_call),
+            Some(11),
+            "2 module values + 5 parameters + 4 constants = 11, the reader's next_value"
         );
     }
 
