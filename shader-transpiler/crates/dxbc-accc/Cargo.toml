@@ -8,5 +8,8 @@ rust-version.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[dependencies]
+gfx10-translate = { path = "../gfx10-translate" }
+
 [lints]
 workspace = true
