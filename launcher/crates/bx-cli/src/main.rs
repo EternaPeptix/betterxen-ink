@@ -69,6 +69,10 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
+       bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]   Translate a console VS/PS pair to HLSL (gfx10-translate); <layout> is the root signature's parameters, e.g. T,S:0:0,C2:1:0,B:2:0[,mem]\n\
+       bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* shaders\n\
+       bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>] [--dxc-dir <dir>]   Remember where the target build, the GDK, the target build's Ghidra results and open-source DXC are on this machine (saved outside the repository); --find searches the home folder for them\n\
+       bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)]\n\
        (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix)\n"
@@ -140,6 +144,683 @@ fn cmd_doctor() -> ExitCode {
             .unwrap_or("missing (brew install mingw-w64)")
     );
     ExitCode::SUCCESS
+}
+
+/// One preflight requirement: its name and what was found, or why it is not met.
+type Requirement = (&'static str, Result<String, String>);
+
+/// A check of one local setting: what was found, or why it is not usable.
+type SettingCheck = fn(Option<&str>) -> Result<String, String>;
+
+/// The GDK header BetterXen's Xbox-layout tables are generated from. Finding it under
+/// `BX_GDK_ROOT` is the evidence that the GDK is really there. The walk is bounded so a wrong
+/// root (a home directory, say) cannot make preflight crawl a disk.
+const GDK_MARKER: &str = "d3d12_xs.h";
+
+fn find_gdk_marker(root: &Path) -> Option<PathBuf> {
+    const MAX_DEPTH: usize = 8;
+    const MAX_ENTRIES: usize = 200_000;
+    let mut seen = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return None;
+            }
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_file() && entry.file_name() == GDK_MARKER {
+                return Some(path);
+            }
+            if kind.is_dir() && depth < MAX_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Where this machine's local settings live: outside every checkout, so they cannot be
+/// committed, and shared by every worktree, shell and agent session of this user.
+fn local_config_path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(base.join("betterxen").join("local.conf"))
+}
+
+/// `key = value` lines; `#` starts a comment. Unknown keys are kept by [`write_local_config`].
+fn parse_local_config(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            Some((key.trim().to_owned(), value.trim().to_owned()))
+        })
+        .collect()
+}
+
+fn read_local_config(path: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(path)
+        .map(|text| parse_local_config(&text))
+        .unwrap_or_default()
+}
+
+fn write_local_config(path: &Path, values: &BTreeMap<String, String>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut text = String::from(
+        "# BetterXen local settings for this machine (written by `bx-cli setup`).\n\
+         # Never commit this file or its contents.\n",
+    );
+    for (key, value) in values {
+        let _ = writeln!(text, "{key} = {value}");
+    }
+    fs::write(path, text)
+}
+
+/// A local setting: the environment variable wins (a one-off override), then the saved file.
+fn local_setting(env_name: &str, key: &str, config: &BTreeMap<String, String>) -> Option<String> {
+    env::var(env_name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| config.get(key).cloned())
+}
+
+const TARGET_EXE_KEY: &str = "target_exe";
+const GDK_ROOT_KEY: &str = "gdk_root";
+const GHIDRA_RESULTS_KEY: &str = "ghidra_results";
+const DXC_DIR_KEY: &str = "dxc_dir";
+
+/// The static-analysis results of the target build, recognised by structure: a folder with the
+/// run's `RUN_REPORT.md`, a `decompiled/` folder, and `exports/<program>/` folders each holding a
+/// `manifest.json` (naming the program) and a `functions.csv`.
+const GHIDRA_REPORT: &str = "RUN_REPORT.md";
+
+/// The `"program"` value of an exports manifest, read without a JSON parser.
+fn manifest_program(text: &str) -> Option<String> {
+    let rest = &text[text.find("\"program\"")? + "\"program\"".len()..];
+    let rest = rest
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_owned())
+}
+
+/// The programs a Ghidra results folder covers, or `None` when it is not one.
+fn ghidra_programs(root: &Path) -> Option<Vec<String>> {
+    if !root.join(GHIDRA_REPORT).is_file() || !root.join("decompiled").is_dir() {
+        return None;
+    }
+    let mut programs = Vec::new();
+    for entry in fs::read_dir(root.join("exports")).ok()?.flatten() {
+        let dir = entry.path();
+        if !dir.join("functions.csv").is_file() {
+            continue;
+        }
+        if let Some(program) = fs::read_to_string(dir.join("manifest.json"))
+            .ok()
+            .and_then(|text| manifest_program(&text))
+        {
+            programs.push(program);
+        }
+    }
+    (!programs.is_empty()).then_some(programs)
+}
+
+/// Whether the results cover the executable at `target` (by its file name, compared on this
+/// machine only).
+fn ghidra_covers(root: &Path, target: &Path) -> bool {
+    let Some(name) = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    ghidra_programs(root)
+        .is_some_and(|programs| programs.iter().any(|p| p.to_ascii_lowercase() == name))
+}
+
+/// An Xbox Series title's executable is recognised by structure, never by name: a large PE32+
+/// file that imports the console's D3D12 library. BetterXen's own test executables import it
+/// too, but they are small and live in build folders the search skips.
+const TITLE_IMPORT: &str = "d3d12_xs.dll";
+const TITLE_MIN_BYTES: u64 = 16 << 20;
+
+fn looks_like_title(path: &Path) -> bool {
+    let large = fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= TITLE_MIN_BYTES);
+    if !large {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    probe_pe32_plus(&bytes).is_ok_and(|pe| {
+        pe.imports
+            .keys()
+            .any(|dll| dll.eq_ignore_ascii_case(TITLE_IMPORT))
+    })
+}
+
+/// The folder to remember for a GDK header found at `header`: the first folder below a
+/// well-known top-level folder of `home` (Documents, Downloads, ...), or below `home` itself.
+fn gdk_root_for(home: &Path, header: &Path) -> Option<PathBuf> {
+    const TOP_LEVEL: &[&str] = &["Documents", "Downloads", "Desktop", "Developer", "Projects"];
+    let relative = header.strip_prefix(home).ok()?;
+    let mut parts = relative.components();
+    let first = parts.next()?.as_os_str().to_owned();
+    let mut root = home.join(&first);
+    if TOP_LEVEL.iter().any(|name| first == *name) {
+        root = root.join(parts.next()?.as_os_str());
+    }
+    (root.is_dir() && root != header).then_some(root)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Found {
+    gdk_roots: Vec<PathBuf>,
+    target_exes: Vec<PathBuf>,
+    ghidra_results: Vec<PathBuf>,
+    /// The search gave up before visiting everything.
+    truncated: bool,
+}
+
+/// Searches `home` for the GDK (by its header) and for Xbox Series executables (by structure).
+/// Hidden folders, `Library`, application bundles and build folders are skipped, and the walk is
+/// bounded so it always ends.
+fn search_for_materials(home: &Path) -> Found {
+    const MAX_DEPTH: usize = 14;
+    const MAX_ENTRIES: usize = 3_000_000;
+    const SKIP: &[&str] = &[
+        "Library",
+        "node_modules",
+        "target",
+        "build-shims",
+        "Applications",
+    ];
+    let mut found = Found::default();
+    let mut seen = 0usize;
+    let mut stack = vec![(home.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                found.truncated = true;
+                return found;
+            }
+            let name = entry.file_name();
+            let name_text = name.to_string_lossy();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                let skip = name_text.starts_with('.')
+                    || name_text.ends_with(".app")
+                    || name_text.ends_with(".photoslibrary")
+                    || SKIP.iter().any(|s| name_text == *s);
+                if !skip && depth < MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if kind.is_file() {
+                if name_text == GHIDRA_REPORT {
+                    if let Some(dir) = path.parent()
+                        && ghidra_programs(dir).is_some()
+                    {
+                        found.ghidra_results.push(dir.to_path_buf());
+                    }
+                } else if name_text == GDK_MARKER {
+                    if let Some(root) = gdk_root_for(home, &path)
+                        && !found.gdk_roots.contains(&root)
+                        && check_gdk_root(root.to_str()).is_ok()
+                    {
+                        found.gdk_roots.push(root);
+                    }
+                } else if name_text.to_ascii_lowercase().ends_with(".exe")
+                    && looks_like_title(&path)
+                {
+                    found.target_exes.push(path);
+                }
+            }
+        }
+    }
+    found.gdk_roots.sort();
+    found.target_exes.sort();
+    found.ghidra_results.sort();
+    // The GDK ships tools that import the same library; they are not titles.
+    let roots = found.gdk_roots.clone();
+    found
+        .target_exes
+        .retain(|exe| !roots.iter().any(|root| exe.starts_with(root)));
+    found.target_exes = distinct_builds(std::mem::take(&mut found.target_exes));
+    found
+}
+
+fn content_hash(path: &Path) -> Option<(u64, u64)> {
+    let bytes = fs::read(path).ok()?;
+    // FNV-1a: only to tell copies of one file from different files, never recorded anywhere.
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+    });
+    Some((bytes.len() as u64, hash))
+}
+
+/// How many of the DLLs an executable imports are present in its own folder. A title ships some
+/// of its DLLs beside it, so the real installation scores higher than a stray copy of the file.
+fn companion_dlls(path: &Path) -> usize {
+    let Some(dir) = path.parent() else {
+        return 0;
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return 0;
+    };
+    let Ok(pe) = probe_pe32_plus(&bytes) else {
+        return 0;
+    };
+    let present: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    pe.imports
+        .keys()
+        .filter(|dll| present.contains(&dll.to_ascii_lowercase()))
+        .count()
+}
+
+/// Byte-identical copies are one build. Of the copies, the one with the most of its imported
+/// DLLs beside it is kept: that is the installation, and the others are stray copies of the file.
+fn distinct_builds(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    distinct_builds_by(candidates, companion_dlls)
+}
+
+fn distinct_builds_by(candidates: Vec<PathBuf>, siblings: impl Fn(&Path) -> usize) -> Vec<PathBuf> {
+    let mut builds: Vec<((u64, u64), PathBuf)> = Vec::new();
+    for path in candidates {
+        let Some(identity) = content_hash(&path) else {
+            continue;
+        };
+        match builds.iter_mut().find(|(known, _)| *known == identity) {
+            Some((_, kept)) => {
+                if siblings(&path) > siblings(kept) {
+                    *kept = path;
+                }
+            }
+            None => builds.push((identity, path)),
+        }
+    }
+    builds.into_iter().map(|(_, path)| path).collect()
+}
+
+/// `bx-cli setup --find`: fills in whichever of the two settings is not already valid. A GDK is
+/// a GDK, so the first one found is used. A target build is saved only when exactly one is found:
+/// which build to use is the collaborator's choice, not the tool's.
+fn find_materials(config: &mut BTreeMap<String, String>) -> bool {
+    let need_target = check_target_exe(config.get(TARGET_EXE_KEY).map(String::as_str)).is_err();
+    let need_gdk = check_gdk_root(config.get(GDK_ROOT_KEY).map(String::as_str)).is_err();
+    let need_ghidra = check_ghidra_for_target(
+        config.get(GHIDRA_RESULTS_KEY).map(String::as_str),
+        config.get(TARGET_EXE_KEY).map(String::as_str),
+    )
+    .is_err();
+    if !need_target && !need_gdk && !need_ghidra {
+        return false;
+    }
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        eprintln!("--find: no HOME to search");
+        return false;
+    };
+    println!(
+        "Searching the home folder for the GDK, the target build and its Ghidra results (this can take a minute)..."
+    );
+    let found = search_for_materials(&home);
+    let mut changed = false;
+    if need_gdk {
+        match found.gdk_roots.first() {
+            Some(root) => {
+                config.insert(GDK_ROOT_KEY.to_owned(), root.to_string_lossy().into_owned());
+                changed = true;
+                println!("  GDK          : found and saved");
+            }
+            None => println!("  GDK          : not found in the home folder"),
+        }
+    }
+    if need_target {
+        match found.target_exes.as_slice() {
+            [only] => {
+                config.insert(
+                    TARGET_EXE_KEY.to_owned(),
+                    only.to_string_lossy().into_owned(),
+                );
+                changed = true;
+                println!("  target build : found and saved");
+            }
+            [] => println!("  target build : no Xbox Series executable found in the home folder"),
+            several => {
+                println!(
+                    "  target build : {} Xbox Series executables found; choose one with --target-exe:",
+                    several.len()
+                );
+                for path in several {
+                    println!("    {}", path.display());
+                }
+            }
+        }
+    }
+    if need_ghidra {
+        // Results are only useful for the build being worked on: the first that covers it.
+        let target = config.get(TARGET_EXE_KEY).map(PathBuf::from);
+        let covering = target
+            .as_deref()
+            .and_then(|t| found.ghidra_results.iter().find(|r| ghidra_covers(r, t)));
+        match (covering, target.is_some(), found.ghidra_results.is_empty()) {
+            (Some(results), _, _) => {
+                config.insert(
+                    GHIDRA_RESULTS_KEY.to_owned(),
+                    results.to_string_lossy().into_owned(),
+                );
+                changed = true;
+                println!("  Ghidra results: found and saved");
+            }
+            (None, false, _) => {
+                println!("  Ghidra results: set the target build first, then run --find again")
+            }
+            (None, true, true) => println!("  Ghidra results: not found in the home folder"),
+            (None, true, false) => {
+                println!("  Ghidra results: found, but none covers the target build")
+            }
+        }
+    }
+    if found.truncated {
+        println!("  (the search stopped early: the home folder has too many entries)");
+    }
+    changed
+}
+
+/// `bx-cli setup`: checks the given paths with the same rules as preflight and remembers them.
+/// `--find` searches the home folder for whatever is not set. With no arguments it shows what
+/// is saved, as present or missing, without printing a path.
+fn cmd_setup(args: &[String]) -> ExitCode {
+    let Some(path) = local_config_path() else {
+        eprintln!("error: no HOME or XDG_CONFIG_HOME to keep local settings in");
+        return ExitCode::FAILURE;
+    };
+    let mut config = read_local_config(&path);
+    let mut i = 0;
+    let mut changed = false;
+    let mut find = false;
+    while i < args.len() {
+        if args[i] == "--find" {
+            find = true;
+            i += 1;
+            continue;
+        }
+        let (key, check): (&str, SettingCheck) = match args[i].as_str() {
+            "--target-exe" => (TARGET_EXE_KEY, check_target_exe),
+            "--gdk-root" => (GDK_ROOT_KEY, check_gdk_root),
+            "--ghidra-results" => (GHIDRA_RESULTS_KEY, check_ghidra_results),
+            "--dxc-dir" => (DXC_DIR_KEY, check_dxc_dir),
+            other => {
+                eprintln!("error: unknown argument: {other}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(value) = args.get(i + 1) else {
+            eprintln!("error: {} needs a path", args[i]);
+            return ExitCode::FAILURE;
+        };
+        // Saved as an absolute path, so it means the same thing from every directory.
+        let absolute = fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
+        let absolute = absolute.to_string_lossy().into_owned();
+        if let Err(why) = check(Some(&absolute)) {
+            eprintln!("error: {} was not saved: {why}", args[i]);
+            return ExitCode::FAILURE;
+        }
+        config.insert(key.to_owned(), absolute);
+        changed = true;
+        i += 2;
+    }
+    if find {
+        changed |= find_materials(&mut config);
+    }
+    if changed && let Err(e) = write_local_config(&path, &config) {
+        eprintln!("error: could not save local settings: {e}");
+        return ExitCode::FAILURE;
+    }
+    let state = |key: &str, check: SettingCheck| match config.get(key) {
+        Some(value) => check(Some(value)).unwrap_or_else(|why| format!("saved, but {why}")),
+        None => "not set".to_owned(),
+    };
+    println!(
+        "Local settings ({}):",
+        if changed { "saved" } else { "unchanged" }
+    );
+    println!(
+        "  target build : {}",
+        state(TARGET_EXE_KEY, check_target_exe)
+    );
+    println!("  GDK          : {}", state(GDK_ROOT_KEY, check_gdk_root));
+    println!(
+        "  Ghidra results: {}",
+        state(GHIDRA_RESULTS_KEY, check_ghidra_results)
+    );
+    println!("  DXC          : {}", state(DXC_DIR_KEY, check_dxc_dir));
+    println!("They are kept outside the repository. Run `bx-cli preflight` to check everything.");
+    ExitCode::SUCCESS
+}
+
+/// The target build: the setting must name a readable PE file.
+fn check_target_exe(value: Option<&str>) -> Result<String, String> {
+    let path = value.filter(|v| !v.is_empty()).ok_or(
+        "not set; run `bx-cli setup --find`, or `bx-cli setup --target-exe <path to the target build's executable>`",
+    )?;
+    let mut magic = [0u8; 2];
+    let read = fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic));
+    match read {
+        Ok(()) if &magic == b"MZ" => Ok("present".to_owned()),
+        Ok(()) => Err("the saved path does not name a Windows executable".to_owned()),
+        Err(e) => Err(format!("the saved path cannot be read: {e}")),
+    }
+}
+
+/// The Ghidra results: the setting must be a results folder (see [`ghidra_programs`]).
+fn check_ghidra_results(value: Option<&str>) -> Result<String, String> {
+    let root = value.filter(|v| !v.is_empty()).ok_or(
+        "not set; run `bx-cli setup --find`, or `bx-cli setup --ghidra-results <folder with RUN_REPORT.md, exports/ and decompiled/>`",
+    )?;
+    match ghidra_programs(Path::new(root)) {
+        Some(programs) => Ok(format!("present ({} programs analysed)", programs.len())),
+        None => Err("that folder is not a Ghidra results folder (RUN_REPORT.md, exports/*/manifest.json, decompiled/)".to_owned()),
+    }
+}
+
+/// Preflight's view of the Ghidra results: present, and covering the configured target build.
+fn check_ghidra_for_target(results: Option<&str>, target: Option<&str>) -> Result<String, String> {
+    let found = check_ghidra_results(results)?;
+    match target.filter(|t| !t.is_empty()) {
+        Some(target)
+            if ghidra_covers(Path::new(results.unwrap_or_default()), Path::new(target)) =>
+        {
+            Ok(found)
+        }
+        Some(_) => {
+            Err("the results do not cover the configured target build's executable".to_owned())
+        }
+        None => Err("cannot be matched: the target build is not set".to_owned()),
+    }
+}
+
+/// Open-source DXC: the setting must be a folder that contains a PC `dxcompiler.dll`
+/// exporting `DxcCreateInstance`.
+fn check_dxc_dir(value: Option<&str>) -> Result<String, String> {
+    let dir = value.filter(|v| !v.is_empty()).ok_or(
+        "not set (optional; GDK dxcompiler.dll used as fallback, or run `bx-cli setup --dxc-dir <folder with dxcompiler.dll>`)",
+    )?;
+    let path = Path::new(dir);
+    if !path.is_dir() {
+        return Err("the saved path is not a folder".to_owned());
+    }
+    match gdk_libs::find_dxc(path) {
+        Some(_) => Ok("present (dxcompiler.dll found)".to_owned()),
+        None => Err("no PC dxcompiler.dll exporting DxcCreateInstance under it".to_owned()),
+    }
+}
+
+/// The GDK: the setting must be a folder that contains the GDK's `d3d12_xs.h`.
+fn check_gdk_root(value: Option<&str>) -> Result<String, String> {
+    let root = value
+        .filter(|v| !v.is_empty())
+        .ok_or("not set; run `bx-cli setup --find`, or `bx-cli setup --gdk-root <folder that holds the GDK>`")?;
+    let root = Path::new(root);
+    if !root.is_dir() {
+        return Err("the saved path is not a folder".to_owned());
+    }
+    match find_gdk_marker(root) {
+        Some(_) => Ok(format!("present ({GDK_MARKER} found)")),
+        None => Err(format!(
+            "no {GDK_MARKER} under it: that folder does not hold the GDK"
+        )),
+    }
+}
+
+/// Free space on the volume holding `path`, in GiB.
+fn free_gib(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a zeroed out-parameter
+    // that statvfs fills on success.
+    let stat = unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(c_path.as_ptr(), &raw mut stat) == 0).then_some(stat)
+    }?;
+    Some(u64::from(stat.f_bavail).saturating_mul(stat.f_frsize) / (1 << 30))
+}
+
+const MIN_FREE_GIB: u64 = 10;
+
+fn render_preflight(requirements: &[Requirement]) -> (String, bool) {
+    let mut out = String::from("=== BetterXen Preflight ===\n");
+    let mut ready = true;
+    for (name, result) in requirements {
+        match result {
+            Ok(found) => {
+                let _ = writeln!(out, "ok       {name:<22}: {found}");
+            }
+            Err(why) => {
+                ready = false;
+                let _ = writeln!(out, "MISSING  {name:<22}: {why}");
+            }
+        }
+    }
+    out.push_str(if ready {
+        "Ready to work.\n"
+    } else {
+        "Not ready. Fix what you can yourself (AGENTS.md section 0, step 1): `bx-cli setup --find` for the \
+         target build, the GDK and the Ghidra results, Homebrew for missing tools, your own scratch files for disk space. \
+         Stop only for what is not on this machine.\n"
+    });
+    (out, ready)
+}
+
+/// `bx-cli preflight`: everything AGENTS.md section 0 requires before any work. Unlike `doctor`,
+/// which only reports, this fails when something is missing.
+fn cmd_preflight() -> ExitCode {
+    let arch = run_capture("uname", &["-m"]).unwrap_or_default();
+    let crossover = run_capture(
+        "defaults",
+        &[
+            "read",
+            "/Applications/CrossOver.app/Contents/Info.plist",
+            "CFBundleShortVersionString",
+        ],
+    );
+    let d3dmetal = Path::new(
+        "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/D3DMetal.framework",
+    )
+    .exists();
+    let mingw = run_capture("which", &["x86_64-w64-mingw32-g++"]);
+    let free = env::current_dir().ok().and_then(|dir| free_gib(&dir));
+    let config = local_config_path()
+        .map(|path| read_local_config(&path))
+        .unwrap_or_default();
+    let requirements: Vec<Requirement> = vec![
+        (
+            "Apple Silicon host",
+            if arch == "arm64" {
+                Ok(arch)
+            } else {
+                Err(format!("this host is '{arch}', not arm64"))
+            },
+        ),
+        (
+            "CrossOver",
+            crossover.ok_or_else(|| "not installed".to_owned()),
+        ),
+        (
+            "D3DMetal",
+            if d3dmetal {
+                Ok("present".to_owned())
+            } else {
+                Err("not found in CrossOver".to_owned())
+            },
+        ),
+        (
+            "mingw-w64 g++",
+            mingw
+                .map(|_| "present".to_owned())
+                .ok_or_else(|| "missing (brew install mingw-w64)".to_owned()),
+        ),
+        (
+            "Target build",
+            check_target_exe(local_setting("BX_TARGET_EXE", TARGET_EXE_KEY, &config).as_deref()),
+        ),
+        (
+            "GDK",
+            check_gdk_root(local_setting("BX_GDK_ROOT", GDK_ROOT_KEY, &config).as_deref()),
+        ),
+        (
+            "Ghidra results",
+            check_ghidra_for_target(
+                local_setting("BX_GHIDRA_RESULTS", GHIDRA_RESULTS_KEY, &config).as_deref(),
+                local_setting("BX_TARGET_EXE", TARGET_EXE_KEY, &config).as_deref(),
+            ),
+        ),
+        (
+            "Free disk space",
+            match free {
+                Some(gib) if gib >= MIN_FREE_GIB => Ok(format!("{gib} GiB")),
+                Some(gib) => Err(format!(
+                    "{gib} GiB free; at least {MIN_FREE_GIB} GiB is needed"
+                )),
+                None => Err("could not be measured".to_owned()),
+            },
+        ),
+    ];
+    let (text, ready) = render_preflight(&requirements);
+    print!("{text}");
+    if ready {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn cmd_probe(path: &str) -> ExitCode {
@@ -904,6 +1585,69 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
     let abs_shims = fs::canonicalize(&shims_dir).unwrap_or(shims_dir);
     let abs_exe = fs::canonicalize(&exe).unwrap_or(exe);
+
+    // Runtime texture and shader-compiler libraries (gdk_libs.rs, ADR 0010): staged for the
+    // configured target build, or with --gdk-libraries. Open-source DXC (`--dxc-dir` /
+    // `BX_DXC_DIR`) takes precedence for `dxcompiler.dll`, with the GDK as fallback.
+    let config = local_config_path()
+        .map(|p| read_local_config(&p))
+        .unwrap_or_default();
+    let is_target = local_setting("BX_TARGET_EXE", TARGET_EXE_KEY, &config)
+        .and_then(|t| fs::canonicalize(t).ok())
+        .is_some_and(|t| t == abs_exe);
+    let mut staged_bcpack: Option<PathBuf> = None;
+    let mut gdk_shims_dir: Option<PathBuf> = None;
+    if gdk_libraries.unwrap_or(is_target) {
+        let dxc_dir = local_setting("BX_DXC_DIR", DXC_DIR_KEY, &config);
+        let gdk_root = local_setting("BX_GDK_ROOT", GDK_ROOT_KEY, &config);
+        if dxc_dir.is_none() && gdk_root.is_none() {
+            diag(
+                "warning: GDK texture libraries and DXC not staged: neither GDK nor DXC configured (bx-cli setup --find / --dxc-dir)",
+            );
+        } else {
+            let libs = gdk_libs::resolve(
+                dxc_dir.as_deref().map(Path::new),
+                gdk_root.as_deref().map(Path::new),
+            );
+            let dxc_from_oss = dxc_dir
+                .as_deref()
+                .is_some_and(|dir| libs.dxc.as_ref().is_some_and(|p| p.starts_with(dir)));
+            let out = env::temp_dir().join(format!("bx-gdk-shims-{}", std::process::id()));
+            match gdk_libs::merge_shims(&abs_shims, &libs, &out) {
+                Ok(bcpack) => {
+                    let state = |found: bool| if found { "staged" } else { "not found" };
+                    let dxc_state = if libs.dxc.is_none() {
+                        "not found"
+                    } else if dxc_from_oss {
+                        "staged (open-source)"
+                    } else {
+                        "staged (GDK fallback)"
+                    };
+                    diag(format_args!(
+                        "bx-cli: runtime libraries: XG {}, BCPack {}, DXC {}",
+                        state(libs.xg.is_some()),
+                        state(bcpack.is_some()),
+                        dxc_state
+                    ));
+                    staged_bcpack = bcpack;
+                    abs_shims = out.clone();
+                    gdk_shims_dir = Some(out);
+                }
+                Err(e) => diag(format_args!(
+                    "warning: GDK texture libraries not staged: {e}"
+                )),
+            }
+        }
+    }
+    struct RemoveOnDrop(Option<PathBuf>);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.0 {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let _gdk_shims_cleanup = RemoveOnDrop(gdk_shims_dir);
     let wine_shims_path = unix_to_wine_z_path(&abs_shims);
 
     let resolved_prefix =
@@ -2066,6 +2810,260 @@ sub setup_bottle_wineprefix {
             assert!(!dispatch.usage_on_stdout(), "{real} prints no usage");
             assert!(!dispatch.is_usage_error(), "{real} is not a usage error");
         }
+    }
+
+    /// Preflight: the target build and the GDK are required, and a missing one is named.
+    #[test]
+    fn preflight_requires_the_target_build_and_the_gdk() {
+        let dir = env::temp_dir().join(format!("bx-preflight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a/b/include")).unwrap();
+
+        // Target build: unset, missing, not a PE, a PE.
+        assert!(check_target_exe(None).unwrap_err().contains("not set"));
+        assert!(check_target_exe(Some("")).unwrap_err().contains("not set"));
+        assert!(
+            check_target_exe(None)
+                .unwrap_err()
+                .contains("bx-cli setup --find")
+        );
+        let missing = dir.join("none.exe");
+        assert!(
+            check_target_exe(missing.to_str())
+                .unwrap_err()
+                .contains("cannot be read")
+        );
+        let text = dir.join("text.exe");
+        fs::write(&text, b"not a program").unwrap();
+        assert!(
+            check_target_exe(text.to_str())
+                .unwrap_err()
+                .contains("not name a Windows executable")
+        );
+        let pe = dir.join("title.exe");
+        fs::write(&pe, b"MZ\x90\x00").unwrap();
+        assert_eq!(check_target_exe(pe.to_str()), Ok("present".to_owned()));
+
+        // GDK: unset, not a folder, a folder without the header, a folder with it nested.
+        assert!(check_gdk_root(None).unwrap_err().contains("not set"));
+        assert!(
+            check_gdk_root(pe.to_str())
+                .unwrap_err()
+                .contains("not a folder")
+        );
+        assert!(
+            check_gdk_root(dir.to_str())
+                .unwrap_err()
+                .contains("does not hold the GDK")
+        );
+        fs::write(dir.join("a/b/include").join(GDK_MARKER), b"// header").unwrap();
+        assert!(check_gdk_root(dir.to_str()).unwrap().contains("found"));
+
+        // Ghidra results: unset, not a results folder, results for another program, results
+        // covering the target build (matched by its file name, whatever the case).
+        assert!(check_ghidra_results(None).unwrap_err().contains("not set"));
+        let results = dir.join("results");
+        fs::create_dir_all(results.join("exports/other")).unwrap();
+        assert!(
+            check_ghidra_results(results.to_str())
+                .unwrap_err()
+                .contains("not a Ghidra results folder")
+        );
+        fs::create_dir_all(results.join("decompiled")).unwrap();
+        fs::write(results.join(GHIDRA_REPORT), b"# RUN_REPORT").unwrap();
+        fs::write(results.join("exports/other/functions.csv"), b"").unwrap();
+        fs::write(
+            results.join("exports/other/manifest.json"),
+            br#"{"program": "other.dll", "rows": {}}"#,
+        )
+        .unwrap();
+        assert!(check_ghidra_results(results.to_str()).is_ok());
+        assert!(
+            check_ghidra_for_target(results.to_str(), pe.to_str())
+                .unwrap_err()
+                .contains("do not cover")
+        );
+        assert!(
+            check_ghidra_for_target(results.to_str(), None)
+                .unwrap_err()
+                .contains("target build is not set")
+        );
+        fs::create_dir_all(results.join("exports/t")).unwrap();
+        fs::write(results.join("exports/t/functions.csv"), b"").unwrap();
+        fs::write(
+            results.join("exports/t/manifest.json"),
+            br#"{"program":"TITLE.exe"}"#,
+        )
+        .unwrap();
+        assert!(check_ghidra_for_target(results.to_str(), pe.to_str()).is_ok());
+
+        // One missing requirement makes the whole preflight not ready, and says so.
+        let (text, ready) = render_preflight(&[
+            ("Target build", Ok("present".to_owned())),
+            ("GDK", Err("not set".to_owned())),
+        ]);
+        assert!(!ready);
+        assert!(text.contains("MISSING  GDK"), "{text}");
+        assert!(text.contains("Fix what you can yourself"), "{text}");
+        let (text, ready) = render_preflight(&[("Target build", Ok("present".to_owned()))]);
+        assert!(ready && text.contains("Ready to work."), "{text}");
+
+        assert!(
+            free_gib(&dir).is_some(),
+            "free space is measurable for an existing folder"
+        );
+
+        // Open-source DXC: unset, not a folder, folder without dxcompiler.dll, folder with valid PE32+ dxcompiler.dll.
+        assert!(check_dxc_dir(None).unwrap_err().contains("not set"));
+        assert!(
+            check_dxc_dir(pe.to_str())
+                .unwrap_err()
+                .contains("not a folder")
+        );
+        let dxc_dir = dir.join("dxc");
+        fs::create_dir_all(&dxc_dir).unwrap();
+        assert!(
+            check_dxc_dir(dxc_dir.to_str())
+                .unwrap_err()
+                .contains("no PC dxcompiler.dll")
+        );
+        let mut fake_dxc = vec![0u8; 0x200];
+        fake_dxc[0..2].copy_from_slice(b"MZ");
+        fake_dxc[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        fake_dxc[0x40..0x44].copy_from_slice(b"PE\0\0");
+        fake_dxc[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        fake_dxc[0x54..0x56].copy_from_slice(&240u16.to_le_bytes());
+        fake_dxc[0x58..0x5A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        fake_dxc[0x58 + 108..0x58 + 112].copy_from_slice(&16u32.to_le_bytes());
+        fake_dxc.extend_from_slice(b"DxcCreateInstance\0");
+        fs::write(dxc_dir.join("dxcompiler.dll"), &fake_dxc).unwrap();
+        assert!(check_dxc_dir(dxc_dir.to_str()).unwrap().contains("found"));
+
+        // Local settings: written, read back, unknown keys kept, comments ignored; the
+        // environment variable wins over the saved value.
+        let conf = dir.join("conf/local.conf");
+        let mut values = BTreeMap::new();
+        values.insert(TARGET_EXE_KEY.to_owned(), pe.to_string_lossy().into_owned());
+        values.insert(
+            DXC_DIR_KEY.to_owned(),
+            dxc_dir.to_string_lossy().into_owned(),
+        );
+        values.insert("future_key".to_owned(), "kept".to_owned());
+        write_local_config(&conf, &values).unwrap();
+        let read = read_local_config(&conf);
+        assert_eq!(read, values);
+        assert_eq!(
+            local_setting("BX_TEST_UNSET_VARIABLE_FOR_PREFLIGHT", DXC_DIR_KEY, &read).as_deref(),
+            dxc_dir.to_str()
+        );
+        assert!(
+            fs::read_to_string(&conf)
+                .unwrap()
+                .starts_with("# BetterXen local settings")
+        );
+        assert_eq!(read_local_config(&dir.join("absent.conf")), BTreeMap::new());
+        assert_eq!(
+            local_setting(
+                "BX_TEST_UNSET_VARIABLE_FOR_PREFLIGHT",
+                TARGET_EXE_KEY,
+                &read
+            )
+            .as_deref(),
+            pe.to_str()
+        );
+        assert_eq!(
+            local_setting("BX_TEST_UNSET_VARIABLE_FOR_PREFLIGHT", GDK_ROOT_KEY, &read),
+            None
+        );
+        assert_eq!(
+            parse_local_config("# c\n\n a = 1 \nbroken line\nb=2=3\n").len(),
+            2
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `setup --find`: the GDK is recognised by its header and remembered as the first folder
+    /// below Documents; build folders and hidden folders are not searched; a small executable
+    /// is not taken for a title.
+    #[test]
+    fn find_recognises_the_gdk_and_skips_what_is_not_a_title() {
+        let home = env::temp_dir().join(format!("bx-find-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let header_dir = home.join("Documents/sdk/pkg/xbox/include/gen9");
+        fs::create_dir_all(&header_dir).unwrap();
+        fs::write(header_dir.join(GDK_MARKER), b"// header").unwrap();
+        // The same header in places the search must not look.
+        for skipped in [
+            ".hidden/x",
+            "Library/x",
+            "Documents/proj/build-shims/x",
+            "Documents/proj/target/x",
+        ] {
+            fs::create_dir_all(home.join(skipped)).unwrap();
+            fs::write(home.join(skipped).join(GDK_MARKER), b"// header").unwrap();
+        }
+        // A small PE-looking file and a non-PE .exe: neither is a title.
+        fs::create_dir_all(home.join("Documents/game")).unwrap();
+        fs::write(home.join("Documents/game/small.exe"), b"MZ\x90\x00").unwrap();
+
+        let found = search_for_materials(&home);
+        assert_eq!(found.gdk_roots, vec![home.join("Documents/sdk")]);
+        assert!(found.target_exes.is_empty());
+        assert!(!found.truncated);
+
+        assert_eq!(
+            gdk_root_for(&home, &home.join("sdk2/include/d3d12_xs.h")),
+            None,
+            "a folder that does not exist is not a root"
+        );
+        fs::create_dir_all(home.join("sdk2/include")).unwrap();
+        assert_eq!(
+            gdk_root_for(&home, &home.join("sdk2/include/d3d12_xs.h")),
+            Some(home.join("sdk2")),
+            "directly below home, the first folder is the root"
+        );
+        assert!(!looks_like_title(&home.join("Documents/game/small.exe")));
+        assert!(!looks_like_title(&home.join("Documents/game/absent.exe")));
+
+        // Identical copies are one build, kept where the folder is fullest; a different file is
+        // another build.
+        let full = home.join("Documents/install");
+        let stray = home.join("Downloads");
+        fs::create_dir_all(&full).unwrap();
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(full.join("title.exe"), b"same bytes").unwrap();
+        fs::write(full.join("data1.pak"), b"x").unwrap();
+        fs::write(full.join("data2.pak"), b"x").unwrap();
+        fs::write(stray.join("title.exe"), b"same bytes").unwrap();
+        fs::write(home.join("Documents/game/other.exe"), b"other bytes").unwrap();
+        // Synthetic files are not PE images, so the folder is scored here by its entry count;
+        // real candidates are scored by the imported DLLs found beside them.
+        let entries = |path: &Path| {
+            path.parent()
+                .and_then(|dir| fs::read_dir(dir).ok())
+                .map_or(0, Iterator::count)
+        };
+        let kept = distinct_builds_by(
+            vec![
+                stray.join("title.exe"),
+                full.join("title.exe"),
+                home.join("Documents/game/other.exe"),
+            ],
+            entries,
+        );
+        assert_eq!(
+            companion_dlls(&full.join("title.exe")),
+            0,
+            "not a PE image: no companions"
+        );
+        assert_eq!(
+            kept,
+            vec![
+                full.join("title.exe"),
+                home.join("Documents/game/other.exe")
+            ]
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 
     /// The usage text must name every subcommand, so the classifier above is
