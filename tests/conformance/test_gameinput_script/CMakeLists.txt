@@ -1,0 +1,2 @@
+add_executable(test_gameinput_script main.cpp)
+target_link_libraries(test_gameinput_script PRIVATE kernel32 uuid)
