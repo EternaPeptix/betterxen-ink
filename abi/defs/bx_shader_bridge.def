@@ -3,3 +3,6 @@ EXPORTS
     bx_shader_inspect
     bx_shader_prepare_for_d3dmetal
     bx_shader_free_buffer
+    bx_shader_translate_pair
+    bx_shader_free_pair_translation
+    bx_shader_translate_pair_rooted
