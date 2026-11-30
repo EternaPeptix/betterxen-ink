@@ -455,9 +455,14 @@ HRESULT STDMETHODCALLTYPE BxDeviceProxy::CreateGraphicsPipelineState(const D3D12
     D3D12_GRAPHICS_PIPELINE_STATE_DESC admitted = *desc;
     std::vector<uint8_t> console_vs;
     std::vector<uint8_t> console_ps;
-    console_prepare_pair(admitted, console_vs, console_ps);
+    BxCarriedWaveLanes console_carried;
+    const bool console_replaced = console_prepare_pair(admitted, console_vs, console_ps, console_carried);
     /* M2 shader format gate (#466): every stage is classified; an ACCC-only stage fails the PSO. */
     BxShaderGate gate;
+    /* The compiled DXIL carries no `PSV0`, so the origin console container's wave lanes --
+     * captured before the swap -- are handed to the gate. A `[WaveSize(64)]` console pipeline
+     * then gets the same `E_NOTIMPL` the DXIL path gives it. */
+    if (console_replaced) gate.carry_wave_lanes(&console_carried);
     /* `admitted.VS`/`admitted.PS` are the sources: the original bytecode, or the compiled
      * DXIL `console_prepare_pair` substituted above. Classifying the originals here would
      * refuse the very pipeline the pair step just replaced. */

@@ -22,6 +22,7 @@
 #include <d3d12.h>
 
 #include "bx_log.h"
+#include "wave_lanes.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -93,10 +94,22 @@ uint64_t console_shaders_from_cache();
  * untouched on every other path, so a title that does not opt in, or a pair the translator
  * refuses, behaves exactly as it did before this module existed.
  *
+ * `carried` receives the wave lanes the **origin** console container declared in its `PSV0`
+ * chunk, read **before** the stage is replaced; the compiled DXIL carries no `PSV0` of its own.
+ * It is `known == false` when the container had none, which is an *unknown* wave size -- see
+ * `wave_lanes.h` for why that passes rather than refuses. The caller hands it to
+ * `BxShaderGate::carry_wave_lanes`.
+ *
  * Returns whether the pair was replaced.
  */
 bool console_prepare_pair(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, std::vector<uint8_t>& vs_storage,
-                           std::vector<uint8_t>& ps_storage);
+                           std::vector<uint8_t>& ps_storage, BxCarriedWaveLanes& carried);
+
+/*
+ * The wave lanes a stage's `PSV0` chunk declares, if it has one. Bounds-checked, so it is safe
+ * on a container nobody has validated.
+ */
+BxCarriedWaveLanes console_wave_lanes(const D3D12_SHADER_BYTECODE& stage);
 
 /*
  * Whether `bytes` is a console container: a `DXBC` container with an `ACCC` chunk and no

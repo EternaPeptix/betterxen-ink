@@ -158,6 +158,17 @@ bool wave_wider_than_32(const Constraints& c) {
     return c.has_lanes && c.lanes_min > 32;
 }
 
+/* The `Constraints` the wave decision uses, with the carried value folded in when the bytecode
+ * declared none. The rest of the gate (feature flags, atomic widths) is untouched, so nothing
+ * but the wave refusal can change. */
+Constraints with_carried_wave_lanes(Constraints c, const BxCarriedWaveLanes* carried) {
+    if (c.has_lanes || !carried || !carried->known) return c;
+    c.has_lanes = true;
+    c.lanes_min = carried->min;
+    c.lanes_max = carried->max;
+    return c;
+}
+
 /* Measured on D3DMetal (docs/research/d3dmetal-gpu-limits.md): pipelines that require a wave
  * wider than 32 lanes, or 64-bit atomics, are created but never run. */
 bool known_d3dmetal_gap(const Constraints& c) {
@@ -261,7 +272,8 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
         log_gate(pso_kind, stage, len, nullptr, nullptr, "pass_uninspected", S_OK);
         return S_OK;
     }
-    const Constraints constraints = read_constraints(bytes, len);
+    const Constraints constraints =
+        with_carried_wave_lanes(read_constraints(bytes, len), carried_lanes_);
     switch (info.kind) {
         case BX_SHADER_DXBC_ACCC:
             log_gate(pso_kind, stage, len, &info, &constraints, "reject_accc_only", E_NOTIMPL);

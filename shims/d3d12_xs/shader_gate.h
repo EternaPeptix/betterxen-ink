@@ -9,6 +9,8 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include "wave_lanes.h"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -35,7 +37,20 @@ public:
     HRESULT admit(const char* pso_kind, const char* stage, const D3D12_SHADER_BYTECODE& in,
                   D3D12_SHADER_BYTECODE& out);
 
+    /*
+     * Lanes that came from the pipeline's **origin** console container, for a stage whose
+     * bytecode carries no `PSV0` of its own (M3-D2). `console_prepare_pair` sets these before
+     * it replaces a console shader with compiled DXIL; see `wave_lanes.h`.
+     *
+     * The bytecode's own `PSV0` always wins when it has one, so the DXIL path (#591) is
+     * unchanged. `nullptr` or `!known` means the wave size is **unknown**, which is not a
+     * constraint and is not refused.
+     */
+    void carry_wave_lanes(const BxCarriedWaveLanes* lanes) { carried_lanes_ = lanes; }
+
 private:
+    const BxCarriedWaveLanes* carried_lanes_ = nullptr;
+
     static constexpr size_t kMaxCopies = 5; /* VS, PS, DS, HS, GS */
     uint8_t* copies_[kMaxCopies] = {};
     size_t copy_sizes_[kMaxCopies] = {};
