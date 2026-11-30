@@ -338,13 +338,38 @@ void console_log_once(const char* outcome, bx_log_level_t level, const char* det
         static_cast<unsigned long long>(g_from_cache.load()));
 }
 
+BxCarriedWaveLanes console_wave_lanes(const D3D12_SHADER_BYTECODE& stage) {
+    BxCarriedWaveLanes lanes;
+    if (!stage.pShaderBytecode || stage.BytecodeLength < 32) return lanes;
+    const auto* bytes = static_cast<const uint8_t*>(stage.pShaderBytecode);
+    const size_t len = static_cast<size_t>(stage.BytecodeLength);
+    uint32_t size = 0;
+    const uint8_t* psv0 = find_chunk(bytes, len, "PSV0", &size);
+    if (!psv0 || size < 4) return lanes;
+    const uint32_t info_size = read_u32(psv0);
+    if (info_size < 24 || size < 4u + 24u) return lanes;
+    lanes.min = read_u32(psv0 + 4 + 16);
+    lanes.max = read_u32(psv0 + 4 + 20);
+    lanes.known = true;
+    return lanes;
+}
+
 bool console_prepare_pair(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, std::vector<uint8_t>& vs_storage,
-                           std::vector<uint8_t>& ps_storage) {
+                           std::vector<uint8_t>& ps_storage, BxCarriedWaveLanes& carried) {
+    /*
+     * The carried lanes are returned to the caller rather than held in a file-scope global:
+     * `CreateGraphicsPipelineState` may be called from more than one thread, and a shared
+     * value would let one thread's pair clobber another's before its gate reads it.
+     */
+    carried = BxCarriedWaveLanes{};
     if (!console_shaders_enabled()) return false;
     if (!console_is_console_shader(desc.VS.pShaderBytecode, static_cast<size_t>(desc.VS.BytecodeLength)) ||
         !console_is_console_shader(desc.PS.pShaderBytecode, static_cast<size_t>(desc.PS.BytecodeLength))) {
         return false;
     }
+    // Capture the origin container's `PSV0` **before** the stage is replaced: the compiled
+    // DXIL carries none, and the gate must not lose a `[WaveSize(64)]` constraint.
+    carried = console_wave_lanes(desc.VS);
     std::string reason;
     if (!console_translate_and_compile(desc.VS, desc.PS, vs_storage, ps_storage, reason)) {
         console_log_once("console_pair_refused", BX_LOG_WARN, reason.c_str());
