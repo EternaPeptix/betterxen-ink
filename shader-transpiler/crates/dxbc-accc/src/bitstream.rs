@@ -3279,7 +3279,9 @@ mod tests {
 #[cfg(test)]
 mod tests_inst_num {
     use super::*;
-    use crate::dxil_bitcode::{Atomic64Support, AtomicOp, inspect_bitcode_report};
+    use crate::dxil_bitcode::{
+        Atomic64Support, AtomicOp, AtomicTargetKind, inspect_bitcode_report,
+    };
 
     const DXC_ATOMIC64: &[u8] = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
     const DX64_FOR_PARAMS: &[u8] = include_bytes!("../tests/fixtures/dx64.bc");
@@ -3506,6 +3508,24 @@ mod tests_inst_num {
         let report = inspect_bitcode_report(&bytes).expect("reader report");
         assert_eq!(report.support, Atomic64Support::Present);
         assert!(report.ops.contains(&AtomicOp::Add));
-        assert_eq!(report.atomic_targets, baseline_report.atomic_targets);
+        // The CAS is now **modelled** (opcode 79), so it contributes
+        // `CompareExchange` to `ops` and one `Unknown` target: its handle is
+        // a back-relative reference to a module value, not a
+        // `createHandleFromBinding`/`annotateHandle` result, so the
+        // raw-buffer provenance chain does not cover it. The two original
+        // `atomicBinOp` entries are unchanged.
+        assert_eq!(
+            report.ops,
+            vec![AtomicOp::CompareExchange, AtomicOp::Add, AtomicOp::UMax]
+        );
+        assert_eq!(
+            report.atomic_targets,
+            vec![
+                AtomicTargetKind::Unknown,
+                AtomicTargetKind::RawBuffer,
+                AtomicTargetKind::RawBuffer
+            ]
+        );
+        assert_eq!(report.unresolved, 0);
     }
 }
