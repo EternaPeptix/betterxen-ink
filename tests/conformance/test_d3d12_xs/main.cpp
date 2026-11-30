@@ -412,6 +412,28 @@ int main() {
         }
     }
 
+    /*
+     * A refused QI must be reported **once** per (leaf, IID). Capability probing means a title
+     * asks for interfaces it does not need; each refused ask used to cost a GUID format, a
+     * snprintf, a critical section and a WriteFile. A *successful but unproxied* answer is still
+     * logged every time, so only the refusal is checked here.
+     */
+    if (device) {
+        static const GUID kProbeIid = {0x9e2f1c3a, 0x4b57, 0x4d21, {0x8a, 0x61, 0x2f, 0x0b, 0x77, 0xc4, 0x19, 0xe3}};
+        for (int repeat = 0; repeat < 4; ++repeat) {
+            void* probe = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD));
+            (void)device->QueryInterface(kProbeIid, &probe);
+        }
+        if (log_len > 0 && log_len < sizeof(log_path)) {
+            const long occurrences = file_count(log_path, "\"event\":\"qi_unsupported\"", "9e2f1c3a-4b57-4d21-8a61-2f0b77c419e3");
+            check(occurrences == 1,
+                  "a refused QI must be logged once, iid=9e2f1c3a-4b57-4d21-8a61-2f0b77c419e3 appears %ld time(s) after 4 calls",
+                  occurrences);
+        } else {
+            skip("BX_LOG_FILE is not set; qi_unsupported dedup not verified");
+        }
+    }
+
     if (log_len > 0 && log_len < sizeof(log_path)) {
         for (unsigned i = 0; i < 4; ++i) {
             if (!padded_objs[i]) continue;
