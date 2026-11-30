@@ -273,7 +273,18 @@ fn record_fspx_stage(
 /// and must be at least 16. `BitcodeSize` must be non-zero, and
 /// `8 + BitcodeOffset + BitcodeSize` must fit in the declared program. The
 /// bitcode bytes are not decoded.
-fn read_dxil_program(payload: &[u8]) -> Result<(ShaderStage, u8, u8), ()> {
+/// What a `DXIL` chunk's program header says about the bitcode it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DxilProgram {
+    /// The bitcode payload starts with the LLVM bitstream magic.
+    Executable((ShaderStage, u8, u8)),
+    /// The bitcode payload starts with `NOBC`: a header-only placeholder
+    /// (reflection or signature metadata with the bitcode stripped). It is
+    /// **not** executable DXIL and must not reach a D3DMetal pipeline.
+    HeaderOnly((ShaderStage, u8, u8)),
+}
+
+fn read_dxil_program(payload: &[u8]) -> Result<DxilProgram, ()> {
     const PROGRAM_PREFIX: u64 = 8;
     const BITCODE_HEADER: u64 = 16;
     const MIN_PROGRAM: u64 = PROGRAM_PREFIX + BITCODE_HEADER;
@@ -302,7 +313,16 @@ fn read_dxil_program(payload: &[u8]) -> Result<(ShaderStage, u8, u8), ()> {
     if end > program_bytes {
         return Err(());
     }
-    Ok(program_stage(program_version))
+    let stage = program_stage(program_version);
+    let bitcode_start =
+        usize::try_from(PROGRAM_PREFIX + u64::from(bitcode_offset)).map_err(|_| ())?;
+    let bitcode_end = usize::try_from(end).map_err(|_| ())?;
+    let bitcode = payload.get(bitcode_start..bitcode_end).ok_or(())?;
+    Ok(if bitcode.starts_with(b"NOBC") {
+        DxilProgram::HeaderOnly(stage)
+    } else {
+        DxilProgram::Executable(stage)
+    })
 }
 
 struct ContainerLimit {
@@ -434,16 +454,32 @@ pub(crate) fn summarize_dxbc(bytes: &[u8]) -> Result<DxbcSummary, ParseError> {
     let mut dxil_size = 0u32;
     let mut accc_size = 0u32;
     let mut dxil_stage = None;
+    let mut header_only_dxil_stage: Option<(ShaderStage, u8, u8)> = None;
     let mut legacy_stage = None;
     let mut fspx_stage = None;
     let header = visit_chunks(bytes, |index, _offset, fourcc, size, payload| {
         match &fourcc {
             b"DXIL" => {
-                let stage = read_dxil_program(payload)
-                    .map_err(|()| ParseError::BadDxilHeader { chunk: index })?;
-                has_dxil = true;
-                dxil_size = size;
-                dxil_stage = Some(stage);
+                match read_dxil_program(payload)
+                    .map_err(|()| ParseError::BadDxilHeader { chunk: index })?
+                {
+                    DxilProgram::Executable(stage) => {
+                        has_dxil = true;
+                        dxil_size = size;
+                        dxil_stage = Some(stage);
+                    }
+                    // A header-only placeholder carries no runnable bitcode, so
+                    // it must not make the container look like executable DXIL.
+                    // Keep its size and stage for reporting only.
+                    DxilProgram::HeaderOnly(stage) => {
+                        if !has_dxil {
+                            dxil_size = size;
+                        }
+                        if header_only_dxil_stage.is_none() {
+                            header_only_dxil_stage = Some(stage);
+                        }
+                    }
+                }
             }
             b"ACCC" => {
                 has_accc = true;
@@ -468,6 +504,7 @@ pub(crate) fn summarize_dxbc(bytes: &[u8]) -> Result<DxbcSummary, ParseError> {
     let (stage, shader_model_major, shader_model_minor) = dxil_stage
         .or(legacy_stage)
         .or(fspx_stage)
+        .or(header_only_dxil_stage)
         .unwrap_or((ShaderStage::Unknown, 0, 0));
     Ok(DxbcSummary {
         kind: kind_from_flags(has_dxil, has_accc, has_legacy),
@@ -497,9 +534,14 @@ pub fn dxil_bitcode_bytes(bytes: &[u8]) -> Result<Option<&[u8]>, ParseError> {
     // byte range instead and slice `bytes` once afterwards.
     let mut range: Option<(usize, usize)> = None;
     visit_chunks(bytes, |index, offset, fourcc, _size, payload| {
-        if &fourcc == b"DXIL" {
-            if read_dxil_program(payload).is_err() {
-                return Err(ParseError::BadDxilHeader { chunk: index });
+        if &fourcc == b"DXIL" && range.is_none() {
+            match read_dxil_program(payload)
+                .map_err(|()| ParseError::BadDxilHeader { chunk: index })?
+            {
+                DxilProgram::Executable(_) => {}
+                // A `NOBC` placeholder is not a bitstream; report no bitcode
+                // rather than handing a caller bytes that are not bitcode.
+                DxilProgram::HeaderOnly(_) => return Ok(()),
             }
             let bitcode_offset =
                 read_u32_le(payload, 16).ok_or(ParseError::BadDxilHeader { chunk: index })?;
@@ -533,10 +575,12 @@ pub(crate) fn dxil_container_len(bytes: &[u8]) -> Result<Option<u32>, ParseError
     let mut has_dxil = false;
     let header = visit_chunks(bytes, |index, _offset, fourcc, _size, payload| {
         if &fourcc == b"DXIL" {
-            if read_dxil_program(payload).is_err() {
-                return Err(ParseError::BadDxilHeader { chunk: index });
+            match read_dxil_program(payload)
+                .map_err(|()| ParseError::BadDxilHeader { chunk: index })?
+            {
+                DxilProgram::Executable(_) => has_dxil = true,
+                DxilProgram::HeaderOnly(_) => {}
             }
-            has_dxil = true;
         }
         Ok(())
     })?;
@@ -564,6 +608,7 @@ pub fn inspect_dxbc(bytes: &[u8]) -> Result<ShaderInspection, ParseError> {
     let mut accc_size = 0u32;
     let mut accc_is_fspx = false;
     let mut dxil_stage = None;
+    let mut header_only_dxil_stage: Option<(ShaderStage, u8, u8)> = None;
     let mut legacy_stage = None;
     let mut fspx_stage = None;
     let mut fspx = None;
@@ -571,11 +616,27 @@ pub fn inspect_dxbc(bytes: &[u8]) -> Result<ShaderInspection, ParseError> {
     let header = visit_chunks(bytes, |index, offset, fourcc, size, payload| {
         match &fourcc {
             b"DXIL" => {
-                let stage = read_dxil_program(payload)
-                    .map_err(|()| ParseError::BadDxilHeader { chunk: index })?;
-                has_dxil = true;
-                dxil_size = size;
-                dxil_stage = Some(stage);
+                match read_dxil_program(payload)
+                    .map_err(|()| ParseError::BadDxilHeader { chunk: index })?
+                {
+                    DxilProgram::Executable(stage) => {
+                        has_dxil = true;
+                        dxil_size = size;
+                        dxil_stage = Some(stage);
+                    }
+                    // Header-only (`NOBC`) bitcode is not executable DXIL, so it
+                    // must not set `has_dxil` — that flag decides whether the
+                    // container reaches a D3DMetal pipeline. Size and stage are
+                    // still reported.
+                    DxilProgram::HeaderOnly(stage) => {
+                        if !has_dxil {
+                            dxil_size = size;
+                        }
+                        if header_only_dxil_stage.is_none() {
+                            header_only_dxil_stage = Some(stage);
+                        }
+                    }
+                }
             }
             b"ACCC" => {
                 has_accc = true;
@@ -614,11 +675,11 @@ pub fn inspect_dxbc(bytes: &[u8]) -> Result<ShaderInspection, ParseError> {
         Ok(())
     })?;
 
-    let (stage, sm_major, sm_minor) =
-        dxil_stage
-            .or(legacy_stage)
-            .or(fspx_stage)
-            .unwrap_or((ShaderStage::Unknown, 0, 0));
+    let (stage, sm_major, sm_minor) = dxil_stage
+        .or(header_only_dxil_stage)
+        .or(legacy_stage)
+        .or(fspx_stage)
+        .unwrap_or((ShaderStage::Unknown, 0, 0));
 
     Ok(ShaderInspection {
         kind: kind_from_flags(has_dxil, has_accc, has_legacy),
@@ -699,6 +760,20 @@ pub(crate) mod testutil {
         payload[20..24].copy_from_slice(&4u32.to_le_bytes());
         payload[24..28].copy_from_slice(&[0xD1, 0x11, 0xC0, 0xDE]);
         payload
+    }
+
+    /// The same header as [`minimal_dxil_program`] but with the `NOBC`
+    /// header-only placeholder in place of the bitstream magic.
+    pub(crate) fn minimal_nobc_program(program_version: u32) -> [u8; 28] {
+        let mut payload = minimal_dxil_program(program_version);
+        payload[24..28].copy_from_slice(b"NOBC");
+        payload
+    }
+
+    pub(crate) fn synthetic_nobc_blob() -> Vec<u8> {
+        let prog_ver: u32 = (5u32 << 16) | (6u32 << 4) | 6u32;
+        let payload = minimal_nobc_program(prog_ver);
+        build_synthetic_dxbc(&[(b"DXIL", &payload)])
     }
 
     pub(crate) fn synthetic_dxil_blob() -> Vec<u8> {
@@ -1546,5 +1621,50 @@ mod tests {
 
     fn ptr_sentinel() -> *mut u8 {
         std::ptr::dangling_mut()
+    }
+
+    #[test]
+    fn a_nobc_dxil_chunk_is_not_executable_dxil() {
+        // A `NOBC` payload is a header-only placeholder (reflection or
+        // signature metadata with the bitcode stripped). Before this guard the
+        // container classified as `Dxil`, exactly like a real `BC`-magic
+        // payload, so a bitcode-less container reached a D3DMetal pipeline.
+        let nobc = testutil::synthetic_nobc_blob();
+        let info = inspect_dxbc(&nobc).expect("NOBC container parses");
+        assert_eq!(info.kind, ShaderKind::Unknown);
+        // The stage is still reported from the program header.
+        assert_eq!(info.stage, ShaderStage::Compute);
+        assert!(info.dxil_size > 0, "the chunk size is still reported");
+
+        // A real bitstream payload still classifies as DXIL.
+        let dxil = testutil::synthetic_dxil_blob();
+        assert_eq!(
+            inspect_dxbc(&dxil).expect("DXIL parses").kind,
+            ShaderKind::Dxil
+        );
+    }
+
+    #[test]
+    fn a_nobc_chunk_yields_no_bitcode_and_no_container_length() {
+        let nobc = testutil::synthetic_nobc_blob();
+        assert_eq!(dxil_bitcode_bytes(&nobc).expect("parses"), None);
+        assert_eq!(dxil_container_len(&nobc).expect("parses"), None);
+        // The executable blob still yields both.
+        let dxil = testutil::synthetic_dxil_blob();
+        assert!(dxil_bitcode_bytes(&dxil).expect("parses").is_some());
+        assert!(dxil_container_len(&dxil).expect("parses").is_some());
+    }
+
+    #[test]
+    fn a_nobc_chunk_plus_accc_is_accc_only() {
+        // With the DXIL chunk no longer counting as executable, a container
+        // carrying both is ACCC-only — the kind the gate refuses.
+        let payload = testutil::minimal_nobc_program((5u32 << 16) | (6u32 << 4) | 6u32);
+        let blob = testutil::build_synthetic_dxbc(&[
+            (b"DXIL", &payload),
+            (b"ACCC", &testutil::synthetic_fspx_payload()),
+        ]);
+        let info = inspect_dxbc(&blob).expect("parses");
+        assert_eq!(info.kind, ShaderKind::AcccOnly);
     }
 }
