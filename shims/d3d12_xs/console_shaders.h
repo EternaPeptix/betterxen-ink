@@ -106,7 +106,7 @@ bool console_prepare_pair(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, std::vector<
 bool console_is_console_shader(const void* bytes, size_t len);
 
 /* Log one `console_shaders` line per distinct outcome. The first occurrence of each outcome is
- * logged; repeats are counted and summarised on the next distinct one, so a title that draws a
+ * logged; a repeat of an outcome already logged is **not** logged again, so a title that draws a
  * thousand pipelines does not write a thousand identical lines. */
 void console_log_once(const char* outcome, bx_log_level_t level, const char* detail);
 
