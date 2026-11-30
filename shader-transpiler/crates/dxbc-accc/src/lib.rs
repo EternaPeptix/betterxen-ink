@@ -1667,4 +1667,31 @@ mod tests {
         let info = inspect_dxbc(&blob).expect("parses");
         assert_eq!(info.kind, ShaderKind::AcccOnly);
     }
+
+    #[test]
+    fn a_nobc_container_still_reports_its_dxil_chunk_size() {
+        // `shims/d3d12_xs/shader_gate.cpp` refuses an unclassified container
+        // only when `dxil_chunk_size != 0`. If a header-only chunk reported 0
+        // through the C ABI, that guard would be dead code. This pins the ABI
+        // value, not the Rust field.
+        let nobc = testutil::synthetic_nobc_blob();
+        let mut out = BxShaderInspection::default();
+        let rc = unsafe { bx_shader_inspect(nobc.as_ptr(), nobc.len(), &mut out) };
+        assert_eq!(rc, BX_SHADER_OK);
+        assert_eq!(
+            out.kind, 0,
+            "BX_SHADER_UNKNOWN: a header-only chunk is unclassified"
+        );
+        assert!(
+            out.dxil_chunk_size > 0,
+            "the gate guard keys on this, so it must survive classification"
+        );
+        // A real bitstream payload still reports DXIL and a size.
+        let dxil = testutil::synthetic_dxil_blob();
+        let mut out2 = BxShaderInspection::default();
+        let rc2 = unsafe { bx_shader_inspect(dxil.as_ptr(), dxil.len(), &mut out2) };
+        assert_eq!(rc2, BX_SHADER_OK);
+        assert_eq!(out2.kind, 1, "BX_SHADER_DXBC_DXIL");
+        assert!(out2.dxil_chunk_size > 0);
+    }
 }
