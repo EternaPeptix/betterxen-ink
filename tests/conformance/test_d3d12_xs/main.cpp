@@ -127,6 +127,35 @@ bool file_contains(const char* path, const char* needle_a, const char* needle_b)
     return found;
 }
 
+/* Number of JSONL lines that contain both needles. Used to prove a stub is logged once. */
+long file_count(const char* path, const char* needle_a, const char* needle_b) {
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    long count = 0;
+    LARGE_INTEGER size = {};
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart < (64ll << 20)) {
+        auto* buf = static_cast<char*>(HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(size.QuadPart) + 1));
+        DWORD got = 0;
+        if (buf && ReadFile(f, buf, static_cast<DWORD>(size.QuadPart), &got, nullptr)) {
+            buf[got] = '\0';
+            for (char* line = buf; line && *line;) {
+                char* end = std::strchr(line, '\n');
+                if (end) *end = '\0';
+                if (std::strstr(line, needle_a) && std::strstr(line, needle_b)) {
+                    ++count;
+                }
+                line = end ? end + 1 : nullptr;
+            }
+        }
+        if (buf) HeapFree(GetProcessHeap(), 0, buf);
+    }
+    CloseHandle(f);
+    return count;
+}
+
 } // namespace
 
 int main() {
@@ -358,6 +387,29 @@ int main() {
         hr = call_vtable_slot(obj, last);
         check(hr == E_NOTIMPL, "%s padded vtable slot %u (BxBeyondPublicVtable%02u, the %u-th) hr=0x%08lx, want E_NOTIMPL",
               padded[i].what, last, kPaddedSlotCount - 1, kPaddedSlotCount, ul(hr));
+    }
+
+    /*
+     * A repeated stub must be reported **once**. Before the per-slot record, every call paid a
+     * critical section, a WriteFile and an OutputDebugStringA; a stub reachable per frame made
+     * that a per-frame syscall for information already in the log. Call the same slot again and
+     * check the detail appears exactly once.
+     */
+    if (padded_objs[0]) {
+        const unsigned first = padded[0].first_slot;
+        for (int repeat = 0; repeat < 3; ++repeat) {
+            (void)call_vtable_slot(padded_objs[0], first);
+        }
+        if (log_len > 0 && log_len < sizeof(log_path)) {
+            char needle[96];
+            std::snprintf(needle, sizeof(needle), "%s[%u]::beyond_public_vtable", padded[0].leaf, first);
+            const long occurrences = file_count(log_path, "\"event\":\"unimpl_vtable\"", needle);
+            check(occurrences == 1,
+                  "a repeated stub must be logged once, %s appears %ld time(s) after 4 calls",
+                  needle, occurrences);
+        } else {
+            skip("BX_LOG_FILE is not set; unimpl_vtable dedup not verified");
+        }
     }
 
     if (log_len > 0 && log_len < sizeof(log_path)) {
