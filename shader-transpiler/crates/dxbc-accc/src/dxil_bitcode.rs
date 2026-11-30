@@ -136,6 +136,19 @@ pub enum AtomicOp {
     UMin,
     UMax,
     Exchange,
+    /// `dx.op.atomicCompareExchange.*` (DXIL opcode **79**, the
+    /// `AtomicCompareExchange` intrinsic).
+    ///
+    /// Unlike every other variant this is **not** an operand of an
+    /// `dx.op.atomicBinOp` call: the intrinsic has a symbol and opcode of its
+    /// own, so the operation is implied by the callee name rather than
+    /// carried in an operand. It is therefore never produced by
+    /// [`AtomicOp::from_dxil_operand`].
+    ///
+    /// A CAS returns the **previous** value, so it is a read-modify-write
+    /// with a result; the store-only sibling `InterlockedCompareStore` has no
+    /// return value and is a different intrinsic.
+    CompareExchange,
 }
 
 impl AtomicOp {
@@ -173,6 +186,7 @@ impl AtomicOp {
             Self::UMin => "InterlockedUMin",
             Self::UMax => "InterlockedUMax",
             Self::Exchange => "InterlockedExchange",
+            Self::CompareExchange => "InterlockedCompareExchange",
         }
     }
 }
@@ -1034,6 +1048,42 @@ impl<'a> Parser<'a> {
             } else if !name.ends_with(b".i32") {
                 return self.unsupported("atomicBinOp result type");
             }
+        } else if name.starts_with(b"dx.op.atomicCompareExchange.") {
+            // `dx.op.atomicCompareExchange.*` (opcode 79). The call is
+            // `[opcode, handle, x, y, z, compare, value]`; `parse_call`
+            // captures `handle_source` at argument index 1, which is the
+            // `%dx.types.Handle` argument for both this intrinsic and
+            // `atomicBinOp`. `record.values[1]` is the calling-convention
+            // bitmask (32768 on the fixture), **not** the handle.
+            //
+            // The compare/value operands are **not** decoded: the operation
+            // is implied by the callee name, so it is recorded as
+            // `AtomicOp::CompareExchange` and `unresolved` is **not**
+            // incremented. `unresolved` counts 64-bit atomics whose
+            // *operation* could not be resolved, and a CAS has no
+            // `AtomicBinOpCode` operand to fail to decode.
+            //
+            // `support` is set only for an **i64** CAS: a 64-bit CAS is a
+            // 64-bit atomic D3DMetal will not run, exactly like an i64
+            // `atomicBinOp`. An **i32** CAS is the *lock* in the 32-bit
+            // emulation, not the 64-bit value being emulated, so it is
+            // recorded in `ops`/`atomic_targets` but does **not** by itself
+            // make `support` `Present`. If the module also has an i64
+            // atomic, `support` is `Present` for that reason and the i32 CAS
+            // appears alongside it in `ops`.
+            if matches!(
+                self.types.get(result_type as usize),
+                Some(Some(Type::Integer(64)))
+            ) {
+                self.result = Atomic64Support::Present;
+                self.atomic_handles.push(handle);
+                self.ops.push(AtomicOp::CompareExchange);
+            } else if name.ends_with(b".i32") {
+                self.atomic_handles.push(handle);
+                self.ops.push(AtomicOp::CompareExchange);
+            } else {
+                return self.unsupported("atomicCompareExchange result type");
+            }
         }
         Ok(())
     }
@@ -1074,6 +1124,7 @@ impl<'a> Parser<'a> {
         let fty = self.function_type(fty_id)?;
         let result_type = Some(fty.result);
         let is_atomic_binop = function.name.starts_with(b"dx.op.atomicBinOp.");
+        let is_atomic_compare_exchange = function.name.starts_with(b"dx.op.atomicCompareExchange.");
         let defer_atomic_call = function.name.is_empty();
         let mut args = [None; 3];
         let mut handle_source = None;
@@ -1084,7 +1135,9 @@ impl<'a> Parser<'a> {
         // first argument is the operation itself.
         for index in 0..fty.params_len {
             let value = self.pop_value(&record.values, &mut slot)?;
-            if index < args.len() && (is_atomic_binop || defer_atomic_call) {
+            if index < args.len()
+                && (is_atomic_binop || is_atomic_compare_exchange || defer_atomic_call)
+            {
                 args[index] = value.and_then(|v| v.integer);
             }
             if index == 1 {
@@ -1093,7 +1146,7 @@ impl<'a> Parser<'a> {
         }
         let opcode = resolve_operation(&args);
         if let Some(result_type) = result_type {
-            if is_atomic_binop {
+            if is_atomic_binop || is_atomic_compare_exchange {
                 self.record_atomic_call(function_index, result_type, opcode, handle_source)?;
             } else if defer_atomic_call {
                 // STRTAB has not been read yet; the name is resolved after the
@@ -1861,5 +1914,156 @@ mod tests {
             Ok(Atomic64Support::Present) | Err(_) => {}
             Ok(other) => panic!("corrupted stream reported {other:?}"),
         }
+    }
+
+    /// Build `dxc_atomic64_buffer.bc` with a real `dx.op.atomicCompareExchange`
+    /// call inserted before its first instruction, and return the bytes.
+    ///
+    /// `result_type` is `3` for the fixture's `i32` or `6` for its `i64`;
+    /// `param_types` are the signature the declared function takes. The call
+    /// carries `opcode 79` followed by six back-relative value references,
+    /// which is the shape `parse_call` requires: one argument per declared
+    /// parameter.
+    fn with_a_compare_exchange(
+        fixture: &[u8],
+        result_type: u64,
+        param_types: &[u64],
+        name: &str,
+        arg_value_ids: &[u64],
+    ) -> (Vec<u8>, Atomic64Report) {
+        use crate::bitstream::{Bitstream, CALL_EXPLICIT_TYPE, CallOperands, InsertPosition};
+        use crate::bitstream::{InsertedValueSemantics, RecordTarget};
+
+        let mut stream = Bitstream::parse(fixture).expect("parse");
+        let param_ids = vec![3u64; param_types.len()];
+        let type_id = stream
+            .append_function_type(result_type, &param_ids)
+            .expect("append the CAS function type");
+        stream
+            .declare_function(name, type_id, param_types.len() as u32)
+            .expect("declare the CAS intrinsic");
+        let call_index = stream
+            .records()
+            .enumerate()
+            .find(|(_, record)| record.code == 34)
+            .map(|(index, _)| index)
+            .expect("an INST_CALL");
+        let inst_num = stream.inst_num_at(call_index).expect("inst_num");
+        let callee_value_id = stream
+            .records()
+            .filter(|record| {
+                record.block_id == Some(MODULE_BLOCK_ID) && record.code == MODULE_CODE_FUNCTION
+            })
+            .count() as u64
+            - 1;
+        let target = stream
+            .records()
+            .nth(call_index)
+            .map(|record| RecordTarget {
+                block_id: record.block_id,
+                code: record.code,
+                occurrence: record.occurrence,
+            })
+            .expect("target");
+        // `[opcode 79, handle, x, y, z, compare, value]`, every entry a
+        // back-relative reference to a value the module already resolves.
+        // Argument 1 is the **handle**; `record.values[1]` (the
+        // calling-convention bitmask) is a different thing entirely.
+        assert_eq!(
+            arg_value_ids.len(),
+            param_types.len(),
+            "one back-relative reference per declared parameter"
+        );
+        let args: Vec<u64> = arg_value_ids.iter().map(|id| inst_num - id).collect();
+        stream
+            .insert_call(
+                target,
+                InsertPosition::Before,
+                CallOperands {
+                    attr: 0,
+                    cc: CALL_EXPLICIT_TYPE,
+                    function_type_id: type_id,
+                    callee_raw: inst_num - callee_value_id,
+                    args: &args,
+                },
+                InsertedValueSemantics::DefinesValues {
+                    count: 1,
+                    first_value_id: inst_num,
+                },
+            )
+            .expect("insert the CAS INST_CALL");
+        stream.assert_span_coverage().expect("coverage");
+        let bytes = stream.into_bytes();
+        let reparsed = Bitstream::parse(&bytes).expect("reparse");
+        assert_eq!(reparsed.into_bytes(), bytes, "byte-identical round trip");
+        let report = inspect_bitcode_report(&bytes).expect("reader report");
+        (bytes, report)
+    }
+
+    #[test]
+    fn an_i32_compare_exchange_is_modelled_and_does_not_raise_support() {
+        // **Before this change** the CAS was invisible: the stream reported
+        // exactly the baseline (`Present`, `ops=[Add, UMax]`,
+        // `atomic_targets=[RawBuffer, RawBuffer]`, `unresolved=0`), because
+        // `record_atomic_call` matched only `dx.op.atomicBinOp.*`. It now
+        // contributes a leading `CompareExchange`, while `support` stays
+        // `Present` for the i64 `atomicBinOp` calls that already made it so.
+        let baseline = inspect_bitcode_report(DXC_ATOMIC64).expect("baseline");
+        assert_eq!(baseline.ops, vec![AtomicOp::Add, AtomicOp::UMax]);
+
+        // The fixture's TYPE 4 is `i32 (i32, i32)`; 7 parameters would need
+        // the appended signature, so declare a 2-argument CAS.
+        let (_bytes, report) = with_a_compare_exchange(
+            DXC_ATOMIC64,
+            3,
+            &[3, 3],
+            "dx.op.atomicCompareExchange.i32",
+            &[21, 34],
+        );
+        assert_eq!(report.support, Atomic64Support::Present);
+        assert_eq!(
+            report.ops,
+            vec![AtomicOp::CompareExchange, AtomicOp::Add, AtomicOp::UMax],
+            "the i32 CAS must be recorded, before the pre-existing atomics"
+        );
+        assert_eq!(
+            report.atomic_targets,
+            vec![
+                AtomicTargetKind::Unknown,
+                AtomicTargetKind::RawBuffer,
+                AtomicTargetKind::RawBuffer
+            ],
+            "the CAS handle names a module value, so its target is Unknown"
+        );
+        assert_eq!(
+            report.unresolved, 0,
+            "the CAS operation is implied by the callee"
+        );
+    }
+
+    #[test]
+    fn an_i64_compare_exchange_alone_makes_support_present() {
+        // An i64 CAS is a 64-bit atomic, so on its own it sets `Present`.
+        // `dxc_wave64_lanes.bc` has module_version 1 but no atomic at all
+        // (`support=Absent`, `ops` empty), so the inserted CAS is the only
+        // thing that can turn `support` on. Its `i64` is TYPE 23 (the block
+        // holds 24 entries, indices 0..=23).
+        let baseline = inspect_bitcode_report(DXC_WAVE64).expect("baseline wave64");
+        assert_eq!(baseline.support, Atomic64Support::Absent);
+        assert!(baseline.ops.is_empty(), "wave64 declares no atomicBinOp");
+        let (_bytes, report) = with_a_compare_exchange(
+            DXC_WAVE64,
+            23,
+            &[23, 23, 23, 23, 23, 23, 23],
+            "dx.op.atomicCompareExchange.i64",
+            &[11, 13, 2, 4, 2, 4, 2],
+        );
+        assert_eq!(
+            report.ops,
+            vec![AtomicOp::CompareExchange],
+            "the CAS is the only atomic in the module"
+        );
+        assert_eq!(report.support, Atomic64Support::Present);
+        assert_eq!(report.unresolved, 0);
     }
 }

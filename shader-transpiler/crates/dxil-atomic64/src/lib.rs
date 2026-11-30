@@ -551,6 +551,12 @@ fn from_reader_op(op: dxbc_accc::dxil_bitcode::AtomicOp) -> Option<AtomicOp> {
         ReaderOp::Or => AtomicOp::Or,
         ReaderOp::Xor => AtomicOp::Xor,
         ReaderOp::Exchange => AtomicOp::Exchange,
+        // A CAS is the *lock* in the 32-bit emulation, not a 64-bit
+        // `atomicBinOp` the lowering splits. It has no `AtomicBinOpCode`
+        // operand, so it maps to no `dxil-atomic64` `AtomicOp` and the
+        // lowering reports it as an unmodelled 64-bit atomic rather than
+        // guessing a split.
+        ReaderOp::CompareExchange => return None,
     })
 }
 
@@ -848,6 +854,11 @@ fn current_reader_value(op: dxbc_accc::dxil_bitcode::AtomicOp) -> u64 {
         ReaderOp::UMin => 6,
         ReaderOp::UMax => 7,
         ReaderOp::Exchange => 8,
+        // Opcode 79 (`AtomicCompareExchange`), not an `AtomicBinOpCode`
+        // operand. `current_reader_value` is used to find the
+        // `CST_CODE_INTEGER` constant that carries an `atomicBinOp`
+        // operation, and a CAS has no such operand.
+        ReaderOp::CompareExchange => 79,
     }
 }
 
@@ -1632,8 +1643,25 @@ mod value_defining_call {
         );
         let after = dxbc_accc::dxil_bitcode::inspect_bitcode_report(&bytes).expect("report");
         assert_eq!(after.support, baseline.support);
-        assert_eq!(after.ops, baseline.ops);
-        assert_eq!(after.atomic_targets, baseline.atomic_targets);
+        // The inserted CAS is an **i32** CAS, so it is recorded as the first
+        // `CompareExchange` entry **without** changing `support` (the i64
+        // `atomicBinOp` calls are what make `support` `Present`). Its two
+        // arguments name a module value rather than a
+        // `createHandleFromBinding`/`annotateHandle` result, so its target is
+        // `Unknown`. The two original `atomicBinOp` entries are unchanged.
+        use dxbc_accc::dxil_bitcode::{AtomicOp, AtomicTargetKind};
+        assert_eq!(
+            after.ops,
+            vec![AtomicOp::CompareExchange, AtomicOp::Add, AtomicOp::UMax]
+        );
+        assert_eq!(
+            after.atomic_targets,
+            vec![
+                AtomicTargetKind::Unknown,
+                AtomicTargetKind::RawBuffer,
+                AtomicTargetKind::RawBuffer
+            ]
+        );
         assert_eq!(after.unresolved, baseline.unresolved);
     }
 }
