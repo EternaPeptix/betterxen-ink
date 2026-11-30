@@ -203,6 +203,29 @@ void log_gate(const char* pso_kind, const char* stage, size_t len, const bx_shad
     bx_log_emit(FAILED(hr) ? BX_LOG_WARN : BX_LOG_INFO, "d3d12_xs", "shader_gate", detail);
 }
 
+/*
+ * One place for the wave-wide refusal, which the copy path and the zero-copy path both take.
+ * It was duplicated and the two copies drifted: the zero-copy one lost the `(#591)` clause.
+ * Returns E_NOTIMPL unconditionally.
+ */
+HRESULT refuse_wave_wide(const char* pso_kind, const char* stage, size_t len,
+                         const bx_shader_inspection_t& info, const Constraints& constraints) {
+    log_gate(pso_kind, stage, len, &info, &constraints, "reject_wave_wide", E_NOTIMPL);
+    /* Keep the established gap-detail shape: the consumer (#593) strips a trailing colon from
+     * the last value and treats `atomic64_flags` as always present, so `wave_lanes_min` must
+     * not be the final field. */
+    char detail[200];
+    std::snprintf(detail, sizeof(detail),
+                  "pso=%s stage=%s wave_lanes_min=%lu atomic64_flags=0x%llx: a wave wider "
+                  "than 32 lanes is created but never run on D3DMetal (#453); refused at "
+                  "PSO creation (#591)",
+                  pso_kind, stage, static_cast<unsigned long>(constraints.lanes_min),
+                  static_cast<unsigned long long>(
+                      constraints.flags & (kAtomic64Typed | kAtomic64GroupShared | kAtomic64Heap)));
+    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_d3dmetal_gap", detail);
+    return E_NOTIMPL;
+}
+
 } // namespace
 
 BxShaderGate::~BxShaderGate() {
@@ -263,16 +286,7 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
                 out.pShaderBytecode = bytes;
                 out.BytecodeLength = len;
                 if (wave_wider_than_32(constraints)) {
-                    log_gate(pso_kind, stage, len, &info, &constraints, "reject_wave_wide", E_NOTIMPL);
-                    char detail[200];
-                    std::snprintf(detail, sizeof(detail),
-                                  "pso=%s stage=%s wave_lanes_min=%lu atomic64_flags=0x%llx: D3DMetal creates such "
-                                  "pipelines but does not run them (#453)",
-                                  pso_kind, stage, static_cast<unsigned long>(constraints.lanes_min),
-                                  static_cast<unsigned long long>(
-                                      constraints.flags & (kAtomic64Typed | kAtomic64GroupShared | kAtomic64Heap)));
-                    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_d3dmetal_gap", detail);
-                    return E_NOTIMPL;
+                    return refuse_wave_wide(pso_kind, stage, len, info, constraints);
                 }
                 /* Same decision text as the copy path: which path produced the bytes is an
                  * implementation detail, and two conformance tests match on `pass_dxil`. */
@@ -307,20 +321,7 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
              * silent no-op. The stage keeps its copy alive via `gate` until the caller's
              * PSO call returns. */
             if (wave_wider_than_32(constraints)) {
-                log_gate(pso_kind, stage, len, &info, &constraints, "reject_wave_wide", E_NOTIMPL);
-                /* Keep the established gap-detail shape: the consumer (#593) strips a trailing
-                 * colon from the last value and treats `atomic64_flags` as always present, so
-                 * `wave_lanes_min` must not be the final field. */
-                char detail[200];
-                std::snprintf(detail, sizeof(detail),
-                              "pso=%s stage=%s wave_lanes_min=%lu atomic64_flags=0x%llx: a wave wider "
-                              "than 32 lanes is created but never run on D3DMetal (#453); refused at "
-                              "PSO creation (#591)",
-                              pso_kind, stage, static_cast<unsigned long>(constraints.lanes_min),
-                              static_cast<unsigned long long>(
-                                  constraints.flags & (kAtomic64Typed | kAtomic64GroupShared | kAtomic64Heap)));
-                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_d3dmetal_gap", detail);
-                return E_NOTIMPL;
+                return refuse_wave_wide(pso_kind, stage, len, info, constraints);
             }
             log_gate(pso_kind, stage, len, &info, &constraints, "pass_dxil", S_OK);
             if (known_d3dmetal_gap(constraints)) {
