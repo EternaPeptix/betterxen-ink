@@ -66,7 +66,16 @@ void write_log_line(const char* line, size_t len) {
             WriteFile(err, line, static_cast<DWORD>(len), &written, nullptr);
         }
     }
-    OutputDebugStringA(line);
+    /*
+     * `OutputDebugStringA` raises a kernel-mode exception that a debugger catches; with none attached
+     * the OS still takes the trip. Sampling once keeps the mirror for an attached debugger without
+     * paying for it per line. A debugger attached later misses the lines written before it, which
+     * the file log covers anyway.
+     */
+    static const bool debugger_attached = IsDebuggerPresent() != FALSE;
+    if (debugger_attached) {
+        OutputDebugStringA(line);
+    }
     if (g_log_lock_ready) {
         LeaveCriticalSection(&g_log_lock);
     }
@@ -1336,7 +1345,65 @@ void bx_log_unimpl_api(const char* dll_name, const char* symbol_name) {
     bx_log_emit(BX_LOG_WARN, "stub", "unimpl_api", detail);
 }
 
+/*
+ * Unimplemented COM slots are reported **once per slot**. A guest that hits the same stub every
+ * frame used to pay a critical section, a WriteFile and an OutputDebugStringA trap per call; the
+ * record is identical each time, so the repeat carries no information. The table is a small
+ * fixed-size open-addressed set keyed on (iface pointer, slot). A slot that does not fit is still
+ * logged, just not remembered, so a flood degrades to the old behaviour rather than dropping a
+ * first report.
+ */
+constexpr size_t kUnimplSlotCap = 1024; /* open-addressed slots; a power of two */
+struct UnimplSlot {
+    const char* iface;
+    uint32_t slot;
+    bool used;
+};
+UnimplSlot g_unimpl_slots[kUnimplSlotCap];
+size_t g_unimpl_slot_count = 0;
+SRWLOCK g_unimpl_slot_lock = SRWLOCK_INIT;
+
+size_t unimpl_hash(const char* iface, uint32_t slot) {
+    /* Pointer bits shifted past the alignment zeros, mixed with the slot. */
+    const uint64_t p = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(iface));
+    uint64_t h = (p >> 4) ^ (uint64_t{slot} * 0x9E3779B97F4A7C15ull);
+    h ^= h >> 29;
+    return static_cast<size_t>(h) & (kUnimplSlotCap - 1);
+}
+
+/* Returns true when this (iface, slot) has not been reported yet. */
+bool first_unimpl_report(const char* iface, uint32_t slot) {
+    AcquireSRWLockExclusive(&g_unimpl_slot_lock);
+    const size_t start = unimpl_hash(iface, slot);
+    bool report = true;
+    for (size_t probe = 0; probe < kUnimplSlotCap; ++probe) {
+        UnimplSlot& entry = g_unimpl_slots[(start + probe) & (kUnimplSlotCap - 1)];
+        if (!entry.used) {
+            if (g_unimpl_slot_count < kUnimplSlotCap) {
+                entry.iface = iface;
+                entry.slot = slot;
+                entry.used = true;
+                ++g_unimpl_slot_count;
+            }
+            break;
+        }
+        if (entry.iface == iface && entry.slot == slot) {
+            report = false;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_unimpl_slot_lock);
+    return report;
+}
+
 void bx_log_unimpl_vtable(const char* iface_name, uint32_t slot_index, const char* method_name) {
+    /*
+     * Key on the name pointer, which is a string literal at every call site, so the comparison is
+     * a pointer compare rather than a strcmp. Two different interfaces never share a literal.
+     */
+    if (!first_unimpl_report(iface_name, slot_index)) {
+        return;
+    }
     char detail[256];
     std::snprintf(detail, sizeof(detail), "%s[%u]::%s",
                   iface_name ? iface_name : "?",
