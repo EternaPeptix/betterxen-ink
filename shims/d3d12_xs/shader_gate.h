@@ -24,8 +24,13 @@ public:
      * host gets: the bridge's prepared DXIL copy for DXIL and dual containers, or `in` unchanged
      * for legacy DXBC, unclassifiable input, or when the bridge is missing (logged once as
      * `shader_bridge_missing`). Returns E_NOTIMPL for an ACCC-only container, which has no
-     * DXIL for D3DMetal until M3 Branch D2, with or without the bridge. Copies live until this
-     * object is destroyed.
+     * DXIL for D3DMetal until M3 Branch D2, with or without the bridge.
+     *
+     * Lifetime of `out.pShaderBytecode` is the caller's PSO call, whichever path produced it:
+     * a bridge copy lives until this object is destroyed (this object is a stack local in the
+     * caller and outlives the PSO call), and the **zero-copy** path -- taken when the blob is
+     * already exactly `container_size`, so the bridge's truncating copy would be an identity --
+     * points at `in.pShaderBytecode`, which the caller must keep alive for the PSO call anyway.
      */
     HRESULT admit(const char* pso_kind, const char* stage, const D3D12_SHADER_BYTECODE& in,
                   D3D12_SHADER_BYTECODE& out);

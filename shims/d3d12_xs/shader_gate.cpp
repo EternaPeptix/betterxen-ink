@@ -249,6 +249,46 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
                 log_gate(pso_kind, stage, len, &info, &constraints, "copy_limit", E_UNEXPECTED);
                 return E_UNEXPECTED;
             }
+            /*
+             * `prepare` only **truncates** to the container size (`&bytes[..container_size]`); it
+             * never rewrites. When the blob is already exactly that size -- the common case --
+             * the copy is a heap identity, so hand the caller its own bytes instead. `gate` is a
+             * stack local in the caller and the PSO call returns before those bytes can move, so
+             * the lifetime is the same as the copy's, with one allocation and one memcpy fewer
+             * per shader stage. The size check stands in for `prepare`'s `len > bytes.len()`
+             * refusal and its `len == 0` refusal, and `kind == Dxil` already means `inspect`
+             * accepted this container's DXIL program header.
+             */
+            if (info.container_size != 0 && static_cast<size_t>(info.container_size) == len) {
+                out.pShaderBytecode = bytes;
+                out.BytecodeLength = len;
+                if (wave_wider_than_32(constraints)) {
+                    log_gate(pso_kind, stage, len, &info, &constraints, "reject_wave_wide", E_NOTIMPL);
+                    char detail[200];
+                    std::snprintf(detail, sizeof(detail),
+                                  "pso=%s stage=%s wave_lanes_min=%lu atomic64_flags=0x%llx: D3DMetal creates such "
+                                  "pipelines but does not run them (#453)",
+                                  pso_kind, stage, static_cast<unsigned long>(constraints.lanes_min),
+                                  static_cast<unsigned long long>(
+                                      constraints.flags & (kAtomic64Typed | kAtomic64GroupShared | kAtomic64Heap)));
+                    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_d3dmetal_gap", detail);
+                    return E_NOTIMPL;
+                }
+                /* Same decision text as the copy path: which path produced the bytes is an
+                 * implementation detail, and two conformance tests match on `pass_dxil`. */
+                log_gate(pso_kind, stage, len, &info, &constraints, "pass_dxil", S_OK);
+                if (known_d3dmetal_gap(constraints)) {
+                    char gap[160];
+                    std::snprintf(gap, sizeof(gap),
+                                  "pso=%s stage=%s wave_lanes_min=%lu atomic64_flags=0x%llx: D3DMetal creates such "
+                                  "pipelines but does not run them (#453)",
+                                  pso_kind, stage, static_cast<unsigned long>(constraints.lanes_min),
+                                  static_cast<unsigned long long>(
+                                      constraints.flags & (kAtomic64Typed | kAtomic64GroupShared | kAtomic64Heap)));
+                    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_d3dmetal_gap", gap);
+                }
+                return S_OK;
+            }
             uint8_t* copy = nullptr;
             size_t copy_len = 0;
             const bx_shader_status_t status = b->prepare(bytes, len, &copy, &copy_len);
