@@ -186,6 +186,19 @@ int main() {
         return 1;
     }
 
+    /*
+     * Routine INFO chatter is opt-in: the default level is WARN, so a run that sets no
+     * BX_LOG_LEVEL does not pay a critical section and a WriteFile per `pso_shader` and `create`
+     * record on the PSO-creation path. Pinned so a future default cannot quietly restore it.
+     * A run that wants INFO sets BX_LOG_LEVEL=info, so only assert when it is unset.
+     */
+    char level_buf[16] = {};
+    if (GetEnvironmentVariableA("BX_LOG_LEVEL", level_buf, sizeof(level_buf)) == 0) {
+        check(cfg->log_level == BX_LOG_WARN,
+              "the default log level must be WARN (routine INFO is opt-in), got %d",
+              static_cast<int>(cfg->log_level));
+    }
+
     char log_path[MAX_PATH] = {};
     const DWORD log_len = GetEnvironmentVariableA("BX_LOG_FILE", log_path, sizeof(log_path));
     const bool have_log = log_len > 0 && log_len < sizeof(log_path);
