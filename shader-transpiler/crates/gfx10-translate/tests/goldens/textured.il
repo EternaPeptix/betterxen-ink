@@ -1,0 +1,3 @@
+FETCH 1
+USE CB 0
+USE TEX 1
