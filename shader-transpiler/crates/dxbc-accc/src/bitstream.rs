@@ -76,6 +76,12 @@ const MODULE_CODE_VERSION: u64 = 1;
 const MODULE_CODE_FUNCTION: u64 = 8;
 const VALUE_SYMTAB_BLOCK_ID: u64 = 14;
 const VST_CODE_ENTRY: u64 = 1;
+/// The TYPE block (`TYPE_BLOCK_ID_NEW`).
+const TYPE_BLOCK_ID: u64 = 17;
+/// `TYPE_CODE_NUMENTRY`, the TYPE block's entry-count record.
+const TYPE_CODE_NUMENTRY: u64 = 1;
+/// `TYPE_CODE_FUNCTION`, a function-signature record.
+const TYPE_CODE_FUNCTION: u64 = 21;
 pub const FUNC_CODE_INST_CALL: u64 = 34;
 /// `CALL_EXPLICIT_TYPE`, an LLVM `CallMarkersFlags` bit.
 pub const CALL_EXPLICIT_TYPE: u64 = 1 << 15;
@@ -610,6 +616,110 @@ impl Bitstream {
     /// non-call operands, and `llvm-bcanalyzer` checks container validity
     /// only. The fixture has no such operand, so the measured result stands,
     /// but this is **not** a general-purpose module rewriter.
+    /// Append a `TYPE_CODE_FUNCTION` record to the TYPE block and return its
+    /// type index.
+    ///
+    /// A LLVM `FUNCTION` type is `[vararg, return_type, param_type...]`, and
+    /// the new record goes **last** in the block, after the final `POINTER`
+    /// and before `END_BLOCK`, so the index it receives is the block's
+    /// current entry count. The record is written as an `UNABBREV_RECORD`;
+    /// `insert_record` re-flows the TYPE block's and the MODULE block's
+    /// fixed 32-bit word counts.
+    ///
+    /// `NUMENTRY` is bumped in place from `n` to `n + 1`. Only a stream whose
+    /// `NUMENTRY` already equals its entry count is accepted: this method
+    /// cannot tell where a stale count stops being wrong, so a mismatch is
+    /// refused rather than guessed. On `dxc_atomic64_buffer.bc` that is
+    /// `24` → `25`, and the new type's index is `24`.
+    ///
+    /// `result_type_id` and each of `param_type_ids` must already exist in
+    /// the TYPE block; they are copied verbatim, not created.
+    pub fn append_function_type(
+        &mut self,
+        result_type_id: u64,
+        param_type_ids: &[u64],
+    ) -> Result<u64> {
+        let snapshot = self.clone();
+        match self.append_function_type_inner(result_type_id, param_type_ids) {
+            Ok(index) => Ok(index),
+            Err(error) => {
+                *self = snapshot;
+                Err(error)
+            }
+        }
+    }
+
+    fn append_function_type_inner(
+        &mut self,
+        result_type_id: u64,
+        param_type_ids: &[u64],
+    ) -> Result<u64> {
+        let mut module_version = None;
+        let mut numentry = None;
+        let mut last_type = None;
+        let mut entry_count = 0u64;
+        for record in self.records() {
+            if record.block_id == Some(MODULE_BLOCK_ID) && record.code == MODULE_CODE_VERSION {
+                module_version = record.operands.first().copied();
+            }
+            if record.block_id != Some(TYPE_BLOCK_ID) {
+                continue;
+            }
+            if record.code == TYPE_CODE_NUMENTRY {
+                numentry = record.operands.first().copied();
+                continue;
+            }
+            // `STRUCT_NAME` names the following `STRUCT_NAMED` record and does
+            // not take an index of its own; everything else does.
+            if record.code != 19 {
+                entry_count += 1;
+            }
+            last_type = Some(record);
+        }
+        let Some(module_version) = module_version else {
+            return Err(BitstreamError::Invalid("module version is missing"));
+        };
+        if module_version != 1 {
+            return Err(BitstreamError::NotRewritable(
+                "append_function_type implements the module_version 1 layout only".to_string(),
+            ));
+        }
+        let Some(numentry) = numentry else {
+            return Err(BitstreamError::NotRewritable(
+                "the TYPE block has no NUMENTRY record to bump".to_string(),
+            ));
+        };
+        if numentry != entry_count {
+            return Err(BitstreamError::NotRewritable(format!(
+                "the TYPE block's NUMENTRY is {numentry} but it holds {entry_count} entries"
+            )));
+        }
+        let Some(last_type) = last_type else {
+            return Err(BitstreamError::NotRewritable(
+                "the TYPE block has no record to append after".to_string(),
+            ));
+        };
+        let target = Self::record_target(last_type);
+        let numentry_target = RecordTarget {
+            block_id: Some(TYPE_BLOCK_ID),
+            code: TYPE_CODE_NUMENTRY,
+            occurrence: 0,
+        };
+        let mut operands = Vec::with_capacity(param_type_ids.len() + 2);
+        operands.push(0); // vararg
+        operands.push(result_type_id);
+        operands.extend_from_slice(param_type_ids);
+        self.insert_record(
+            target,
+            InsertPosition::After,
+            TYPE_CODE_FUNCTION,
+            &operands,
+            InsertedValueSemantics::DoesNotDefineValue,
+        )?;
+        self.replace_operand(numentry_target, 0, numentry + 1)?;
+        Ok(entry_count)
+    }
+
     pub fn declare_function(
         &mut self,
         name: &str,
@@ -3307,5 +3417,95 @@ mod tests_inst_num {
         let report = inspect_bitcode_report(&bytes).expect("reader report");
         assert_eq!(report.support, Atomic64Support::Present);
         assert!(report.ops.contains(&AtomicOp::Add));
+    }
+
+    #[test]
+    fn a_seven_parameter_function_type_lets_a_seven_argument_call_parse() {
+        // `dx.op.atomicCompareExchange.i32` takes 7 i32 arguments, and
+        // `parse_call` requires the argument count to match `fnty` exactly
+        // (more makes the whole module `Unknown`; fewer is
+        // `Invalid("missing argument")`). The fixture's TYPE block has no such
+        // signature, so append one: `i32 (i32 x 7)` at index 24,
+        // NUMENTRY 24 -> 25. Then declare the intrinsic against it and insert
+        // a real 7-argument INST_CALL.
+        //
+        // What this proves is the **arity contract and the record shape**, not
+        // that the reader models the CAS: `dxil_bitcode` resolves only
+        // `dx.op.atomicBinOp.*`, so a `dx.op.atomicCompareExchange.i32` call
+        // parses cleanly and is otherwise ignored. The module's own atomics
+        // therefore still report unchanged because the new call is inert, not
+        // because it was interpreted. Modelling opcode 79 is separate work.
+        let baseline_report = inspect_bitcode_report(DXC_ATOMIC64).expect("baseline report");
+        assert_eq!(baseline_report.support, Atomic64Support::Present);
+        assert!(baseline_report.ops.contains(&AtomicOp::Add));
+
+        let mut stream = Bitstream::parse(DXC_ATOMIC64).expect("parse");
+        // TYPE 3 is `i32`.
+        let type_id = stream
+            .append_function_type(3, &[3; 7])
+            .expect("append the 7-parameter i32 FUNCTION type");
+        assert_eq!(type_id, 24, "the fixture has 24 TYPE entries");
+        stream
+            .declare_function("dx.op.atomicCompareExchange.i32", type_id, 7)
+            .expect("declare the CAS intrinsic");
+
+        let call_index = stream
+            .records()
+            .enumerate()
+            .find(|(_, record)| record.code == FUNC_CODE_INST_CALL)
+            .map(|(index, _)| index)
+            .expect("an INST_CALL");
+        let inst_num = stream.inst_num_at(call_index).expect("inst_num");
+        let callee_value_id = stream
+            .records()
+            .filter(|record| {
+                record.block_id == Some(MODULE_BLOCK_ID) && record.code == MODULE_CODE_FUNCTION
+            })
+            .count() as u64
+            - 1;
+        let target = stream
+            .records()
+            .nth(call_index)
+            .map(|record| RecordTarget {
+                block_id: record.block_id,
+                code: record.code,
+                occurrence: record.occurrence,
+            })
+            .expect("target");
+        // Seven back-relative arguments, each naming a value the module
+        // already resolves (the fixture's own atomicBinOp call uses IDs 21,
+        // 34, 9 and 15). The point is the arity and the record shape.
+        let args: Vec<u64> = [21u64, 34, 9, 15, 9, 15, 9]
+            .iter()
+            .map(|id| inst_num - id)
+            .collect();
+        let insertion = stream
+            .insert_call(
+                target,
+                InsertPosition::Before,
+                CallOperands {
+                    attr: 0,
+                    cc: CALL_EXPLICIT_TYPE,
+                    function_type_id: type_id,
+                    callee_raw: inst_num - callee_value_id,
+                    args: &args,
+                },
+                InsertedValueSemantics::DefinesValues {
+                    count: 1,
+                    first_value_id: inst_num,
+                },
+            )
+            .expect("insert the 7-argument CAS INST_CALL");
+        assert_eq!(insertion.record.code, FUNC_CODE_INST_CALL);
+        stream.assert_span_coverage().expect("coverage");
+        let bytes = stream.into_bytes();
+        std::fs::write("/tmp/cas-seven-args.bc", &bytes).expect("write");
+        let reparsed = Bitstream::parse(&bytes).expect("reparse");
+        reparsed.assert_span_coverage().expect("coverage");
+        assert_eq!(reparsed.into_bytes(), bytes);
+        let report = inspect_bitcode_report(&bytes).expect("reader report");
+        assert_eq!(report.support, Atomic64Support::Present);
+        assert!(report.ops.contains(&AtomicOp::Add));
+        assert_eq!(report.atomic_targets, baseline_report.atomic_targets);
     }
 }
