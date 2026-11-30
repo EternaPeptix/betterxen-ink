@@ -48,11 +48,11 @@
 //! there is no block length to re-flow. Every refusal is
 //! [`BitstreamError::NotRewritable`] and leaves the stream unchanged.
 //!
-//! The writer still does **not** remove records, grow a rewritten VBR
-//! operand, re-encode an abbreviation, select an abbreviation for an inserted
-//! record, renumber relative value IDs, or adjust any value-ID-dependent
-//! record. `replace_operand` remains length-preserving; only `insert_record`
-//! changes the stream length. The span walker records the header, every
+//! The writer still does **not** remove records, re-encode an abbreviation,
+//! select an abbreviation for an inserted record, or adjust every
+//! value-ID-dependent record. `replace_operand` and the `insert_record`
+//! value-defining renumbering remain length-preserving; `declare_function`
+//! renumbers during the re-emit, so its VBR operands may grow. The span walker records the header, every
 //! bitstream element, blob bytes, and all 32-bit alignment padding.
 //! [`Bitstream::assert_span_coverage`] checks that those spans tile the
 //! complete input without gaps or overlaps, and the rebuilt stream is
@@ -312,8 +312,13 @@ struct InsertionRequest {
     target_record_index: usize,
     target_block_id: u64,
     position: InsertSide,
-    code: u64,
     operands: Vec<u64>,
+    /// An inserted record can double as a no-op re-emission: `code: None`
+    /// emits no new record and is used to renumber a module-value insertion.
+    code: Option<u64>,
+    /// The module-value count and insertion ID used for back-relative
+    /// function-body references, renumbered while the stream is re-emitted.
+    module_renumber: Option<ModuleRenumber>,
     /// How many values the inserted record defines. For a
     /// `module_version >= 1` stream, every later back-relative operand is
     /// incremented by this count (`id = next_value - raw`).
@@ -321,6 +326,14 @@ struct InsertionRequest {
     /// The value ID the first inserted value receives.
     first_value_id: u64,
     emitted: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ModuleRenumber {
+    old_module_value_count: u64,
+    insertion_value_id: u64,
+    next_value: u64,
+    in_function: bool,
 }
 
 /// A parsed LLVM bitstream. Parsing is byte-preserving; insertion may grow
@@ -552,13 +565,16 @@ impl Bitstream {
     /// every function-body `inst_num` by one. References from a function body
     /// to a module value are back-relative (`raw = InstNum - ValID`), so each
     /// needs `raw += 1` to keep naming the same value.
-    /// [`Bitstream::renumber_module_value_insertion`] performs that rewrite
-    /// using the reader's per-record value model, so the declared stream
-    /// resolves exactly the same atomic operations as the baseline: on
-    /// `dxc_atomic64_buffer.bc` the report is unchanged (`Present`,
-    /// `ops=[Add, UMax]`). Only `UNABBREV_RECORD` VBR6 operands are
-    /// rewritten; an abbreviated operand that must change returns
-    /// [`BitstreamError::NotRewritable`].
+    /// The stream is re-emitted with a no-op insertion request whose
+    /// [`ModuleRenumber`] state applies `raw += 1` while each
+    /// `UNABBREV_RECORD` operand is written. `write_vbr` emits however many
+    /// chunks the new value needs, and every enclosing block's fixed 32-bit
+    /// word count is re-flowed on block exit, so a renumbered VBR operand may
+    /// grow. The declared stream resolves exactly the same atomic operations
+    /// as the baseline: on `dxc_atomic64_buffer.bc` the report is unchanged
+    /// (`Present`, `ops=[Add, UMax]`). Abbreviated operands are copied
+    /// verbatim: an abbreviated module-value reference that must change is
+    /// not renumbered.
     ///
     /// ## Scope limit, not yet exercised
     ///
@@ -717,165 +733,32 @@ impl Bitstream {
         // (`id < function_value_id`) keeps its value ID, so its back-relative
         // `raw` must grow by one; operands naming module constants or
         // function-local values are unchanged because those IDs shift too.
-        let mut bytes = self.bytes.clone();
-        Self::renumber_module_value_insertion(
-            &mut bytes,
-            old_module_value_count,
-            function_value_id,
-        )?;
+        // Re-emit the stream with a no-op insertion at the FUNCTION record.
+        // The parser writes each VBR operand with its new value, so a
+        // renumbered operand may grow to another chunk. Block lengths and
+        // alignment are rebuilt by the same path as a real insertion.
+        let request = InsertionRequest {
+            target_record_index: insertion.record.record_index,
+            target_block_id: MODULE_BLOCK_ID,
+            position: InsertSide::Before,
+            code: None,
+            operands: Vec::new(),
+            module_renumber: Some(ModuleRenumber {
+                old_module_value_count,
+                insertion_value_id: function_value_id,
+                next_value: 0,
+                in_function: false,
+            }),
+            values_defined: 0,
+            first_value_id: 0,
+            emitted: false,
+        };
+        let (bytes, _) = Parser::rewrite(&self.bytes, request)?;
         *self = Self::parse(&bytes)?;
         Ok(DeclaredFunction {
             value_id: insertion.record.record_index as u64,
             name_value_id,
         })
-    }
-
-    /// Renumber function-body value references after a module value is
-    /// appended at the module tail (a new `MODULE_CODE_FUNCTION`).
-    ///
-    /// `old_module_value_count` is the module value count *before* the
-    /// insertion. In a `module_version == 1` stream a value reference is
-    /// `raw = inst_num - value_id`. The insertion raises every function-body
-    /// `inst_num` by one. An operand whose decoded `value_id` is
-    /// `< insertion_value_id` names one of the original FUNCTION values,
-    /// whose ID does **not** move, so its `raw` must grow by one. Operands
-    /// naming module constants or function-local values (`id >=
-    /// insertion_value_id`) are unchanged: those value IDs shift by one too,
-    /// so `raw` stays the same.
-    ///
-    /// `inst_num` is reconstructed with the reader's per-record value model:
-    /// `DECLAREBLOCKS` defines no value, every function-level
-    /// `CONSTANTS_BLOCK` record and each function parameter defines one, and
-    /// each instruction defines one iff `produces_value(code)`. Only unambiguous
-    /// VBR6 operands whose width is unchanged are rewritten; an operand that
-    /// must change but cannot be rewritten in place returns
-    /// [`BitstreamError::NotRewritable`].
-    fn renumber_module_value_insertion(
-        bytes: &mut [u8],
-        old_module_value_count: u64,
-        insertion_value_id: u64,
-    ) -> Result<()> {
-        let stream = Self::parse(bytes)?;
-        let mut edits: Vec<(usize, u32, u64)> = Vec::new();
-        // `next_value` is the value ID the *next* defined value receives,
-        // which is exactly the `inst_num` a record's relative operands are
-        // measured against. It starts at the module value count for the first
-        // function body; the fixtures' function bodies have no parameters, so
-        // no extra parameter values are pushed here.
-        let mut next_value = old_module_value_count;
-        let mut in_function = false;
-        for record in &stream.records {
-            match record.block_id {
-                Some(FUNCTION_BLOCK_ID) => {
-                    if !in_function {
-                        in_function = true;
-                        next_value = old_module_value_count;
-                    }
-                }
-                Some(CONSTANTS_BLOCK_ID) if in_function => {}
-                _ => {
-                    in_function = false;
-                    continue;
-                }
-            }
-            let inst_num = next_value;
-            let unabbreviated = !record.locations.is_empty()
-                && record.locations.iter().all(|location| {
-                    matches!(location.encoding, OperandEncoding::Vbr(6))
-                        && location.start_bit.is_some()
-                });
-            // Only the records whose operands the DXIL reader resolves as
-            // relative value IDs carry the back-relative module-value
-            // references that must move: `INST_CALL` and `INST_ATOMICRMW`.
-            // A function-level CONSTANTS_BLOCK and the other instructions
-            // (INST_BINOP, INST_CAST, ...) only *define* values for the
-            // reader, which never resolves their operands, so they advance
-            // `inst_num` without any operand rewrite.
-            let resolves_value_operands =
-                record.block_id == Some(FUNCTION_BLOCK_ID) && matches!(record.code, 34 | 38 | 59);
-            if !resolves_value_operands {
-                next_value += u64::from(function_record_value_count(record));
-                continue;
-            }
-            // `INST_CALL` does not store a value reference in every operand:
-            // `[attr, cc, (fmf)?, (explicit TYPE)?, callee, args...]`. The
-            // leading attribute, calling-convention and explicit-type operands
-            // are a parameter-attribute ID, a flags word and a TYPE id, none
-            // of which is a relative value ID. Only the callee and the
-            // arguments are value references, so renumbering starts at the
-            // first value operand. `value_slot` mirrors `parse_call`.
-            let value_slot = if record.code == 34 {
-                let cc = record.operands.get(1).copied().unwrap_or(0);
-                let mut slot = 2usize;
-                if (cc >> 17) & 1 != 0 {
-                    slot += 1; // CALL_FMF
-                }
-                if (cc >> 15) & 1 != 0 {
-                    slot += 1; // CALL_EXPLICIT_TYPE
-                }
-                slot
-            } else {
-                0
-            };
-            let mut operand_index = 0usize;
-            for location in record.locations.iter() {
-                if location.is_code {
-                    continue;
-                }
-                let index = operand_index;
-                operand_index += 1;
-                if index < value_slot {
-                    continue;
-                }
-                let Some(start_bit) = location.start_bit else {
-                    continue;
-                };
-                let width = match location.encoding {
-                    OperandEncoding::Vbr(width) => width,
-                    _ => continue,
-                };
-                let Some(value_id) = inst_num.checked_sub(location.value) else {
-                    // Forward reference: never names a module value.
-                    continue;
-                };
-                if value_id >= insertion_value_id {
-                    continue;
-                }
-                if !unabbreviated {
-                    return Err(BitstreamError::NotRewritable(
-                        "a module-value reference needing renumbering is abbreviated".to_string(),
-                    ));
-                }
-                let new_raw = location.value.checked_add(1).ok_or_else(|| {
-                    BitstreamError::NotRewritable("relative operand overflows u64".to_string())
-                })?;
-                if vbr_chunks(new_raw, width)? != vbr_chunks(location.value, width)? {
-                    return Err(BitstreamError::NotRewritable(
-                        "renumbered operand needs a different encoded width".to_string(),
-                    ));
-                }
-                edits.push((start_bit, width, new_raw));
-            }
-            next_value += u64::from(function_record_value_count(record));
-        }
-        for (start_bit, width, value) in edits {
-            let payload = width - 1;
-            let mask = (1u64 << payload) - 1;
-            let mut remaining = value;
-            let mut bit = start_bit;
-            loop {
-                let part = remaining & mask;
-                remaining >>= payload;
-                let more = remaining != 0;
-                let chunk = part | if more { 1u64 << payload } else { 0 };
-                write_bits(bytes, bit, width, chunk)?;
-                bit += width as usize;
-                if !more {
-                    break;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Count the module's values: every `MODULE_CODE_FUNCTION` and every
@@ -1059,8 +942,9 @@ impl Bitstream {
             target_record_index: location.record_index,
             target_block_id,
             position,
-            code,
+            code: Some(code),
             operands: operands.to_vec(),
+            module_renumber: None,
             values_defined,
             first_value_id,
             emitted: false,
@@ -1274,16 +1158,20 @@ impl Bitstream {
 /// constants-block record defines one, and each instruction defines one iff
 /// `produces_value(code)`.
 fn function_record_value_count(record: &BitstreamRecord) -> u32 {
-    if record.block_id == Some(CONSTANTS_BLOCK_ID) {
+    function_record_value_count_parts(record.block_id, record.code)
+}
+
+fn function_record_value_count_parts(block_id: Option<u64>, code: u64) -> u32 {
+    if block_id == Some(CONSTANTS_BLOCK_ID) {
         // SETTYPE (code 1) only changes the current type; every other
         // constants-block record defines one value.
-        return u32::from(record.code != 1);
+        return u32::from(code != 1);
     }
-    if record.code == 1 {
+    if code == 1 {
         // FUNC_CODE_DECLAREBLOCKS.
         return 0;
     }
-    u32::from(produces_value(record.code))
+    u32::from(produces_value(code))
 }
 
 /// Whether an instruction code produces a SSA value. Private copy of the
@@ -1458,7 +1346,9 @@ impl<'a> Parser<'a> {
         let request = self.insertion.as_mut().expect("request checked above");
         let code = request.code;
         let operands = request.operands.clone();
-        self.emit_unabbrev_record(code, &operands)?;
+        if let Some(code) = code {
+            self.emit_unabbrev_record(code, &operands)?;
+        }
         self.insertion.as_mut().expect("request").emitted = true;
         Ok(())
     }
@@ -1768,6 +1658,13 @@ impl<'a> Parser<'a> {
         depth: usize,
     ) -> Result<BitstreamRecord> {
         let record_index = self.records.len();
+        let inst_num = self.begin_module_renumber(block_id);
+        // The record ID was already decompressed and written, so the record
+        // starts `code_size` bits before the current output position.
+        let record_output_start = self
+            .bits
+            .output_position()
+            .map(|position| position - self.code_size as usize);
         let code = self.bits.vbr(6)?;
         let raw_count = self.bits.vbr(6)?;
         let count = self.to_usize(raw_count)?;
@@ -1788,6 +1685,20 @@ impl<'a> Parser<'a> {
                 is_code: false,
             });
         }
+        if let Some(record_output_start) = record_output_start {
+            // The record was copied bit-for-bit, so a renumbered operand
+            // would have nowhere to grow. Roll the output back to the record
+            // start and re-emit the header and every operand at whatever
+            // chunk count the (possibly renumbered) value needs. Enclosing
+            // block lengths are re-flowed when their scopes close.
+            self.reemit_unabbrev_record(
+                record_output_start,
+                code,
+                inst_num,
+                &mut values,
+                &mut locations,
+            )?;
+        }
         let record_start = RecordStart {
             start_bit: start,
             segment_start: start,
@@ -1796,7 +1707,113 @@ impl<'a> Parser<'a> {
             depth,
             kind: SpanKind::UnabbrevRecord,
         };
-        self.finish_record(record_start, code, values, locations, None, None)
+        let record = self.finish_record(record_start, code, values, locations, None, None)?;
+        self.finish_module_renumber(block_id, code);
+        Ok(record)
+    }
+
+    fn reemit_unabbrev_record(
+        &mut self,
+        record_output_start: usize,
+        code: u64,
+        inst_num: Option<u64>,
+        values: &mut [u64],
+        locations: &mut [OperandLocation],
+    ) -> Result<()> {
+        {
+            let Some(output) = self.bits.output.as_mut() else {
+                return Err(BitstreamError::Invalid("missing rebuilt record output"));
+            };
+            output.pos = record_output_start;
+            // Keep the partial byte that holds bits before the record start;
+            // `write` overwrites only the bits it writes.
+            output.bytes.truncate(record_output_start.div_ceil(8));
+        }
+        self.bits.write_raw(self.code_size, UNABBREV_RECORD)?;
+        self.bits.write_vbr(6, code)?;
+        self.bits.write_vbr(
+            6,
+            u64::try_from(values.len()).map_err(|_| {
+                BitstreamError::NotRewritable("operand count does not fit in u64".to_string())
+            })?,
+        )?;
+        let insertion_value_id = self
+            .insertion
+            .as_ref()
+            .and_then(|request| request.module_renumber)
+            .map(|state| state.insertion_value_id);
+        let value_slot = if code == FUNC_CODE_INST_CALL {
+            let cc = values.get(1).copied().unwrap_or(0);
+            let mut slot = 2usize;
+            if (cc >> 17) & 1 != 0 {
+                slot += 1;
+            }
+            if (cc >> 15) & 1 != 0 {
+                slot += 1;
+            }
+            slot
+        } else {
+            0
+        };
+        let renumber = matches!(code, 34 | 38 | 59);
+        for (index, value) in values.iter_mut().enumerate() {
+            if let (Some(inst_num), Some(insertion_value_id)) = (inst_num, insertion_value_id)
+                && renumber
+                && index >= value_slot
+                && let Some(value_id) = inst_num.checked_sub(*value)
+                && value_id < insertion_value_id
+            {
+                *value = value.checked_add(1).ok_or_else(|| {
+                    BitstreamError::NotRewritable("relative operand overflows u64".to_string())
+                })?;
+            }
+            self.bits.write_vbr(6, *value)?;
+            if let Some(location) = locations.get_mut(index) {
+                location.value = *value;
+            }
+        }
+        Ok(())
+    }
+
+    /// Enter a record for module-value renumbering. Returns the record's
+    /// `inst_num` when the record is a function-body instruction whose
+    /// operands are back-relative.
+    fn begin_module_renumber(&mut self, block_id: Option<u64>) -> Option<u64> {
+        let state = self
+            .insertion
+            .as_mut()
+            .and_then(|request| request.module_renumber.as_mut())?;
+        match block_id {
+            Some(FUNCTION_BLOCK_ID) => {
+                if !state.in_function {
+                    state.in_function = true;
+                    // The model is the *baseline* one: the stream being
+                    // re-emitted already contains the appended FUNCTION, so
+                    // counting it here too would double the shift.
+                    state.next_value = state.old_module_value_count;
+                }
+            }
+            Some(CONSTANTS_BLOCK_ID) if state.in_function => {}
+            _ => {
+                state.in_function = false;
+                return None;
+            }
+        }
+        Some(state.next_value)
+    }
+
+    /// Advance the value model past one function-body record.
+    fn finish_module_renumber(&mut self, block_id: Option<u64>, code: u64) {
+        let Some(state) = self
+            .insertion
+            .as_mut()
+            .and_then(|request| request.module_renumber.as_mut())
+        else {
+            return;
+        };
+        if state.in_function {
+            state.next_value += u64::from(function_record_value_count_parts(block_id, code));
+        }
     }
 
     fn read_abbrev_record(
@@ -1809,6 +1826,7 @@ impl<'a> Parser<'a> {
         let index = id
             .checked_sub(FIRST_APPLICATION_ABBREV)
             .ok_or(BitstreamError::Invalid("record abbrev ID"))? as usize;
+        self.begin_module_renumber(block_id);
         let Some(abbrev) = self.abbrevs.get(index).cloned() else {
             return Err(BitstreamError::Invalid("record abbrev ID"));
         };
@@ -1912,7 +1930,10 @@ impl<'a> Parser<'a> {
             }
             i += 1;
         }
-        self.finish_record(record_start, code, values, locations, blob, blob_location)
+        let record =
+            self.finish_record(record_start, code, values, locations, blob, blob_location)?;
+        self.finish_module_renumber(block_id, code);
+        Ok(record)
     }
 
     fn read_operand(
@@ -3256,6 +3277,7 @@ mod zz_mvc {
 #[cfg(test)]
 mod tests_inst_num {
     use super::*;
+    use crate::dxil_bitcode::{Atomic64Support, AtomicOp, inspect_bitcode_report};
 
     const DXC_ATOMIC64: &[u8] = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
     const DX64_FOR_PARAMS: &[u8] = include_bytes!("../tests/fixtures/dx64.bc");
@@ -3293,9 +3315,8 @@ mod tests_inst_num {
         // `declare_function` inserts the VST entry and the FUNCTION record
         // *before* it renumbers, so a refusal there must roll the stream back
         // or the appended records stay behind with a partly renumbered body.
-        // Measured before the rollback: bytes 1512 -> 1552, module value count
-        // 18 -> 19, and the first INST_CALL's callee decoded to the wrong
-        // function. The stream still re-parsed, so the corruption was silent.
+        // The VBR-width refusal that used to make the second declaration fail
+        // is gone; an invalid module version is the remaining refusal path.
         let mut stream = Bitstream::parse(DXC_ATOMIC64).expect("parse");
         stream
             .declare_function("dx.op.barrier", 1, 0)
@@ -3303,8 +3324,30 @@ mod tests_inst_num {
         let before = stream.clone().into_bytes();
         let before_count = stream.module_value_count();
         assert!(
+            stream.declare_function("dx.op.barrier", 1, 0).is_ok(),
+            "the second declaration now succeeds"
+        );
+        // Restore the one-declaration stream, then exercise the rollback on
+        // a stream whose module version is not the legacy layout.
+        let mut stream = Bitstream::parse(&before).expect("reparse");
+        assert_eq!(stream.module_value_count(), before_count);
+        let version_record = stream
+            .records()
+            .find(|record| record.code == MODULE_CODE_VERSION)
+            .map(|record| RecordTarget {
+                block_id: record.block_id,
+                code: record.code,
+                occurrence: record.occurrence,
+            })
+            .expect("module version record");
+        stream
+            .replace_operand(version_record, 0, 2)
+            .expect("change module version");
+        let before = stream.clone().into_bytes();
+        let before_count = stream.module_value_count();
+        assert!(
             stream.declare_function("dx.op.barrier", 1, 0).is_err(),
-            "the second declaration is refused"
+            "module_version 2 is refused"
         );
         assert_eq!(
             stream.clone().into_bytes(),
@@ -3345,20 +3388,60 @@ mod tests_inst_num {
     }
 
     #[test]
-    fn a_second_function_declaration_is_refused() {
-        // Measured limit: the appended FUNCTION raises every later operand by
-        // one, and the second declaration needs a VBR field one chunk wider
-        // than the fixture uses. The writer refuses rather than re-encoding.
-        // This is why `emit_lock_sequence` cannot declare all three intrinsics
-        // yet; it is pinned here so the limit cannot silently change.
+    fn three_function_declarations_grow_vbr_and_round_trip() {
+        // The second declaration raises a back-relative VBR6 operand from 31
+        // to 32, which needs a second chunk. Renumbering happens while the
+        // stream is re-emitted, so the field grows and every enclosing block
+        // length is re-flowed. The third declaration is the one the lock
+        // sequence needs for its compare-exchange intrinsic.
+        let baseline_report = inspect_bitcode_report(DXC_ATOMIC64).expect("baseline report");
+        assert_eq!(baseline_report.support, Atomic64Support::Present);
+        assert!(baseline_report.ops.contains(&AtomicOp::Add));
         let mut stream = Bitstream::parse(DXC_ATOMIC64).expect("parse");
         stream
             .declare_function("dx.op.barrier", 1, 0)
             .expect("first declaration succeeds");
-        let second = stream.declare_function("dx.op.barrier", 1, 0);
-        assert!(
-            matches!(second, Err(BitstreamError::NotRewritable(_))),
-            "the second declaration must be refused, got {second:?}"
-        );
+        stream
+            .declare_function("dx.op.barrier", 1, 0)
+            .expect("second declaration grows the VBR operand");
+        stream
+            .declare_function("dx.op.atomicCompareExchange.i32", 4, 0)
+            .expect("third declaration succeeds");
+        stream.assert_span_coverage().expect("coverage");
+        let bytes = stream.into_bytes();
+        let reparsed = Bitstream::parse(&bytes).expect("reparse");
+        reparsed.assert_span_coverage().expect("coverage");
+        assert_eq!(reparsed.into_bytes(), bytes);
+        let report = inspect_bitcode_report(&bytes).expect("reader report");
+        assert_eq!(report.support, Atomic64Support::Present);
+        assert!(report.ops.contains(&AtomicOp::Add));
+    }
+}
+
+#[cfg(test)]
+mod zz_accept {
+    use super::*;
+    #[test]
+    fn accept_three_declarations() {
+        let fx = include_bytes!("../tests/fixtures/dxc_atomic64_buffer.bc");
+        let mut s = Bitstream::parse(fx).unwrap();
+        let base = crate::dxil_bitcode::inspect_bitcode_report(fx).unwrap();
+        println!("BASE support={:?} ops={:?} n={}", base.support, base.ops, base.ops.len());
+        for (name, ty) in [("dx.op.barrier", 1u64), ("dx.op.barrier", 1), ("dx.op.atomicCompareExchange.i32", 4)] {
+            match s.declare_function(name, ty, 0) {
+                Ok(_) => println!("DECL OK {name}"),
+                Err(e) => println!("DECL ERR {name}: {e:?}"),
+            }
+        }
+        s.assert_span_coverage().expect("coverage");
+        let bytes = s.clone().into_bytes();
+        println!("LEN baseline={} after={}", fx.len(), bytes.len());
+        let re = Bitstream::parse(&bytes).expect("reparse");
+        assert_eq!(re.into_bytes(), bytes, "byte-identical");
+        match crate::dxil_bitcode::inspect_bitcode_report(&bytes) {
+            Ok(r) => println!("AFTER support={:?} ops={:?}", r.support, r.ops),
+            Err(e) => println!("AFTER err={e:?}"),
+        }
+        std::fs::write("/tmp/vbr-out.bc", &bytes).unwrap();
     }
 }
