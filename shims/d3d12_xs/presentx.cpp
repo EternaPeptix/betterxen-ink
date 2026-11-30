@@ -357,10 +357,12 @@ UINT STDMETHODCALLTYPE BxPresentSwapChain::GetCurrentBackBufferIndex() {
 
 HRESULT STDMETHODCALLTYPE BxPresentSwapChain::Present(UINT sync_interval, UINT flags) {
     BX_D3D_TRACE("IBxPresentSwapChain", "Present");
-    if (sync_interval > 4 || flags != 0 || !IsWindow(window_)) {
+    /* One `IsWindow` per Present: the reject path used to call it a second time. */
+    const bool window_alive = IsWindow(window_) != FALSE;
+    if (sync_interval > 4 || flags != 0 || !window_alive) {
         char detail[96];
         std::snprintf(detail, sizeof(detail), "sync=%u flags=0x%x window_alive=%d", sync_interval, flags,
-                      IsWindow(window_) ? 1 : 0);
+                      window_alive ? 1 : 0);
         bx_log_emit(BX_LOG_WARN, "d3d12_xs", "present_rejected", detail);
         return DXGI_ERROR_INVALID_CALL;
     }
