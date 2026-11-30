@@ -33,20 +33,29 @@
 //! still emits the `UnknownCode78/79/80` records** — it has not been
 //! converted to `insert_call` yet.
 //!
-//! Two things block converting `emit_lock_sequence` to real calls:
+//! One thing blocks converting `emit_lock_sequence` to real calls:
 //!
-//! - **The module declares no `dx.op.atomicCompareExchange.i32`.**
-//!   `declare_function` can add `dx.op.barrier`, but the CAS intrinsic
-//!   (`dx.op.atomicCompareExchange.i32`, opcode 79) has a **non-void**
-//!   return type (`i32`), so its call defines an SSA value and the
-//!   insertion has to renumber. That is **not** what blocks it: a
-//!   value-defining insertion into `dxc_atomic64_buffer.bc` succeeds for
-//!   every `first_value_id` tried (24, 50, 100, 500, 1000 — measured). What
-//!   blocks it is that `declare_function` can only name the callee it
-//!   declares, so the sequence would have to declare
-//!   `dx.op.atomicCompareExchange.i32`, compute its callee reference, and
-//!   carry the `i32` result — a design change this records-level emitter does
-//!   not yet make.
+//! - **The module has no 7-parameter `i32` FUNCTION type.** A real
+//!   `dx.op.atomicCompareExchange.i32` call takes seven `i32` arguments
+//!   (opcode, handle, three address components, compare, value), and
+//!   `dxil_bitcode::parse_call` requires the call's argument count to match
+//!   its `fnty` parameter count **exactly** — more makes the whole module
+//!   `Unknown`, fewer is `Invalid("missing argument")`. `dxc_atomic64_buffer.bc`
+//!   has exactly six FUNCTION types, with 0, 2, 7, 10, 3 and 4 parameters.
+//!   The only `i32`-returning one is `i32 (i32, i32)` — **2** parameters; the
+//!   7-parameter type returns `i64`, and the 10-parameter one returns `void`.
+//!   `declare_function` appends a `MODULE_CODE_FUNCTION`, not a TYPE record,
+//!   so it cannot add the `i32` 7-parameter signature the CAS needs. Declaring
+//!   the CAS against the 2-parameter type and calling it with 7 arguments is
+//!   refused by the reader.
+//!
+//! Everything else this used to be blocked on has landed and is measured:
+//! `declare_function` renumbers module values; `insert_call` emits a real
+//! `INST_CALL`; `inst_num_at` gives the `inst_num` a callee reference is
+//! computed from; and a **value-defining** insertion now grows a VBR operand,
+//! so a real 2-argument `INST_CALL` inserts with the atomic report unchanged
+//! and zero `UnknownCode` records. A non-void call must use `DefinesValues`:
+//! `DoesNotDefineValue` shifts every later reference and loses the atomics.
 //! - **No SSA.** The sequence is straight-line: no `br`, no `phi`, so there
 //!   is no retry loop, the CAS result is never tested, and the original call
 //!   still executes unconditionally inside the region. `cap` therefore has no
