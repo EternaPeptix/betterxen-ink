@@ -56,6 +56,28 @@ Branch **D1** is proposed for M3:
 
 Branch **D2** is deferred. It needs a documented, lawfully available description of console-compiled containers and their RDNA 2 code, and none exists (`CLAIM-XBOX-ISA-ABI`). A translator built against the synthetic `FSPX` layout would prove nothing about real inputs.
 
+### Upstream measurement, 2026-11-29 (recorded, not adopted)
+
+Upstream's roadmap now records the opposite conclusion from the target build: **M2 is closing with
+Branch D2 selected**, on the grounds that the build *"supplies console-compiled code only: shader
+containers whose `DXIL` part carries no bitcode, and serialized pipelines."* Upstream also landed an
+in-tree GFX10.3 ISA → HLSL translator (`gfx10-translate`, PR #714), which this fork has ported
+(127 LLVM instruction vectors and 3 golden VS/PS pairs pass; **VS/PS only, straight-line only**).
+
+This note records that measurement; it does **not** change the decision above, because:
+
+- the claim is upstream's, established on *their* authorized local workload, and has not been
+  independently reproduced here;
+- our own static scan found 52 DXIL SM 6.5 compute containers with LLVM bitcode, which is D1-shaped
+  evidence from a different corpus;
+- `gfx10-translate` has **not** been run under CrossOver/D3DMetal, so it is a foundation rather than
+  demonstrated end-to-end execution.
+
+What it does mean concretely: the "defer D2" argument that *no lawfully available description exists*
+is now weaker, because a working decoder for the RDNA 2 ISA and the `XBCH`/`FSSM` container layout is
+in-tree and tested against LLVM's own disassembler. A maintainer deciding between D1 and D2 should
+weigh this note alongside the decision above.
+
 Revisit this ADR in any of these cases:
 - an authorized public source for that format appears;
 - gate telemetry shows a required pipeline-creation path refusing an ACCC-only container at runtime — a static scan already established that the target workload's upscaler component embeds 29, so the open question is submission, not existence;
