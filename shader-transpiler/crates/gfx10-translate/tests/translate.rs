@@ -185,3 +185,211 @@ fn wave32_mask_bookkeeping_and_half_compressed_exports() {
         t.ps_hlsl
     );
 }
+
+// ---------------------------------------------------------------------------
+// Control flow (M3-D2). SOPP encoding: `(0x17F << 23) | (op << 16) | simm16`.
+// `simm16` is a **signed dword offset from the instruction after the branch**,
+// measured with `llvm-mc`: a branch at dword 2 targeting dword 0 encodes
+// `simm16 = -3` (`BF82FFFD`).
+// ---------------------------------------------------------------------------
+
+fn sopp(op: u32, simm16: i32) -> u32 {
+    (0x17F << 23) | (op << 16) | ((simm16 as u32) & 0xFFFF)
+}
+
+const S_BRANCH: u32 = 2;
+const S_CBRANCH_SCC0: u32 = 4;
+const S_CBRANCH_SCC1: u32 = 5;
+const S_CBRANCH_VCCZ: u32 = 6;
+const S_CBRANCH_VCCNZ: u32 = 7;
+const S_CBRANCH_EXECZ: u32 = 8;
+const S_CBRANCH_EXECNZ: u32 = 9;
+const S_CBRANCH_CDBGSYS: u32 = 23;
+const S_CBRANCH_CDBGUSER: u32 = 24;
+const S_CBRANCH_CDBGSYS_OR_USER: u32 = 25;
+const S_CBRANCH_CDBGSYS_AND_USER: u32 = 26;
+const S_ENDPGM: u32 = 0xBF810000;
+
+/// `s_mov_b32 s0, 1` — encodings from `llvm-mc -arch=amdgcn -mcpu=gfx1030`.
+const S_MOV_S0_1: u32 = 0xBE800381;
+/// `s_mov_b32 s1, 2`.
+const S_MOV_S1_2: u32 = 0xBE810382;
+/// `s_cmp_lt_i32 s0, s1`.
+const S_CMP_LT_S0_S1: u32 = 0xBF040100;
+/// `exp mrt0, v0, off, off, off done` (PS export).
+const EXP_MRT0_V0: [u32; 2] = [0xF8000801, 0x00000000];
+/// `v_mov_b32_e32 v0, s0`.
+const V_MOV_V0_S0: u32 = 0x7E000200;
+
+fn ps_with(words: &[u32]) -> Result<String, String> {
+    let insts = decode(words).map_err(|e| format!("decode: {e}"))?;
+    let mut t = Translator::new(Stage::Pixel);
+    t.run(&insts).map_err(|e| e.0)?;
+    gfx10_translate::translate::build_ps(&t, &[]).map_err(|e| e.0)
+}
+
+/// A backward `s_branch` loop: `s_branch -3` at dword 2 targets dword 0.
+/// **Before this change** it refused with `instruction 's_branch -3'`.
+#[test]
+fn a_backward_unconditional_branch_translates_to_a_state_machine() {
+    let words = [
+        S_MOV_S0_1,
+        S_MOV_S1_2,
+        sopp(S_BRANCH, -3),
+        V_MOV_V0_S0,
+        EXP_MRT0_V0[0],
+        EXP_MRT0_V0[1],
+        S_ENDPGM,
+    ];
+    let hlsl = ps_with(&words).expect("a backward s_branch now translates");
+    assert!(hlsl.contains("uint pc = 0u;"), "{hlsl}");
+    assert!(hlsl.contains("while (true) {"), "{hlsl}");
+    assert!(hlsl.contains("switch (pc) {"), "{hlsl}");
+    assert!(hlsl.contains("case 0u: {"), "{hlsl}");
+    assert!(hlsl.contains("pc = 0u;"), "{hlsl}");
+    assert!(hlsl.contains("continue;"), "{hlsl}");
+    assert!(hlsl.contains("break;"), "{hlsl}");
+    assert!(
+        !hlsl.contains("uint scc = 0;"),
+        "no condition is used: {hlsl}"
+    );
+}
+
+/// `s_cbranch_scc0` after `s_cmp_lt_i32`: the compare sets `scc`, the branch
+/// tests it. **Before** it refused with `instruction 's_cbranch_scc0 1'`.
+#[test]
+fn a_conditional_scc_branch_translates_the_compare_and_the_test() {
+    let words = [
+        S_MOV_S0_1,
+        S_MOV_S1_2,
+        S_CMP_LT_S0_S1,
+        // dword 3: branch to dword 5 (skip one instruction).
+        sopp(S_CBRANCH_SCC0, 1),
+        V_MOV_V0_S0,
+        EXP_MRT0_V0[0],
+        EXP_MRT0_V0[1],
+        S_ENDPGM,
+    ];
+    let hlsl = ps_with(&words).expect("an scc branch now translates");
+    assert!(hlsl.contains("uint scc = 0;"), "{hlsl}");
+    assert!(
+        hlsl.contains("scc = (int)s0 < (int)s1 ? 1u : 0u;"),
+        "{hlsl}"
+    );
+    assert!(hlsl.contains("if (scc == 0u) {"), "{hlsl}");
+    assert!(hlsl.contains("switch (pc) {"), "{hlsl}");
+    // The export is read **after** the `while`, so it must be declared before
+    // the loop (a `case` scope does not outlive the `switch`), and the
+    // end-of-program case must leave the `while`, not just the `switch`.
+    assert!(
+        hlsl.contains("float4 exp0_mrt0 = float4(0, 0, 0, 0);"),
+        "the export must be hoisted ahead of the state machine: {hlsl}"
+    );
+    assert!(
+        hlsl.contains("if (pc == 0xFFFFFFFFu) { break; }"),
+        "the loop must exit on s_endpgm: {hlsl}"
+    );
+}
+
+/// `s_cbranch_scc1` is the opposite test.
+#[test]
+fn an_scc1_branch_tests_scc_nonzero() {
+    let words = [
+        S_MOV_S0_1,
+        S_MOV_S1_2,
+        S_CMP_LT_S0_S1,
+        sopp(S_CBRANCH_SCC1, 1),
+        V_MOV_V0_S0,
+        EXP_MRT0_V0[0],
+        EXP_MRT0_V0[1],
+        S_ENDPGM,
+    ];
+    let hlsl = ps_with(&words).expect("an scc1 branch now translates");
+    assert!(hlsl.contains("if (scc != 0u) {"), "{hlsl}");
+}
+
+/// Per-lane masks (`vcc`, `exec`) are **not** lowered: a translated `if` would
+/// take both paths for every lane. Each must refuse **by name**.
+#[test]
+fn per_lane_and_debug_branch_conditions_refuse_by_name() {
+    // The reason phrase must name *why*, not just echo the instruction: the
+    // pre-control-flow translator refused every branch with the generic
+    // `instruction '...'`, which would satisfy a name-only check.
+    let cases: &[(u32, &str, &str)] = &[
+        (S_CBRANCH_VCCZ, "s_cbranch_vccz", "per-lane mask"),
+        (S_CBRANCH_VCCNZ, "s_cbranch_vccnz", "per-lane mask"),
+        (S_CBRANCH_EXECZ, "s_cbranch_execz", "per-lane mask"),
+        (S_CBRANCH_EXECNZ, "s_cbranch_execnz", "per-lane mask"),
+        (
+            S_CBRANCH_CDBGSYS,
+            "s_cbranch_cdbgsys",
+            "debug-system condition",
+        ),
+        (
+            S_CBRANCH_CDBGUSER,
+            "s_cbranch_cdbguser",
+            "debug-system condition",
+        ),
+        (
+            S_CBRANCH_CDBGSYS_OR_USER,
+            "s_cbranch_cdbgsys_or_user",
+            "debug-system condition",
+        ),
+        (
+            S_CBRANCH_CDBGSYS_AND_USER,
+            "s_cbranch_cdbgsys_and_user",
+            "debug-system condition",
+        ),
+    ];
+    for &(op, name, reason) in cases {
+        let words = [
+            S_MOV_S0_1,
+            sopp(op, 1),
+            V_MOV_V0_S0,
+            EXP_MRT0_V0[0],
+            EXP_MRT0_V0[1],
+            S_ENDPGM,
+        ];
+        let err = ps_with(&words).expect_err(&format!("{name} must refuse"));
+        assert!(
+            err.contains(name) && err.contains(reason),
+            "{name}: the refusal must name the instruction and the reason \
+             ('{reason}'), got: {err}"
+        );
+    }
+}
+
+/// A branch target that is not an instruction start is refused, not guessed.
+#[test]
+fn a_branch_to_a_non_instruction_start_is_refused() {
+    let words = [
+        S_MOV_S0_1,
+        // dword 1: next = 2, simm16 = 100 -> dword 102, past the end.
+        sopp(S_BRANCH, 100),
+        V_MOV_V0_S0,
+        EXP_MRT0_V0[0],
+        EXP_MRT0_V0[1],
+        S_ENDPGM,
+    ];
+    let err = ps_with(&words).expect_err("an out-of-range target must refuse");
+    assert!(
+        err.contains("branch target") && err.contains("not an instruction start"),
+        "{err}"
+    );
+}
+
+/// **Byte-identical** proof: a branch-free shader takes the linear path, so
+/// its HLSL is exactly what the pre-control-flow translator produced. The
+/// `alu` golden pair is branch-free and is compared verbatim.
+#[test]
+fn a_branch_free_shader_produces_byte_identical_hlsl() {
+    let vs = decode(&words(include_str!("goldens/alu.vs.hex"))).expect("decode VS");
+    let ps = decode(&words(include_str!("goldens/alu.ps.hex"))).expect("decode PS");
+    let t = translate_pair(&vs, &ps).expect("translate the branch-free alu pair");
+    assert_eq!(t.vs_hlsl, include_str!("goldens/alu.vs.hlsl"));
+    assert_eq!(t.ps_hlsl, include_str!("goldens/alu.ps.hlsl"));
+    assert_eq!(t.layout, include_str!("goldens/alu.il"));
+    // No state-machine scaffolding may leak into a branch-free shader.
+    assert!(!t.ps_hlsl.contains("switch (pc)"), "{}", t.ps_hlsl);
+    assert!(!t.vs_hlsl.contains("switch (pc)"), "{}", t.vs_hlsl);
+}
