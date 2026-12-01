@@ -104,6 +104,11 @@ void console_cache_store(const std::string& path, const void* data, size_t size)
 uint64_t console_shaders_compiled();
 uint64_t console_shaders_from_cache();
 
+/* Pipeline-level cache hits: a pair answered by one `.pair.dxil` read. Counted
+ * separately so the linked cache's effect is measurable, and reported by the
+ * `console_pair_cache_hit` log record. */
+uint64_t console_shaders_linked_hits();
+
 /*
  * Prepare one graphics pipeline for the host: when `BX_CONSOLE_SHADERS=1` and both stages are
  * console shaders, translate and compile the pair and point `desc->VS`/`desc->PS` at the DXIL,

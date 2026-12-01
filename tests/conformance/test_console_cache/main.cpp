@@ -99,6 +99,9 @@ int main() {
           "the linked vertex blob must round-trip byte-exact");
     CHECK(ps_out.size() == sizeof(ps_blob) && std::memcmp(ps_out.data(), ps_blob, sizeof(ps_blob)) == 0,
           "the linked pixel blob must round-trip byte-exact");
+    /* The counter is separate from the per-stage one, so a linked hit is measurable. */
+    CHECK(console_shaders_linked_hits() >= 1, "a linked hit must be counted");
+    CHECK(console_shaders_from_cache() >= 2, "a linked hit counts as two stage hits");
 
     /* A truncated entry is a miss, not a partial DXIL: a corrupt file must not be served. */
     {

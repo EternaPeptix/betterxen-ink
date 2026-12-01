@@ -98,6 +98,9 @@ const Tools& tools() {
 
 std::atomic<uint64_t> g_compiled{0};
 std::atomic<uint64_t> g_from_cache{0};
+/* Pipeline-level hits only, so the linked cache's own effect is visible instead of
+ * being folded into the per-stage count. */
+std::atomic<uint64_t> g_linked_hits{0};
 std::atomic<uint64_t> g_translated{0};
 
 uint32_t read_u32(const uint8_t* at) {
@@ -300,6 +303,8 @@ uint64_t console_shaders_translated() { return g_translated.load(); }
 
 uint64_t console_shaders_from_cache() { return g_from_cache.load(); }
 
+uint64_t console_shaders_linked_hits() { return g_linked_hits.load(); }
+
 namespace {
 
 /* HLSL to DXIL (entry `main`), from the disk cache when this source was compiled before. */
@@ -399,8 +404,11 @@ bool console_translate_and_compile(const D3D12_SHADER_BYTECODE& vs,
         translation.vs_hlsl, translation.vs_hlsl_len, translation.ps_hlsl,
         translation.ps_hlsl_len, translation.layout, translation.layout_len);
     if (console_linked_cache_read(linked, vs_dxil, ps_dxil)) {
+        /* Two stages came from disk, so the counter keeps its per-stage meaning and a
+         * linked hit cannot look like a free pipeline in `bx-cli trace`'s summary. */
         ++g_from_cache;
         ++g_from_cache;
+        ++g_linked_hits;
         t.release(&translation);
         console_log_once("console_pair_cache_hit", BX_LOG_INFO,
                          "the linked pair cache answered before compilation");
