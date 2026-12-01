@@ -227,12 +227,14 @@ fn root_high_built_with_s_bitset1_is_recognised() {
 }
 
 #[test]
-fn a_table_parameter_resolves_to_space_100_wherever_the_layout_puts_it() {
+fn a_table_parameter_resolves_to_its_own_space_in_the_layout() {
     // Two constants occupy values 0 and 1, so the table's single pointer value is value 2 (s10;
     // value 3 would be s11, the next parameter's, and the layout has none):
     //   s_load_dwordx4 s[16:19], s[10:11], 0x20     entry 1 of the table
     //   s_buffer_load_dwordx4 s[16:19], s[16:19], 0
     //   v0 = s16 ; exp mrt0 ; s_endpgm
+    // The table is root parameter 1, so its entry 1 is register b1 of space 101 and is named
+    // `cb1_1`; the layout line carries the parameter before the entry.
     let ps = "f4080405 fa000020 f4280408 fa000000 7e000210 f8001801 00000000 bf810000";
     let layout = RootLayout {
         parameters: vec![p(RootKind::Constants, 2, 5, 6), p(RootKind::Table, 0, 0, 0)],
@@ -241,14 +243,49 @@ fn a_table_parameter_resolves_to_space_100_wherever_the_layout_puts_it() {
     let vs = decode(&words("7e0002f2 f80018cf 00000000 bf810000")).unwrap();
     let ps = decode(&words(ps)).unwrap();
     let t = translate_pair_rooted(&vs, &ps, Some(&layout)).unwrap_or_else(|e| panic!("{e}"));
-    // A table is not a root descriptor: its entry is a space-100 constant buffer, and no
+    // A table is not a root descriptor: its entry is a space-101 constant buffer, and no
     // `USE ROOT` line is emitted for the table parameter itself.
     assert_has(
         &t.ps_hlsl,
-        "cbuffer CB1 : register(b1, space100) { uint4 cb1[4096]; };",
+        "cbuffer CB1_1 : register(b1, space101) { uint4 cb1_1[4096]; };",
     );
-    assert_has(&t.ps_hlsl, "s16 = cb1_word(0);");
-    assert_eq!(t.layout, "USE CB 1\n");
+    assert_has(&t.ps_hlsl, "s16 = cb1_1_word(0);");
+    assert_eq!(t.layout, "USE CB 1 1\n");
+}
+
+#[test]
+fn two_tables_with_colliding_entry_numbers_keep_their_own_space_and_name() {
+    // Two table parameters (values 0 and 1, pointers s8 and s9). Entry 3 of each is byte 0x60:
+    //   s_mov_b32 s10, s9 ; s_mov_b32 s11, 0     table 1's pointer in an aligned pair
+    //   s_load_dwordx4 s[0:3], s[8:9], 0x60      entry 3 of table 0
+    //   s_load_dwordx4 s[4:7], s[10:11], 0x60    entry 3 of table 1
+    //   s_buffer_load_dword s16, s[0:3], 0x8     word 2 of table 0's entry
+    //   s_buffer_load_dword s17, s[4:7], 0x8     word 2 of table 1's entry
+    //   v0 = s16 ; v1 = s17 ; exp mrt0 ; s_endpgm
+    // The entry number collides, but the space (`100 + parameter`) and the name do not: table 0
+    // keeps the prototype's `cb3`/`USE CB 3`, table 1 is `cb1_3` in space 101 with
+    // `USE CB 1 3`.
+    let ps = "be8a0309 be8b0380 f4080004 fa000060 f4080105 fa000060 f4200400 fa000008 \
+              f4200442 fa000008 7e000210 7e020211 f8001803 00000100 bf810000";
+    let layout = RootLayout {
+        parameters: vec![p(RootKind::Table, 0, 0, 0), p(RootKind::Table, 0, 0, 0)],
+        memory_based: false,
+    };
+    let vs = decode(&words("7e0002f2 f80018cf 00000000 bf810000")).unwrap();
+    let ps = decode(&words(ps)).unwrap();
+    let t = translate_pair_rooted(&vs, &ps, Some(&layout)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert_has(
+        h,
+        "cbuffer CB3 : register(b3, space100) { uint4 cb3[4096]; };",
+    );
+    assert_has(
+        h,
+        "cbuffer CB1_3 : register(b3, space101) { uint4 cb1_3[4096]; };",
+    );
+    assert_has(h, "s16 = cb3_word(2);");
+    assert_has(h, "s17 = cb1_3_word(2);");
+    assert_eq!(t.layout, "USE CB 3\nUSE CB 1 3\n");
 }
 
 #[test]
@@ -319,6 +356,34 @@ fn a_root_value_copied_beyond_the_layout_is_refused() {
         reason.contains("s12") && reason.contains("would hold root value 4"),
         "the refusal names the register and the value: {reason}"
     );
+}
+
+#[test]
+fn a_root_parameter_inside_a_table_space_is_refused() {
+    // Table 1's entries live in space 101, so a root CBV the title declares at b0, space101 would
+    // bind the same register as entry 0 of that table; DXC would reject the shader, so the layout
+    // is refused instead of producing one.
+    let layout = RootLayout {
+        parameters: vec![
+            p(RootKind::Table, 0, 0, 0),
+            p(RootKind::Table, 0, 0, 0),
+            p(RootKind::Cbv, 0, 0, 101),
+        ],
+        ..RootLayout::default()
+    };
+    let reason = layout
+        .collision_refusal()
+        .expect("a root parameter inside a table's space must be refused");
+    assert!(
+        reason.contains("root parameter 2") && reason.contains("space 101"),
+        "the refusal names the parameter and the space: {reason}"
+    );
+    // A layout with no such overlap is accepted.
+    let fine = RootLayout {
+        parameters: vec![p(RootKind::Table, 0, 0, 0), p(RootKind::Cbv, 0, 0, 5)],
+        ..RootLayout::default()
+    };
+    assert!(fine.collision_refusal().is_none());
 }
 
 #[test]

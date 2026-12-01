@@ -9,6 +9,11 @@ given), and <vs>_<ps>.il, the input layout the shim creates the host pipeline wi
 Reference implementation for shader-transpiler/crates/gfx10-translate, which replaces it: the
 crate's golden tests compare against this script's output (see that crate's README).
 
+Known divergence: the Rust translator now numbers descriptor tables of root parameters other than 0
+by the parameter (register space 100 + parameter, `USE CB <parameter> <entry>` layout lines); this
+script still puts every table in space 100 with one-number lines. The golden pairs only read s8, so
+their output is unaffected.
+
 Model (inferences from the console compiler's listings and the target build's code, AGENTS.md
 section 6):
   * Code starts after a header of 12-byte `v_nop` + literal records (VOP3 word top half 0xD580).
