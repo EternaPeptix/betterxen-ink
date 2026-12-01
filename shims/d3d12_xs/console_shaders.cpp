@@ -98,6 +98,9 @@ const Tools& tools() {
 
 std::atomic<uint64_t> g_compiled{0};
 std::atomic<uint64_t> g_from_cache{0};
+/* Pipeline-level hits only, so the linked cache's own effect is visible instead of
+ * being folded into the per-stage count. */
+std::atomic<uint64_t> g_linked_hits{0};
 std::atomic<uint64_t> g_translated{0};
 
 uint32_t read_u32(const uint8_t* at) {
@@ -206,11 +209,108 @@ void console_cache_store(const std::string& path, const void* data, size_t size)
     }
 }
 
+/* Pipeline-level cache, described in the header. The layout and both HLSL sources are
+ * folded into one key so a pair that changed in either stage (or whose root layout
+ * changed) gets a new entry rather than a stale one. */
+std::string console_linked_cache_path(const void* vs_hlsl, size_t vs_size,
+                                      const void* ps_hlsl, size_t ps_size,
+                                      const void* layout, size_t layout_size) {
+    const std::string& folder = console_cache_folder();
+    if (folder.empty() || (!vs_hlsl && vs_size) || (!ps_hlsl && ps_size)) return std::string();
+    uint64_t hash = 0xcbf29ce484222325ull;
+    const auto fold = [&hash](const void* data, size_t size, uint64_t tag) {
+        hash = (hash ^ tag) * 0x100000001b3ull;
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+    };
+    fold(vs_hlsl, vs_size, 0x7673ull);  /* "vs" */
+    fold(ps_hlsl, ps_size, 0x7073ull);  /* "ps" */
+    fold(layout, layout_size, 0x6c74ull); /* "lt" */
+    char name[48];
+    std::snprintf(name, sizeof(name), "\\%016llx.pair.dxil",
+                  static_cast<unsigned long long>(hash));
+    return folder + name;
+}
+
+bool console_linked_cache_read(const std::string& path, std::vector<uint8_t>& vs_out,
+                               std::vector<uint8_t>& ps_out) {
+    vs_out.clear();
+    ps_out.clear();
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    unsigned char header[24]{};
+    DWORD got = 0;
+    bool ok = ReadFile(file, header, sizeof(header), &got, nullptr) && got == sizeof(header) &&
+              std::memcmp(header, "BXL1", 4) == 0;
+    uint64_t vs_bytes = 0, ps_bytes = 0;
+    if (ok) {
+        std::memcpy(&vs_bytes, header + 8, 8);
+        std::memcpy(&ps_bytes, header + 16, 8);
+        /* Bounded like the per-stage cache: a corrupt header cannot make the fixture
+         * read gigabytes. */
+        ok = vs_bytes && ps_bytes && vs_bytes + ps_bytes < (64ull << 20);
+    }
+    if (ok) {
+        vs_out.resize(static_cast<size_t>(vs_bytes));
+        ok = ReadFile(file, vs_out.data(), static_cast<DWORD>(vs_bytes), &got, nullptr) &&
+             got == vs_bytes;
+    }
+    if (ok) {
+        ps_out.resize(static_cast<size_t>(ps_bytes));
+        ok = ReadFile(file, ps_out.data(), static_cast<DWORD>(ps_bytes), &got, nullptr) &&
+             got == ps_bytes;
+    }
+    CloseHandle(file);
+    if (!ok) {
+        vs_out.clear();
+        ps_out.clear();
+        return false;
+    }
+    /* Both stages came from disk: the per-stage counter keeps its meaning (so a linked
+     * hit cannot look like a free pipeline in `bx-cli trace`), and the linked counter
+     * makes this cache's own effect measurable. */
+    ++g_from_cache;
+    ++g_from_cache;
+    ++g_linked_hits;
+    return true;
+}
+
+void console_linked_cache_store(const std::string& path, const void* vs, size_t vs_size,
+                                const void* ps, size_t ps_size) {
+    if (path.empty() || !vs || !ps || !vs_size || !ps_size) return;
+    char temporary[MAX_PATH + 32];
+    std::snprintf(temporary, sizeof(temporary), "%s.%lu.tmp", path.c_str(),
+                  static_cast<unsigned long>(GetCurrentThreadId()));
+    HANDLE file = CreateFileA(temporary, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    unsigned char header[24]{};
+    std::memcpy(header, "BXL1", 4);
+    const uint64_t vs_bytes = vs_size, ps_bytes = ps_size;
+    std::memcpy(header + 8, &vs_bytes, 8);
+    std::memcpy(header + 16, &ps_bytes, 8);
+    DWORD wrote = 0;
+    const bool ok =
+        WriteFile(file, header, sizeof(header), &wrote, nullptr) && wrote == sizeof(header) &&
+        WriteFile(file, vs, static_cast<DWORD>(vs_size), &wrote, nullptr) &&
+        wrote == vs_size &&
+        WriteFile(file, ps, static_cast<DWORD>(ps_size), &wrote, nullptr) && wrote == ps_size;
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileA(temporary);
+        return;
+    }
+    MoveFileExA(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 uint64_t console_shaders_compiled() { return g_compiled.load(); }
 
 uint64_t console_shaders_translated() { return g_translated.load(); }
 
 uint64_t console_shaders_from_cache() { return g_from_cache.load(); }
+
+uint64_t console_shaders_linked_hits() { return g_linked_hits.load(); }
 
 namespace {
 
@@ -305,11 +405,28 @@ bool console_translate_and_compile(const D3D12_SHADER_BYTECODE& vs,
         return false;
     }
     ++g_translated;
+    /* The linked cache first: a pair seen before loads both stages in one read, before
+     * any per-stage lookup or compile. */
+    const std::string linked = console_linked_cache_path(
+        translation.vs_hlsl, translation.vs_hlsl_len, translation.ps_hlsl,
+        translation.ps_hlsl_len, translation.layout, translation.layout_len);
+    if (console_linked_cache_read(linked, vs_dxil, ps_dxil)) {
+        t.release(&translation);
+        console_log_once("console_pair_cache_hit", BX_LOG_INFO,
+                         "the linked pair cache answered before compilation");
+        return true;
+    }
     const bool vs_ok = compile(reinterpret_cast<const char*>(translation.vs_hlsl),
                                 translation.vs_hlsl_len, false, vs_dxil, reason);
     const bool ps_ok =
         vs_ok && compile(reinterpret_cast<const char*>(translation.ps_hlsl),
                           translation.ps_hlsl_len, true, ps_dxil, reason);
+    if (vs_ok && ps_ok) {
+        /* Per-stage entries were written by compile(); the linked entry records the
+         * pair as one unit for the next pipeline that submits it. */
+        console_linked_cache_store(linked, vs_dxil.data(), vs_dxil.size(), ps_dxil.data(),
+                                   ps_dxil.size());
+    }
     t.release(&translation);
     return vs_ok && ps_ok;
 }

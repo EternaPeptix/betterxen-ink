@@ -65,9 +65,69 @@ int main() {
     const std::string vs_path = console_cache_path(source, size, /*pixel=*/false);
     CHECK(vs_path != path, "the vertex-stage suffix must differ");
 
+    /* ---- Pipeline-level (linked) cache: one entry for a translated VS/PS pair ---- */
+    const char* vs_hlsl = "float4 main(uint id : SV_VertexID) : SV_Position { return 0; }";
+    const char* ps_hlsl = "float4 main() : SV_Target0 { return float4(1,0,0,1); }";
+    const char* layout = "USE CB 0\nUSE TEX 1\n";
+    const size_t vs_len = std::strlen(vs_hlsl), ps_len = std::strlen(ps_hlsl);
+    const size_t layout_len = std::strlen(layout);
+
+    const std::string linked = console_linked_cache_path(vs_hlsl, vs_len, ps_hlsl, ps_len,
+                                                         layout, layout_len);
+    CHECK(!linked.empty(), "the linked cache path must be non-empty");
+    CHECK(linked.find(".pair.dxil") != std::string::npos, "the linked entry must use the pair suffix");
+    CHECK(linked != path && linked != vs_path, "the linked entry must not collide with a stage entry");
+
+    /* A pair that changed in either stage, or whose layout changed, is a different entry:
+     * a stale pair must never be served. */
+    const std::string ps_changed = console_linked_cache_path(
+        vs_hlsl, vs_len, "float4 main() : SV_Target0 { return float4(0,1,0,1); }", 49, layout,
+        layout_len);
+    const std::string layout_changed =
+        console_linked_cache_path(vs_hlsl, vs_len, ps_hlsl, ps_len, "USE CB 0\n", 9);
+    CHECK(ps_changed != linked, "a changed pixel stage must get a different linked entry");
+    CHECK(layout_changed != linked, "a changed layout must get a different linked entry");
+
+    /* Write-through, then hit: both stages come back byte-exact. */
+    std::vector<uint8_t> vs_out, ps_out;
+    CHECK(!console_linked_cache_read(linked, vs_out, ps_out), "the first linked read must miss");
+    static const uint8_t vs_blob[] = {0x44, 0x58, 0x42, 0x43, 1, 2, 3};
+    static const uint8_t ps_blob[] = {0x44, 0x58, 0x42, 0x43, 9, 8, 7, 6, 5};
+    console_linked_cache_store(linked, vs_blob, sizeof(vs_blob), ps_blob, sizeof(ps_blob));
+    CHECK(console_linked_cache_read(linked, vs_out, ps_out), "the second linked read must hit");
+    CHECK(vs_out.size() == sizeof(vs_blob) && std::memcmp(vs_out.data(), vs_blob, sizeof(vs_blob)) == 0,
+          "the linked vertex blob must round-trip byte-exact");
+    CHECK(ps_out.size() == sizeof(ps_blob) && std::memcmp(ps_out.data(), ps_blob, sizeof(ps_blob)) == 0,
+          "the linked pixel blob must round-trip byte-exact");
+    /* The counter is separate from the per-stage one, so a linked hit is measurable. */
+    CHECK(console_shaders_linked_hits() >= 1, "a linked hit must be counted");
+    CHECK(console_shaders_from_cache() >= 2, "a linked hit counts as two stage hits");
+
+    /* A truncated entry is a miss, not a partial DXIL: a corrupt file must not be served. */
+    {
+        const std::string truncated = console_linked_cache_path(
+            vs_hlsl, vs_len, "float4 main() : SV_Target0 { return float4(0,0,1,1); }", 49, layout,
+            layout_len);
+        HANDLE file = CreateFileA(truncated.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(file != INVALID_HANDLE_VALUE, "the truncated-entry probe must create its file");
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD wrote = 0;
+            static const unsigned char partial[] = {'B', 'X', 'L', '1', 0, 0, 0, 0};
+            WriteFile(file, partial, sizeof(partial), &wrote, nullptr);
+            CloseHandle(file);
+        }
+        std::vector<uint8_t> tv, tp;
+        CHECK(!console_linked_cache_read(truncated, tv, tp),
+              "a truncated linked entry must be a miss");
+        CHECK(tv.empty() && tp.empty(), "a truncated linked entry must leave both outputs empty");
+        DeleteFileA(truncated.c_str());
+    }
+
     /* Leave no trace: the per-run directory is created relative to the CWD, so
      * an unremoved one accumulates in the repository root on every run. */
     DeleteFileA(path.c_str());
+    DeleteFileA(linked.c_str());
     RemoveDirectoryA(cache_dir);
 
     std::printf("console_cache: %d failure(s)\n", failures);
