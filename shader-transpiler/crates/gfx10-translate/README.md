@@ -29,8 +29,15 @@ be re-derived rather than emulated.
 `docs/research/victory-halfwave-adaptation-audit.md`). It walks the decoded `Inst` stream, finds
 those sections, simulates each one symbolically over 64 lanes (a constant, a fold of the per-lane
 input under one associative operation, or `Unknown`) and reports `Reduction(AddU) over 64 lanes`
-and the like, or refuses — naming the first instruction it could not model. It **emits nothing**
-and is not called by `translate_pair`, so no shader translates differently.
+and the like, or refuses — naming the first instruction it could not model.
+
+`src/wave_emit.rs` is the emission half: one `groupshared` array plus a helper per section, which
+takes the thread group index, the input register and an `out` result register. The compute lane
+uses both: `translate_compute_blobs` replaces each **recognised** section with a call to its helper
+and skips the section's own instructions, so the entry point gains `SV_GroupIndex`; a section the
+simulation does not recognise is left to the ordinary rules, which refuse its DPP instructions by
+name. `translate_pair` (VS/PS) does not run either pass, the shader gate is unchanged, and the
+emitted HLSL is not compiled on this host — so no pipeline passes that did not before.
 
 ## Compute
 
