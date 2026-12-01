@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -188,9 +189,93 @@ void sample_stick(int left, int right, int down, int up, float& x, float& y) {
     }
 }
 
+/* Diagnostic (off unless BX_INPUT_SCRIPT is set): scripted gamepad presses, so an unattended run
+   can get past screens that wait for input without window focus. The script is a comma-separated
+   list of BUTTON@SECONDS, for example "A@40,DOWN@50.5,A@52"; each press holds the button for
+   300 ms, timed from the first reading of the keyboard gamepad. Buttons: MENU VIEW A B X Y UP DOWN
+   LEFT RIGHT. Each press is logged once (input_script); an entry it cannot read is logged and
+   skipped. */
+struct ScriptedPress {
+    uint32_t button;
+    uint64_t at_ms;
+};
+constexpr size_t kMaxScriptedPresses = 128;
+constexpr uint64_t kScriptedHoldMs = 300;
+
+struct InputScript {
+    ScriptedPress presses[kMaxScriptedPresses];
+    std::atomic<bool> logged[kMaxScriptedPresses];
+    size_t count = 0;
+    uint64_t start_ms = 0;
+};
+
+uint32_t script_button(const char* name, size_t length) {
+    constexpr struct { const char* name; uint32_t bit; } names[] = {
+        {"MENU", 0x1}, {"VIEW", 0x2}, {"A", 0x4}, {"B", 0x8}, {"X", 0x10},
+        {"Y", 0x20}, {"UP", 0x40}, {"DOWN", 0x80}, {"LEFT", 0x100}, {"RIGHT", 0x200},
+    };
+    for (const auto& n : names) {
+        if (std::strlen(n.name) == length && std::strncmp(n.name, name, length) == 0) return n.bit;
+    }
+    return 0;
+}
+
+InputScript* load_script() {
+    char spec[2048] = {};
+    const DWORD n = GetEnvironmentVariableA("BX_INPUT_SCRIPT", spec, sizeof(spec));
+    if (n == 0 || n >= sizeof(spec)) return nullptr;
+    auto* script = new (std::nothrow) InputScript();
+    if (!script) return nullptr;
+    for (const char* item = spec; *item && script->count < kMaxScriptedPresses;) {
+        const char* end = std::strchr(item, ',');
+        const size_t length = end ? static_cast<size_t>(end - item) : std::strlen(item);
+        const char* at = static_cast<const char*>(std::memchr(item, '@', length));
+        char seconds[32] = {};
+        uint32_t button = 0;
+        if (at && static_cast<size_t>(item + length - at - 1) < sizeof(seconds)) {
+            std::memcpy(seconds, at + 1, static_cast<size_t>(item + length - at - 1));
+            button = script_button(item, static_cast<size_t>(at - item));
+        }
+        char* parsed_end = nullptr;
+        const double when = std::strtod(seconds, &parsed_end);
+        if (button && parsed_end != seconds && *parsed_end == 0 && when >= 0) {
+            script->presses[script->count++] = {button, static_cast<uint64_t>(when * 1000.0)};
+        } else {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "unreadable entry '%.*s' skipped", static_cast<int>(length < 40 ? length : 40), item);
+            bx_log_emit(BX_LOG_WARN, "gameinput", "input_script", detail);
+        }
+        item = end ? end + 1 : item + length;
+    }
+    script->start_ms = GetTickCount64();
+    return script;
+}
+
+uint32_t scripted_buttons() {
+    static InputScript* const script = load_script();
+    if (!script) return 0;
+    const uint64_t now = GetTickCount64() - script->start_ms;
+    uint32_t buttons = 0;
+    for (size_t i = 0; i < script->count; ++i) {
+        const ScriptedPress& press = script->presses[i];
+        if (now < press.at_ms || now >= press.at_ms + kScriptedHoldMs) continue;
+        buttons |= press.button;
+        if (!script->logged[i].exchange(true)) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "scripted press 0x%x at %.1f s", press.button, now / 1000.0);
+            bx_log_emit(BX_LOG_INFO, "gameinput", "input_script", detail);
+        }
+    }
+    return buttons;
+}
+
 GamepadState sample_keyboard() {
     GamepadState state{};
-    if (!owns_foreground()) return state;
+    const uint32_t scripted = scripted_buttons();
+    if (!owns_foreground()) {
+        state.buttons = scripted;
+        return state;
+    }
 
     constexpr struct KeyBinding { int key; uint32_t button; } buttons[] = {
         {'P', 0x1}, {VK_TAB, 0x2}, {VK_RETURN, 0x4}, {VK_SPACE, 0x4},
@@ -205,7 +290,9 @@ GamepadState sample_keyboard() {
     state.right_trigger = pressed('C') ? 1.0f : 0.0f;
     sample_stick('A', 'D', 'S', 'W', state.left_x, state.left_y);
     sample_stick('J', 'L', 'K', 'I', state.right_x, state.right_y);
-    return owns_foreground() ? state : GamepadState{};
+    if (!owns_foreground()) state = GamepadState{};
+    state.buttons |= scripted;
+    return state;
 }
 
 struct Sample {

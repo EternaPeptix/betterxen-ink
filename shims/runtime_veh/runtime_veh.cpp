@@ -1228,6 +1228,56 @@ void disarm_diagnostics() {
     }
 }
 
+/* Diagnostic (off unless BX_CONTINUE_ASSERTS=1): a title's continuable assert is an int3 in its
+   own executable followed by code that carries on when no debugger is attached to take it. With
+   the switch, such an int3 in the main executable is stepped over instead of reaching the title's
+   crash reporter. Each address is logged once (assert_continued), so the run report still lists
+   every assert that fired. An int3 anywhere else (BetterXen, system or other modules) is left as
+   it was. */
+static bool continue_assert(PEXCEPTION_POINTERS ep) {
+    // Reading the switch and querying memory must not change the faulting thread's last-error
+    // value, which the title may read after it continues (test_veh_breakpoint checks it).
+    struct KeepLastError {
+        DWORD saved = GetLastError();
+        ~KeepLastError() { SetLastError(saved); }
+    } keep_last_error;
+    static const bool enabled = [] {
+        char v[4] = {};
+        const DWORD n = GetEnvironmentVariableA("BX_CONTINUE_ASSERTS", v, sizeof(v));
+        return n == 1 && v[0] == '1';
+    }();
+    if (!enabled) return false;
+    const auto at = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+    const auto exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(reinterpret_cast<void*>(at), &region, sizeof(region)) ||
+        reinterpret_cast<uintptr_t>(region.AllocationBase) != exe || *reinterpret_cast<const uint8_t*>(at) != 0xCC) {
+        return false;
+    }
+    static std::atomic<uintptr_t> seen[256];
+    bool first = true;
+    for (auto& slot : seen) {
+        uintptr_t value = slot.load();
+        if (value == at) {
+            first = false;
+            break;
+        }
+        if (value == 0 && slot.compare_exchange_strong(value, at)) break;
+        if (value == at) {
+            first = false;
+            break;
+        }
+    }
+    if (first) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "title assert at rva 0x%llx stepped over",
+                      static_cast<unsigned long long>(at - exe));
+        bx_log_emit(BX_LOG_WARN, "runtime_veh", "assert_continued", detail);
+    }
+    ep->ContextRecord->Rip = at + 1;
+    return true;
+}
+
 LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -1238,6 +1288,7 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code == EXCEPTION_BREAKPOINT || code == kStatusAssertionFailure) {
         log_breakpoint(*ep->ExceptionRecord);
+        if (code == EXCEPTION_BREAKPOINT && continue_assert(ep)) return EXCEPTION_CONTINUE_EXECUTION;
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION) {
