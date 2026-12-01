@@ -492,8 +492,16 @@ int main() {
                       "Submit from another thread must release the waiting enqueue");
                 check(job.enqueued == 5, "all five requests must run after Submit (enqueued=%ld)",
                       static_cast<long>(job.enqueued));
-                bool copied = true;
-                for (auto& dst : full_dst) copied = copied && std::memcmp(dst, payload + 32, sizeof(dst)) == 0;
+                // AutoSubmitDisabled: the 4th/5th requests are enqueued by the worker
+                // *after* the first Submit() drained the initial three, so they need a
+                // second Submit() to run. Poll until all five destinations match.
+                q->Submit();
+                bool copied = false;
+                for (DWORD waited = 0; waited < 5000 && !copied; waited += 10) {
+                    copied = true;
+                    for (auto& dst : full_dst) copied = copied && std::memcmp(dst, payload + 32, sizeof(dst)) == 0;
+                    if (!copied) Sleep(10);
+                }
                 check(copied, "every destination must match the payload after Submit");
                 if (thread) CloseHandle(thread);
                 q->Release();
