@@ -251,7 +251,7 @@ fn image_sample_reads_nsa_addresses() {
     );
     let mut t = Translator::new(Stage::Pixel);
     t.sprov
-        .insert(20, gfx10_translate::translate::Prov::Texture(1));
+        .insert(20, gfx10_translate::translate::Prov::Texture(0, 1));
     t.run(&insts).unwrap_or_else(|e| panic!("{e}"));
     let ps = gfx10_translate::translate::build_ps(&t, &[]).unwrap();
     assert!(
@@ -457,4 +457,27 @@ fn scc_setters_that_are_unmodelled_refuse_by_name() {
             "the refusal must say why (a stale scc), got: {err}"
         );
     }
+}
+
+/// Two rules taken from upstream #715, both additive:
+///   s_mul_hi_u32 s0, s1, s2           the high 32 bits of s1 * s2 (SOP2)
+///   v_mov_b32_e32 v0, s0
+///   v_fmac_f32_e64 v0, v1, v2         D = S0 * S1 + D (VOP3)
+///   exp mrt0, v0, off, off, off done; s_endpgm
+/// Encodings from llvm-mc (gfx1030). The expected HLSL follows each instruction's definition,
+/// not the implementation.
+#[test]
+fn scalar_multiply_high_and_vop3_multiply_add() {
+    let ps = ps_with(&words(
+        "9a800201 7e000200 d52b0000 00020501 f8001801 00000000 bf810000",
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        ps.contains("s0 = (uint)(((uint64_t)s1 * (uint64_t)s2) >> 32);"),
+        "{ps}"
+    );
+    assert!(
+        ps.contains("v0 = asuint(mad(asfloat(v1), asfloat(v2), asfloat(v0)));"),
+        "{ps}"
+    );
 }

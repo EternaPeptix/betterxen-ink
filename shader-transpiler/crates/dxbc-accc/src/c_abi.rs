@@ -673,29 +673,11 @@ fn translate_pair_status_rooted(
         return BX_SHADER_ERR_INVALID_BLOB;
     };
     // The header promises entry k of root parameter i at register k of space
-    // `100 + i`, with `USE CB <root parameter> <entry>` lines. `gfx10-translate`
-    // keeps every table in space 100 and drops the table index, so a second
-    // table (or a table that is not root parameter 0) would be declared at the
-    // wrong space and named as table 0. Refuse that rather than hand the caller
-    // a layout that binds the wrong resources.
-    let tables: Vec<usize> = root
-        .parameters
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.kind == RootKind::Table)
-        .map(|(i, _)| i)
-        .collect();
-    if tables.len() > 1 || tables.first().is_some_and(|&i| i != 0) {
-        let reason = format!(
-            "descriptor tables are declared in space 100 at the entry's own register \
-             (USE CB <entry>, not the ABI's USE CB <root parameter> <entry> at space \
-             100 + <root parameter>), so this layout's table at root parameter {} cannot be \
-             honoured; a layout with one table at root parameter 0 is the only rooted form \
-             this bridge translates",
-            tables[0]
-        );
-        return publish_translation(Err(gfx10_translate::Unsupported(reason)), out);
-    }
+    // `100 + i`, with `USE CB <root parameter> <entry>` lines for parameters
+    // other than 0. `gfx10-translate` now numbers each table by the root
+    // parameter its pointer belongs to, so the layout is passed through as
+    // given: the translator refuses a descriptor load from a value that is not
+    // a table parameter.
     let translated = decode_console_blob(vs, "VS").and_then(|vs| {
         decode_console_blob(ps, "PS")
             .and_then(|ps| gfx10_translate::translate_pair_rooted(&vs, &ps, Some(&root)))
@@ -747,19 +729,19 @@ pub unsafe extern "C" fn bx_shader_translate_pair(
 ///
 /// A null `layout` is exactly [`bx_shader_translate_pair`]. Otherwise the
 /// layout is validated and [`gfx10_translate::translate_pair_rooted`] resolves
-/// each packed root value to the parameter the layout says it is: a table
-/// stays in space 100, and a root CBV, SRV, UAV or constants parameter is
-/// declared at the title's own register and space and adds a
-/// `USE ROOT <root parameter>` layout line. A shader that reads root data the
-/// layout does not describe is [`BX_SHADER_ERR_UNSUPPORTED`] with a reason.
+/// each packed root value to the parameter the layout says it is: a descriptor
+/// table keeps the ABI's per-parameter form — entry `k` of root parameter `i`
+/// is register `k` of space `100 + i`, named `cb<i>_<k>` / `tex<i>_<k>` and
+/// listed as `USE CB <i> <k>` / `USE TEX <i> <k>` for `i != 0` (root parameter
+/// 0 keeps the prototype's `cb<k>` / `USE CB <k>` names) — and a root CBV,
+/// SRV, UAV or constants parameter is declared at the title's own register and
+/// space and adds a `USE ROOT <root parameter>` layout line. A shader that
+/// reads root data the layout does not describe is
+/// [`BX_SHADER_ERR_UNSUPPORTED`] with a reason.
 ///
 /// A layout whose `parameters` is NULL with a non-zero `parameter_count`, or
 /// whose parameter `type` is outside `0..=4`, is
-/// [`BX_SHADER_ERR_INVALID_BLOB`], as the header says. A layout with more than one descriptor
-/// table, or a table that is not root parameter 0, is [`BX_SHADER_ERR_UNSUPPORTED`]: the header
-/// promises entry `k` of root parameter `i` at space `100 + i` with
-/// `USE CB <root parameter> <entry>` lines, and `gfx10-translate` keeps every table in space 100
-/// and drops the table index, so those layouts would bind the wrong resources.
+/// [`BX_SHADER_ERR_INVALID_BLOB`], as the header says.
 ///
 /// `flags` is accepted and ignored, and **a memory-based signature must not be passed here**: the
 /// header names `D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI` as the memory mapping form
@@ -1095,39 +1077,59 @@ mod pair_translation_tests {
         assert!(out.reason.is_null() && out.reason_len == 0);
     }
 
-    /// A second table, or a table that is not root parameter 0, would be declared
-    /// at the wrong register space (the translator keeps every table in space 100
-    /// and the ABI promises `100 + <root parameter>`), so the ABI refuses it rather
-    /// than handing the caller a layout that binds the wrong resources.
+    /// A flat VS that exports only pos0, for a rooted PS whose program is the test.
+    const FLAT_VS: &str = "7e0002f2 f80018cf 00000000 bf810000";
+
+    /// Two table parameters: entry 3 of each is byte 0x60. The translator must
+    /// declare each table's entry in its own space (`100 + parameter`) and name
+    /// it `cb<parameter>_<entry>` for parameter 1, with a two-number `USE CB`
+    /// line. Entry 3 collides; the space, the name and the line do not.
     #[test]
-    fn a_layout_with_a_second_table_is_refused_not_misdeclared() {
+    fn a_layout_with_two_tables_translates_each_table_in_its_own_space() {
         let parameters = [
             root_parameter(0, 0, 0, 0),
-            root_parameter(0, 0, 4, 0), // a second descriptor table
+            root_parameter(0, 0, 0, 0), // a second descriptor table
         ];
         let layout = BxShaderRootLayout {
             parameters: parameters.as_ptr(),
             parameter_count: parameters.len() as u32,
             flags: 0,
         };
-        let (status, out) = translate_rooted(REGISTER_FORM_VS, FLAT_PS, &layout);
-        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
-        let reason = published_text(out.reason, out.reason_len);
+        // s_mov_b32 s10, s9 ; s_mov_b32 s11, 0
+        // s_load_dwordx4 s[0:3], s[8:9], 0x60 ; s_load_dwordx4 s[4:7], s[10:11], 0x60
+        // s_buffer_load_dword s16, s[0:3], 0x8 ; s_buffer_load_dword s17, s[4:7], 0x8
+        // v0 = s16 ; v1 = s17 ; exp mrt0 ; s_endpgm
+        const TWO_TABLE_PS: &str = "be8a0309 be8b0380 f4080004 fa000060 f4080105 fa000060 \
+             f4200400 fa000008 f4200442 fa000008 7e000210 7e020211 f8001803 00000100 bf810000";
+        let (status, mut out) = translate_rooted(FLAT_VS, TWO_TABLE_PS, &layout);
+        assert_eq!(status, BX_SHADER_OK);
+        let hlsl = published_text(out.ps_hlsl, out.ps_hlsl_len);
         assert!(
-            reason.contains("table at root parameter 0")
-                && reason.contains("space 100 + <root parameter>"),
-            "the reason names the gap the ABI cannot honour: {reason}"
+            hlsl.contains("cbuffer CB3 : register(b3, space100) { uint4 cb3[4096]; };"),
+            "{hlsl}"
         );
         assert!(
-            out.vs_hlsl.is_null() && out.layout.is_null(),
-            "nothing else is handed out"
+            hlsl.contains("cbuffer CB1_3 : register(b3, space101) { uint4 cb1_3[4096]; };"),
+            "{hlsl}"
         );
+        assert!(hlsl.contains("s16 = cb3_word(2);"), "{hlsl}");
+        assert!(hlsl.contains("s17 = cb1_3_word(2);"), "{hlsl}");
+        assert_eq!(
+            published_text(out.layout, out.layout_len),
+            "USE CB 3\nUSE CB 1 3\n"
+        );
+        assert!(out.reason.is_null());
+        // SAFETY: `out` was filled by the call and has not been freed.
+        unsafe { bx_shader_free_pair_translation(&mut out) };
     }
 
+    /// A layout whose only table is root parameter 1: the table's pointer is
+    /// root value 2 (s10), and its entry 1 must land in space 101 as
+    /// `cb1_1`, with the header's two-number `USE CB 1 1` line.
     #[test]
-    fn a_layout_whose_only_table_is_not_parameter_0_is_refused() {
+    fn a_layout_whose_only_table_is_parameter_1_translates_with_the_two_number_line() {
         let parameters = [
-            root_parameter(1, 2, 1, 0), // constants first
+            root_parameter(1, 2, 5, 6), // constants first
             root_parameter(0, 0, 0, 0), // the table, at root parameter 1
         ];
         let layout = BxShaderRootLayout {
@@ -1135,13 +1137,22 @@ mod pair_translation_tests {
             parameter_count: parameters.len() as u32,
             flags: 0,
         };
-        let (status, out) = translate_rooted(REGISTER_FORM_VS, FLAT_PS, &layout);
-        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
-        let reason = published_text(out.reason, out.reason_len);
+        // s_load_dwordx4 s[16:19], s[10:11], 0x20  entry 1 of the table
+        // s_buffer_load_dwordx4 s[16:19], s[16:19], 0 ; v0 = s16 ; exp mrt0 ; s_endpgm
+        const TABLE_AT_ONE_PS: &str =
+            "f4080405 fa000020 f4280408 fa000000 7e000210 f8001801 00000000 bf810000";
+        let (status, mut out) = translate_rooted(FLAT_VS, TABLE_AT_ONE_PS, &layout);
+        assert_eq!(status, BX_SHADER_OK);
+        let hlsl = published_text(out.ps_hlsl, out.ps_hlsl_len);
         assert!(
-            reason.contains("table at root parameter 1"),
-            "the reason names the parameter the table sits at: {reason}"
+            hlsl.contains("cbuffer CB1_1 : register(b1, space101) { uint4 cb1_1[4096]; };"),
+            "{hlsl}"
         );
+        assert!(hlsl.contains("s16 = cb1_1_word(0);"), "{hlsl}");
+        assert_eq!(published_text(out.layout, out.layout_len), "USE CB 1 1\n");
+        assert!(out.reason.is_null());
+        // SAFETY: `out` was filled by the call and has not been freed.
+        unsafe { bx_shader_free_pair_translation(&mut out) };
     }
 
     #[test]
