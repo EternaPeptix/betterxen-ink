@@ -46,10 +46,19 @@ mkdir -p "$OUT" || exit 1
 LOG="$OUT/m3.jsonl"
 : >"$LOG"
 
-if [ ! -x "$ROOT/target/release/bx-cli" ]; then
+# A stale runner fails fixtures for the wrong reason: a binary built before a
+# launcher change (an env-var override, a staging list) silently tests the old
+# behaviour. Rebuild when the runner is missing or older than the launcher sources.
+RUST_SOURCES=$(find "$ROOT/launcher" -name '*.rs' -newer "$ROOT/target/release/bx-cli" 2>/dev/null | head -1)
+if [ ! -x "$ROOT/target/release/bx-cli" ] || [ -n "$RUST_SOURCES" ]; then
     echo "building the release runner (target/release/bx-cli)"
     (cd "$ROOT" && cargo build --locked --release -p bx-cli) >"$OUT/build-runner.log" 2>&1 ||
         { echo "FAIL build runner; see $OUT/build-runner.log" >&2; exit 1; }
+fi
+# The same trap for the shim set: a stale build-shims/bin tests the old DLLs.
+SHIM_SOURCES=$(find "$ROOT/shims" "$ROOT/abi" -newer "$BIN/d3d12_xs.dll" 2>/dev/null | head -1)
+if [ -n "$SHIM_SOURCES" ]; then
+    echo "note: shims are older than their sources; run scripts/build-shims.sh first"
 fi
 
 failed=0
