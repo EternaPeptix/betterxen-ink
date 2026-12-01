@@ -7,4 +7,4 @@ that cites it; anything not archived here is, by policy, treated as unverified.
 
 | Receipt | Claim it evidences |
 | --- | --- |
-| `soak-7200.md` | the M5 multi-hour soak: a 2-hour `test_m5_soak` run with bounded memory (being recorded) |
+| [`soak-7200.md`](soak-7200.md) | the M5 multi-hour soak: a 2-hour `test_m5_soak` run, 26.77 M iterations, **0.57 MiB** growth against a 64 MiB bound, no device removal, clean exit — reproducible (a second run measured 0.50 MiB) |
