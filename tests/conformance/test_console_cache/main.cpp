@@ -65,6 +65,11 @@ int main() {
     const std::string vs_path = console_cache_path(source, size, /*pixel=*/false);
     CHECK(vs_path != path, "the vertex-stage suffix must differ");
 
+    /* Leave no trace: the per-run directory is created relative to the CWD, so
+     * an unremoved one accumulates in the repository root on every run. */
+    DeleteFileA(path.c_str());
+    RemoveDirectoryA(cache_dir);
+
     std::printf("console_cache: %d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;
 }

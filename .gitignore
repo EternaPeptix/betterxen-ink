@@ -33,3 +33,6 @@ __pycache__/
 /diagnostics/probe/
 /diagnostics/title-candidate-*/
 /diagnostics/title-check/
+
+# Leaked cache dirs from test_console_cache runs before it cleaned up after itself
+/console-cache-test-*/
