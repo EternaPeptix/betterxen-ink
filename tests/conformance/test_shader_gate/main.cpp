@@ -448,6 +448,12 @@ void run_no_bridge_child() {
 int main() {
     if (std::wcsstr(GetCommandLineW(), L" --no-bridge")) return no_bridge_main();
 
+    /* `log_gate` emits `BX_LOG_INFO` for **pass** decisions, and the default
+     * level is `WARN` (PR #79), so the records this test asserts on are
+     * filtered out unless INFO is requested explicitly. The first run on a
+     * CrossOver host showed 5 of 75 checks failing for exactly this reason. */
+    SetEnvironmentVariableA("BX_LOG_LEVEL", "info");
+
     // Self-check of the reference against values computed independently for d3dmetal-harness.
     check(expected_word(0) == 0x01234567u && expected_word(1) == 0x9f598b46u && expected_word(255) == 0x9a664b32u,
           "expected_word reference values");
