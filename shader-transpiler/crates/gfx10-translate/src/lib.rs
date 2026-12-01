@@ -21,6 +21,7 @@ pub mod inflate;
 #[rustfmt::skip]
 pub mod opcodes;
 pub mod translate;
+pub mod wave;
 
 pub use decode::{Format, Inst, Operand, decode};
 pub use translate::{Stage, Translation, Unsupported, translate_pair};

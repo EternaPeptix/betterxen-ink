@@ -13,7 +13,24 @@ BetterXen's own translator for console shaders (roadmap, Picture stage): GFX10.3
 | `decode` | Instruction words → instructions with structured operands, printed as LLVM-style text. |
 | `opcodes` | **Generated.** Opcode → mnemonic per encoding format, and the buffer formats. |
 | `translate` | Instructions → HLSL and the host input layout, through family tables and specific rules. |
+| `wave` | **Whole-wave sections**: recognises a wave64 reduction or prefix by simulating the section over the console's 64 lanes. Nothing is emitted and nothing translates differently yet. |
 | `coverage` | What blocks translation across a local folder of shaders, ranked. |
+
+## Whole-wave recognition
+
+A console `[WaveSize(64)]` kernel that computes an HLSL wave reduction or prefix does it in a
+section that runs in **every** lane — `s_or_saveexec -1`, a DPP / `v_permlanex16` / `v_readlane` /
+`v_cndmask` sequence, then the saved mask restored. Lowered to 32 lanes, the same code computes a
+32-lane result, and the design note (`docs/research/wave64-lowering-design.md`) is why that has to
+be re-derived rather than emulated.
+
+`src/wave.rs` is the recognition half of that, ported in idea from
+`crates/victory-shader/src/emit/wave.rs` in VIctory/Halfwave (see the audit
+`docs/research/victory-halfwave-adaptation-audit.md`). It walks the decoded `Inst` stream, finds
+those sections, simulates each one symbolically over 64 lanes (a constant, a fold of the per-lane
+input under one associative operation, or `Unknown`) and reports `Reduction(AddU) over 64 lanes`
+and the like, or refuses — naming the first instruction it could not model. It **emits nothing**
+and is not called by `translate_pair`, so no shader translates differently.
 
 ## Use
 
