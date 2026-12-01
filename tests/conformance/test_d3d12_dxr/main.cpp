@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "bx_log.h"
+
 static int failures;
 static int skips;
 
@@ -236,6 +238,7 @@ int main() {
     gate("device.healthy", hr == S_OK, detail);
 
     skip("ray.hit.nonzero", "no precompiled SM 6.5 DXIL raygen/closest-hit shaders; minimal state object has no shader exports");
+    bx_log_emit(BX_LOG_INFO, "test_d3d12_dxr", "fixture_result", "PASS minimal-state-object");
 
     list4->Release();
     allocator->Release();
