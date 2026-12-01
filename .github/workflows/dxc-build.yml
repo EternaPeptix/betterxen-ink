@@ -1,0 +1,81 @@
+name: Build open-source DXC (dxcompiler.dll)
+
+# Builds x64 Release dxcompiler.dll from the pinned microsoft/DirectXShaderCompiler
+# tag on a Windows runner so BetterXen does not redistribute Microsoft's prebuilt
+# release zip or stage the GDK's dxcompiler.dll (#757).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: DirectXShaderCompiler release tag to build
+        required: true
+        default: v1.9.2609
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dxc-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-dxcompiler:
+    name: Build dxcompiler.dll (x64 Release)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout DirectXShaderCompiler
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/DirectXShaderCompiler
+          ref: ${{ inputs.tag }}
+          path: dxc
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Configure CMake (x64)
+        run: >
+          cmake -B build -S dxc -A x64
+          -C dxc/cmake/caches/PredefinedParams.cmake
+          -DHLSL_INCLUDE_TESTS=OFF
+          -DENABLE_SPIRV_CODEGEN=OFF
+
+      - name: Build dxcompiler (Release)
+        run: cmake --build build --config Release --target dxcompiler --parallel
+
+      - name: Verify DxcCreateInstance export and collect artifact
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path build -Recurse -Filter dxcompiler.dll |
+            Where-Object { $_.FullName -match '\\Release\\' } |
+            Select-Object -First 1
+          if (-not $dll) {
+            throw "dxcompiler.dll not found under build/**/Release/"
+          }
+          $bytes = [System.IO.File]::ReadAllBytes($dll.FullName)
+          $marker = [System.Text.Encoding]::ASCII.GetBytes("DxcCreateInstance`0")
+          $found = $false
+          for ($i = 0; $i -le $bytes.Length - $marker.Length; $i++) {
+            $match = $true
+            for ($j = 0; $j -lt $marker.Length; $j++) {
+              if ($bytes[$i + $j] -ne $marker[$j]) { $match = $false; break }
+            }
+            if ($match) { $found = $true; break }
+          }
+          if (-not $found) {
+            throw "DxcCreateInstance export string not found in $($dll.FullName)"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $dll.FullName dist/dxcompiler.dll
+          $hash = (Get-FileHash dist/dxcompiler.dll -Algorithm SHA256).Hash
+          Write-Host "Built $($dll.FullName)"
+          Write-Host "SHA-256: $hash"
+
+      - name: Upload dxcompiler.dll artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dxcompiler-${{ inputs.tag }}-win64-release
+          path: dist/dxcompiler.dll
+          if-no-files-found: error
