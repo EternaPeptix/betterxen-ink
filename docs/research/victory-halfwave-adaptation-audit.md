@@ -1,0 +1,86 @@
+# What BetterXen can adapt from VIctory / Halfwave
+
+Audited: `0xjohnnydev/VIctory-macOS-halfwave50` (a fork of `halfwave50/VIctory-macOS-halfwave50`,
+itself downstream of `Marvisak/VIctory` and `pragyaangaur/VIctory-macOS`), 1 Dec 2026, GPL-3.0.
+Read for engineering ideas only; nothing was copied into this repository by this audit.
+
+Their stack and ours overlap on the same problem — run a console-compiled Xbox title on Apple
+Silicon through Wine + Rosetta 2 + D3DMetal — but at different scales and with different bets:
+
+| | VIctory/Halfwave | BetterXen |
+| --- | --- | --- |
+| Target | One title (`GTA VI`, Series S/X) | Any title, conformance-first |
+| GPU | Native Metal backend via a Wine unix-call bridge (`VICTORY_GPU=metal`), D3DMetal fallback | D3DMetal 3.0 only |
+| Shaders | RDNA 2 → HLSL → Metal IR (`libmetalirconverter`) or DXIL | RDNA 2 → HLSL → DXIL (DXC) |
+| Evidence | fps on 14+ Macs, per-fix switches | conformance receipts (`accept-m3/4/5.sh`), reviewed |
+
+## Already matched or better in BetterXen
+
+- **AMD-only instruction emulation.** They translate `CLZERO` clear loops and SSE4a `insertq` at
+  load time. Our `bx_runtime_veh` already **emulates** six AMD-only kinds (`clzero`, `monitorx`,
+  `mwaitx`, `rdpru`, `extrq`, `insertq`) correctly on trap, and `clwb` is decoded and skipped.
+  Theirs is faster (no per-execution trap); ours is correct today. A load-time rewrite is a
+  performance idea for us, not a correctness gap.
+- **Texture detiling.** We have measured `SW_64KB_S`/`D` addressing with a conformance fixture;
+  their row-band parallel detiling is a throughput idea on top of the same addressing rules.
+- **Container classification and shader-format gating.** We have an evidence-backed classifier and
+  a shader-format gate (ADR 0008); they recompile unconditionally.
+- **Measured limits are stated.** Both projects refuse to claim what they have not measured.
+
+## Worth adapting, highest value first
+
+1. **Wave64 lowering instead of refusal** (`crates/victory-shader/src/emit/lockstep.rs`,
+   `emit/wave.rs`, `emit/whole_wave_tests.rs`). This is the single biggest compatibility
+   difference. A console `WaveSize(64)` program whose branch depends on wave-wide data cannot run
+   as two 32-lane host waves, so **we refuse the pipeline** (`E_NOTIMPL`, PR #591) and they
+   **lower it**: each opened skip that selects at most one console wave is run in group lockstep,
+   wave-local branch decisions are reduced across the thread group through small shared-memory
+   reductions, and intra-wave LDS accesses are ordered by group barriers at spine joins. Their
+   tests are the model for ours.
+   *Their code is tied to their IR (`ir::walk`, `structure`, `lower::exchange`); ours is an
+   `Inst`-level HLSL emitter with a basic-block state machine. Port the **algorithm and tests**,
+   re-implemented against our emitter, not the code.*
+2. **Host slow-state diagnosis** (their README "If runs slow down partway"). Two measured causes of
+   a 3–4× slowdown that is not code: macOS evicting wired GPU memory inside the driver's submit
+   call (kernel log `FAILED To Free`; raising `vm.global_user_wire_limit` removed it in 7/7 runs
+   where it had hit ~40%), and App Nap throttling a covered window
+   (`NSAppSleepDisabled`). Both are cheap to detect and would explain "the same build is suddenly
+   slow" reports for us too. Candidate: a `bx-cli doctor` check plus a `docs/` note.
+3. **Serialized root signatures (`RTS0`)** (`emit/root.rs`, `victory-gpu/src/root.rs`). They build a
+   per-stage root layout and serialize it into the DXIL container (`root signature 1.1`: header of
+   6 words, 3-word parameters, 3-word payloads, 13-word static samplers). Our `gfx10-translate`
+   has **no root model at all** — that is why `bx_shader_translate_pair_rooted` returns
+   `UNSUPPORTED` and `bx-cli shader translate` has no `--root`. The layout a title actually uses
+   still has to be measured from the title, but the serialization shape and the
+   descriptor-flag set (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`, `SAMPLER_HEAP_DIRECTLY_INDEXED`,
+   `DATA_VOLATILE`) are public D3D12 semantics we can adopt.
+4. **Linked shader disk caching** (`9c7c97a`). Our console-shader cache keys on one stage's HLSL
+   source (`%016llx.ps.dxil`); they cache the linked mesh+pixel pair. A pipeline-level key would
+   halve cache churn for pairs that always travel together — a small, self-contained change for
+   `console_shaders.cpp`.
+5. **Per-barrier descriptor census batching** (`VICTORY_CENSUS_FAST`, `bee1f89`, ~20% in their
+   prison cell). They track which resource slots each shader reads and update that set once per
+   barrier instead of per draw. Our `d3d12_xs` has no such census; this is M6 performance work.
+6. **Row-band parallel detiling** (`c3d31e5`) for `xg_xs`: parallelise detiling across row bands
+   with dirty-page partial uploads instead of whole-texture work.
+
+## Not applicable
+
+- The **native Metal backend** (`VICTORY_GPU=metal`, `f27c246`, `victory_metal.so`/`.dll`, ~1k-line
+  bridge). It bypasses D3D12 and D3DMetal entirely and implies owning command encoding, residency
+  sets, page tables and presentation — a different architecture from ADR 0005/0006, and the
+  measured gain (2–5 fps → 27 fps) comes with a per-title Metal path rather than a compatibility
+  layer. Recorded as a strategic option, not an adaptation.
+- Their GTA-VI-specific switches (lighting estimates, mesh-row merging, depth-write suppression by
+  shader hash, exposure pacing). These tune one title's rendering; our equivalents belong in a
+  per-title profile, not in a conformance shim.
+
+## Licence and provenance
+
+Both projects are GPL-3.0(-or-later), so code could be ported with attribution. BetterXen's rule
+(AGENTS.md §5/§6) is stricter than the licence: the agent or contributor who writes a component
+does not certify it, and console ABI contracts are inferred from authorized builds and checked by
+synthetic conformance tests. So the default here is to **adopt ideas and re-implement with our own
+tests and measured evidence**, citing their commit as the source of the idea, which is what items
+1–6 above propose. Any direct port must name the file and commit in the PR and in
+`THIRD_PARTY_NOTICES.md`.
