@@ -1,6 +1,7 @@
 //! Track A (M1-A1): Native ARM64 macOS CLI for BetterXen hybrid execution.
 
 mod drives;
+mod gdk_libs;
 mod stage;
 mod supervise;
 
@@ -1160,6 +1161,7 @@ struct RunArgs {
     inherit_env: bool,
     timeout: Option<Duration>,
     backend: Option<String>,
+    gdk_libraries: Option<bool>,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
@@ -1172,6 +1174,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut inherit_env = false;
     let mut timeout = None;
     let mut backend: Option<String> = None;
+    let mut gdk_libraries: Option<bool> = None;
 
     let mut guest_args: Vec<String> = Vec::new();
     let mut i = 0;
@@ -1230,6 +1233,14 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                 inherit_env = true;
                 i += 1;
             }
+            "--gdk-libraries" => {
+                gdk_libraries = Some(true);
+                i += 1;
+            }
+            "--no-gdk-libraries" => {
+                gdk_libraries = Some(false);
+                i += 1;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -1255,6 +1266,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         inherit_env,
         timeout,
         backend,
+        gdk_libraries,
     })
 }
 
@@ -1573,6 +1585,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         inherit_env,
         timeout,
         backend,
+        gdk_libraries,
     } = run;
 
     let cx_root = Path::new("/Applications/CrossOver.app/Contents/SharedSupport/CrossOver");
@@ -1583,7 +1596,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let abs_shims = fs::canonicalize(&shims_dir).unwrap_or(shims_dir);
+    let mut abs_shims = fs::canonicalize(&shims_dir).unwrap_or(shims_dir);
     let abs_exe = fs::canonicalize(&exe).unwrap_or(exe);
 
     // Runtime texture and shader-compiler libraries (gdk_libs.rs, ADR 0010): staged for the
