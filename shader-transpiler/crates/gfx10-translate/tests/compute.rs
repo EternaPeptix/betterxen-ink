@@ -1,0 +1,335 @@
+//! The compute lane: one UAV path from GFX10.3 instructions to HLSL.
+//!
+//! These are **text-level** checks against the rules `translate` documents, so they show that the
+//! translator emits what it says it emits — **not** that the HLSL compiles (no DXC runs on this
+//! host) or that a GPU run produces the same values. Every fixture is the public LLVM assembler's
+//! own encoding, checked both ways: `llvm-mc -arch=amdgcn -mcpu=gfx1030 -show-encoding` of the
+//! mnemonic gives these bytes (little-endian), and `llvm-mc --disassemble` of these bytes gives the
+//! mnemonic back.
+//!
+//! Each program ends in `s_endpgm` (`bf810000`), as every stage's code does.
+
+use gfx10_translate::{GroupSize, Translation, translate_compute_blobs};
+
+fn words(hex: &str) -> Vec<u32> {
+    hex.split_whitespace()
+        .map(|w| u32::from_str_radix(w, 16).unwrap())
+        .collect()
+}
+
+fn translate_with(hex: &str, group: GroupSize) -> Translation {
+    // `code_words` takes a bare code blob, so the little-endian instruction words are the container.
+    let blob: Vec<u8> = words(hex).iter().flat_map(|w| w.to_le_bytes()).collect();
+    translate_compute_blobs(&blob, group).unwrap_or_else(|e| panic!("{hex}: {e}"))
+}
+
+/// Translates at the default 8x8x1 group.
+fn translate(hex: &str) -> Translation {
+    translate_with(hex, GroupSize { x: 8, y: 8, z: 1 })
+}
+
+/// The refusal reason for a program, which must be refused.
+fn refusal_with(hex: &str, group: GroupSize) -> String {
+    let blob: Vec<u8> = words(hex).iter().flat_map(|w| w.to_le_bytes()).collect();
+    match translate_compute_blobs(&blob, group) {
+        Ok(t) => panic!("{hex} was translated:\n{}", t.ps_hlsl),
+        Err(e) => e.0,
+    }
+}
+
+fn refusal(hex: &str) -> String {
+    refusal_with(hex, GroupSize { x: 8, y: 8, z: 1 })
+}
+
+/// `buffer_store_dword v1, v0, s[0:3], 0 idxen`: store v1 at the byte address in v0.
+const STORE_DWORD: &str = "e0702000 80000100";
+/// `buffer_load_dword v4, v5, s[0:3], 0 idxen`: load the dword at v5 into v4.
+const LOAD_DWORD: &str = "e0302000 80000405";
+
+#[test]
+fn a_store_then_a_load_translates_end_to_end() {
+    let t = translate(&format!("{STORE_DWORD} {LOAD_DWORD} bf810000"));
+    assert_eq!(
+        t.layout, "USE UAV 0\n",
+        "the UAV slot becomes a layout line"
+    );
+    assert_eq!(t.vs_hlsl, "", "a compute shader has no vertex stage");
+    assert_eq!(
+        t.ps_hlsl,
+        concat!(
+            "RWByteAddressBuffer bx_uav0 : register(u0, space100);\n",
+            "[numthreads(8, 8, 1)]\n",
+            "void main(uint3 bx_tid : SV_DispatchThreadID) {\n",
+            "    uint v0 = 0;\n",
+            "    uint v1 = 0;\n",
+            "    uint v4 = 0;\n",
+            "    uint v5 = 0;\n",
+            "    bx_uav0.Store(v0 + 0u, v1);\n",
+            "    v4 = bx_uav0.Load(v5);\n",
+            "}\n",
+        )
+    );
+}
+
+#[test]
+fn wide_stores_tap_one_register_per_dword() {
+    // buffer_store_dwordx2 v[2:3], v0, s[0:3], 0 idxen
+    // buffer_store_dwordx4 v[4:7], v0, s[0:3], 0 idxen
+    let t = translate("e0742000 80000200 e0782000 80000400 bf810000");
+    let stores: Vec<&str> = t.ps_hlsl.lines().filter(|l| l.contains("Store(")).collect();
+    assert_eq!(
+        stores,
+        [
+            "    bx_uav0.Store(v0 + 0u, v2);",
+            "    bx_uav0.Store(v0 + 4u, v3);",
+            "    bx_uav0.Store(v0 + 0u, v4);",
+            "    bx_uav0.Store(v0 + 4u, v5);",
+            "    bx_uav0.Store(v0 + 8u, v6);",
+            "    bx_uav0.Store(v0 + 12u, v7);",
+        ],
+        "x2 taps two registers four bytes apart, x4 taps four"
+    );
+}
+
+#[test]
+fn a_constant_offset_is_folded_into_the_address() {
+    // Both places a constant address bias lives, and they are different fields:
+    // `buffer_store_dword v1, v0, s[0:3], 0 idxen offset:8` carries 8 in the 12-bit
+    // `offset` field of word 0, while `buffer_store_dword v1, v0, s[0:3], 8 idxen` carries
+    // it as the inline-constant `soffset` in byte 7. Each must reach the address.
+    for (hex, source) in [
+        ("e0702008 80000100", "offset:8"),
+        ("e0702000 88000100", "inline soffset 8"),
+    ] {
+        let t = translate(&format!("{hex} bf810000"));
+        assert!(
+            t.ps_hlsl
+                .contains("    bx_uav0.Store((v0 + 8u) + 0u, v1);\n"),
+            "the constant bias ({source}) joins the address:\n{}",
+            t.ps_hlsl
+        );
+    }
+}
+
+#[test]
+fn a_texture_pair_translates_to_one_texture2d() {
+    // image_store v[2:5], v[0:1], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D
+    // image_load  v[2:5], v[0:1], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D
+    let t = translate("f0200f08 00000200 f0000f08 00000200 bf810000");
+    assert_eq!(t.layout, "USE UAV 0\n");
+    assert!(
+        t.ps_hlsl
+            .contains("RWTexture2D<float4> bx_uav0 : register(u0, space100);\n"),
+        "an image descriptor declares a 2D texture, not a byte-address buffer:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains(
+            "    bx_uav0[uint2(v0, v1)] = float4(asfloat(v2), asfloat(v3), asfloat(v4), asfloat(v5));\n"
+        ),
+        "the store writes the x,y address pair as one float4 texel:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl
+            .contains("    float4 bx_img0 = bx_uav0[uint2(v0, v1)];\n")
+            && t.ps_hlsl.contains("    v2 = asuint(bx_img0.x);\n")
+            && t.ps_hlsl.contains("    v5 = asuint(bx_img0.w);\n"),
+        "the load reads one texel and unpacks its four dwords:\n{}",
+        t.ps_hlsl
+    );
+}
+
+#[test]
+fn one_descriptor_cannot_be_both_a_buffer_and_a_texture() {
+    // The same s[0:7] as a byte-address store and then as a 2D image store.
+    let reason = refusal(&format!("{STORE_DWORD} f0200f08 00000200 bf810000"));
+    assert!(
+        reason.starts_with("descriptor s0 is used as ByteAddress elsewhere"),
+        "a slot reached both ways is refused, not guessed: {reason}"
+    );
+}
+
+#[test]
+fn the_group_size_becomes_the_numthreads_attribute() {
+    let small = translate_with("bf810000", GroupSize { x: 8, y: 8, z: 1 });
+    let other = translate_with("bf810000", GroupSize { x: 16, y: 16, z: 1 });
+    let wide = translate_with(
+        "bf810000",
+        GroupSize {
+            x: 1024,
+            y: 1,
+            z: 1,
+        },
+    );
+    assert_eq!(
+        small.ps_hlsl,
+        concat!(
+            "[numthreads(8, 8, 1)]\n",
+            "void main(uint3 bx_tid : SV_DispatchThreadID) {\n",
+            "}\n",
+        )
+    );
+    assert_eq!(
+        other.ps_hlsl,
+        "[numthreads(16, 16, 1)]\nvoid main(uint3 bx_tid : SV_DispatchThreadID) {\n}\n"
+    );
+    assert!(
+        wide.ps_hlsl.starts_with("[numthreads(1024, 1, 1)]\n"),
+        "1024 threads is the limit and is allowed: {}",
+        wide.ps_hlsl
+    );
+    assert_ne!(
+        small.ps_hlsl, other.ps_hlsl,
+        "a different group size must not produce the same output"
+    );
+}
+
+#[test]
+fn a_group_size_outside_the_numthreads_rules_is_refused() {
+    let zero = refusal_with("bf810000", GroupSize { x: 0, y: 8, z: 1 });
+    assert!(
+        zero.contains("has a zero dimension") && zero.contains("(0, 8, 1)"),
+        "a zero dimension is refused by name: {zero}"
+    );
+    let too_many = refusal_with(
+        "bf810000",
+        GroupSize {
+            x: 2048,
+            y: 1,
+            z: 1,
+        },
+    );
+    assert!(
+        too_many.contains("is 2048 threads, above the 1024-thread numthreads limit"),
+        "the >1024 refusal states the total: {too_many}"
+    );
+    let product = refusal_with(
+        "bf810000",
+        GroupSize {
+            x: 1024,
+            y: 1,
+            z: 2,
+        },
+    );
+    assert!(
+        product.contains("is 2048 threads"),
+        "the limit is on the product, not one dimension: {product}"
+    );
+    assert_ne!(
+        zero, too_many,
+        "the two refusals must read differently, so a caller can tell them apart"
+    );
+}
+
+#[test]
+fn refuses_the_memory_instructions_it_does_not_model() {
+    // ds_write_b32 v0, v1: LDS ordering and shared-memory layout are not modelled.
+    assert_eq!(
+        refusal("d8340000 00000100 bf810000"),
+        "instruction 'ds_write_b32 v0, v1'"
+    );
+    // s_barrier: the model has no group-wide ordering.
+    assert_eq!(refusal("bf8a0000 bf810000"), "instruction 's_barrier'");
+    // global_load_dword: an unmodelled address space.
+    assert!(
+        refusal("dc308000 017d0000 bf810000").starts_with("instruction 'global_load_dword"),
+        "a global access is refused by name"
+    );
+    // buffer_atomic_add: atomics have no modelled host counterpart.
+    assert!(
+        refusal("e0c82000 80000100 bf810000").starts_with("instruction 'buffer_atomic_add"),
+        "a buffer atomic is refused by name"
+    );
+    // buffer_store_dword v1, v0, s[4:7], 0 idxen: a descriptor that is not the seeded UAV slot.
+    assert_eq!(
+        refusal("e0702000 80010100 bf810000"),
+        "descriptor s4 in 'buffer_store_dword v1, v0, s[4:7], 0 idxen' does not resolve to a writable resource"
+    );
+}
+
+#[test]
+fn refuses_a_tfe_load_instead_of_leaving_its_status_vgpr_at_zero() {
+    // buffer_load_dword v[4:5], v6, s[0:3], 0 idxen tfe: the second destination is the
+    // bounds/cache status, which the model has no register for.
+    assert_eq!(
+        refusal("e0302000 80800406 bf810000"),
+        "tfe in 'buffer_load_dword v[4:5], v6, s[0:3], 0 idxen tfe'"
+    );
+}
+
+#[test]
+fn refuses_vertex_and_pixel_shapes_in_a_compute_shader() {
+    // tbuffer_load_format_xyzw v[0:3], v4, s[0:3], 0 format:[BUF_FMT_8_8_8_8_UNORM] idxen,
+    // after s_load_dwordx4 s[0:3], s[8:9], 0x0 — without the compute guard this translated as a
+    // 16-byte cbuffer read of a 4-byte typed texture-buffer fetch.
+    let tbuffer = refusal("f4080004 fa000000 e9c32000 80000004 bf810000");
+    assert!(
+        tbuffer.starts_with("instruction 'tbuffer_load_format_xyzw"),
+        "a tbuffer fetch is refused by name in a compute shader: {tbuffer}"
+    );
+    // exp mrt0 v0, v1, v2, v3: a render-target export.
+    assert_eq!(
+        refusal("f800000f 03020100 bf810000"),
+        "instruction 'exp mrt0, v0, v1, v2, v3'"
+    );
+    // v_interp_p2_f32_e32 v2, v0, attr0.x: reads an attribute the compute entry point has not got.
+    assert_eq!(
+        refusal("c8090000 bf810000"),
+        "instruction 'v_interp_p2_f32_e32 v2, v0, attr0.x'"
+    );
+}
+
+#[test]
+fn refuses_the_console_thread_id_sequence_it_cannot_map() {
+    // v_mbcnt_lo_u32_b32 v2, -1, 0: the lane id `bx_tid` is not mapped from, so a kernel that
+    // derives its address from the console thread id refuses rather than writing address 0.
+    let reason = refusal("d7650002 000100c1 bf810000");
+    assert!(
+        reason.starts_with("instruction 'v_mbcnt_lo_u32_b32"),
+        "the thread-id sequence is refused by name: {reason}"
+    );
+}
+
+#[test]
+fn a_wide_buffer_load_is_refused_by_name() {
+    // buffer_load_dwordx2 v[4:5], v5, s[0:3], 0 idxen: only the single-dword load is modelled.
+    assert_eq!(
+        refusal("e0342000 80000405 bf810000"),
+        "instruction 'buffer_load_dwordx2 v[4:5], v5, s[0:3], 0 idxen'"
+    );
+}
+
+#[test]
+fn a_group_size_whose_product_overflows_is_still_refused() {
+    // 2^21 x 2^21 x 2^22 = 2^64: a `u64` product wraps to zero here, which would accept an
+    // impossible group and emit a `[numthreads]` no device can satisfy.
+    let reason = refusal_with(
+        "bf810000",
+        GroupSize {
+            x: 2_097_152,
+            y: 2_097_152,
+            z: 4_194_304,
+        },
+    );
+    assert!(
+        reason.contains("above the 1024-thread numthreads limit"),
+        "the product is refused even when it does not fit in 64 bits: {reason}"
+    );
+}
+
+#[test]
+fn refuses_the_image_forms_it_does_not_model() {
+    // image_store v[2:3], v[0:1], s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_2D
+    let partial = refusal("f0200308 00000200 bf810000");
+    assert!(
+        partial.starts_with("image dmask 0x3 in 'image_store v[2:3], v[0:1]"),
+        "a partial dmask cannot fill an RWTexture2D<float4> texel: {partial}"
+    );
+    // image_store v[2:5], v0, s[0:7] dmask:0xf dim:SQ_RSRC_IMG_1D (dim is word 0 bits 5:3).
+    let one_d = refusal("f0200f00 00000200 bf810000");
+    assert!(
+        one_d.starts_with("image dim 0 in 'image_store v[2:5], v0, s[0:7] dmask:0xf"),
+        "only the 2D form is modelled: {one_d}"
+    );
+}

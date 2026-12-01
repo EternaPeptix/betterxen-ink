@@ -62,7 +62,7 @@ Upstream's roadmap now records the opposite conclusion from the target build: **
 Branch D2 selected**, on the grounds that the build *"supplies console-compiled code only: shader
 containers whose `DXIL` part carries no bitcode, and serialized pipelines."* Upstream also landed an
 in-tree GFX10.3 ISA → HLSL translator (`gfx10-translate`, PR #714), which this fork has ported
-(127 LLVM instruction vectors and 3 golden VS/PS pairs pass; **VS/PS only, straight-line only**).
+(127 LLVM instruction vectors and 3 golden VS/PS pairs pass; **VS/PS only, straight-line only** — that was the state when this note was written on 2026-11-29; `gfx10-translate` has since gained control flow and a compute UAV path, per the roadmap).
 
 This note records that measurement; it does **not** change the decision above, because:
 

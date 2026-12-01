@@ -12,7 +12,7 @@ BetterXen's own translator for console shaders (roadmap, Picture stage): GFX10.3
 | `inflate` | zlib, ported from BetterXen's own `shims/xcrdapi/zlib_inflate.cpp` (no third-party dependency). |
 | `decode` | Instruction words → instructions with structured operands, printed as LLVM-style text. |
 | `opcodes` | **Generated.** Opcode → mnemonic per encoding format, and the buffer formats. |
-| `translate` | Instructions → HLSL and the host input layout, through family tables and specific rules. |
+| `translate` | Instructions → HLSL and the host input layout, through family tables and specific rules; also the compute lane's UAV path. |
 | `wave` | **Whole-wave sections**: recognises a wave64 reduction or prefix by simulating the section over the console's 64 lanes. Nothing is emitted and nothing translates differently yet. |
 | `coverage` | What blocks translation across a local folder of shaders, ranked. |
 
@@ -31,6 +31,36 @@ those sections, simulates each one symbolically over 64 lanes (a constant, a fol
 input under one associative operation, or `Unknown`) and reports `Reduction(AddU) over 64 lanes`
 and the like, or refuses — naming the first instruction it could not model. It **emits nothing**
 and is not called by `translate_pair`, so no shader translates differently.
+
+## Compute
+
+`translate_compute_blobs(cs, group)` translates **one UAV path** of a compute container:
+`buffer_store_dword`/`x2`/`x4`, `buffer_load_dword`, `image_store` and `image_load` become one
+`RWByteAddressBuffer` or `RWTexture2D<float4>` per root-table descriptor **slot 0** — the only slot
+whose provenance this slice seeds — emitted under `[numthreads(x, y, z)]` with the thread id in
+`SV_DispatchThreadID`. The group size is **not** in the instruction stream, so it is an explicit
+`GroupSize` input; a zero dimension or a product above 1024 threads is refused with a stated reason.
+`bx_tid` is declared but **not mapped into a register**: the console thread id arrives through
+`v_mbcnt_*`/`s_getreg`, which `translate` does not model, so a kernel that derives its address from
+the thread id refuses by name instead of writing every thread to address 0.
+
+Four inferences hold that up, and each is an assumption to measure rather than a contract. The
+**resource kind** of a descriptor comes from the first instruction that reaches it, because the
+container root signature — the only place the real kind is written — is not modelled yet; a slot
+reached both as a buffer and as a texture is refused. A `buffer_*` **address** is taken to be a byte
+address with `V#` base 0 and stride 1, because the host root signature replaces the `V#`; a register
+`soffset` or offset is refused. An **image** must be the 2-D full-`dmask` `float4` form that an
+`RWTexture2D<float4>` texel is, so any other dim, `dmask`, array, msaa or 16-bit form is refused.
+**Cache and ordering controls are dropped** — `glc`, `slc` and `dlc` have no per-instruction
+counterpart on a host UAV access, and `s_waitcnt` is ignored because every modelled access is
+synchronous; `s_barrier` is refused rather than dropped. A `tfe` access is refused (its status
+register is not modelled), and so is everything else that touches memory (`ds_*`, `s_barrier`,
+`global_*`, `flat_*`, `tbuffer_*`, atomics), plus the vertex/pixel shapes (`v_interp_*`, `exp`,
+`tbuffer_*`) in a compute shader.
+
+**Nothing is wired in:** the shader gate is unchanged, so no pipeline passes that did not pass
+before, and no DXC compiles the emitted HLSL on this host. `tests/compute.rs` checks the emitted text
+against these rules, not that the HLSL is valid.
 
 ## Use
 
