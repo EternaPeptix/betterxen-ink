@@ -45,21 +45,15 @@ struct Connection {
     uintptr_t id;
     Connection* next;
     CommandRing queue;
-    uint32_t max_streams = 0;
-    bool active = false;
 };
 
 // Each DLL owns its registry. An ID stays invalid after disconnect, including
 // when the allocator subsequently reuses the same Connection address.
 std::mutex connections_lock;
 Connection* connections;
-#ifdef BX_DSP_CONNECTIONS
-uintptr_t next_id = 2;
-#else
 uintptr_t next_id = 1;
-#endif
 
-HRESULT connect(void** out, uint32_t max_streams = 0) {
+HRESULT connect(void** out) {
     if (!out) return E_POINTER;
     *out = nullptr;
     std::lock_guard guard(connections_lock);
@@ -67,7 +61,6 @@ HRESULT connect(void** out, uint32_t max_streams = 0) {
     auto* c = new (std::nothrow) Connection;
     if (!c) return E_OUTOFMEMORY;
     c->id = next_id;
-    c->max_streams = max_streams;
     next_id += 2;
     c->next = connections;
     connections = c;
