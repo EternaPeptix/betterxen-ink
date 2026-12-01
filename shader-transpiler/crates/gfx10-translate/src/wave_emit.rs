@@ -9,8 +9,11 @@
 //! `docs/research/victory-halfwave-adaptation-audit.md`); the cross-half `groupshared` exchange is
 //! the shape `docs/research/wave64-lowering-design.md` describes.
 //!
-//! Nothing calls this yet: [`crate::translate::translate_pair`] does not use it, the shader gate is
-//! unchanged, and no shader translates differently because this module exists.
+//! [`crate::translate_compute_blobs`] is the only caller: it emits one snippet per recognised
+//! whole-wave section of a compute shader and replaces the section with
+//! [`call_text_with`]'s call (task-33 slice 3). [`crate::translate::translate_pair`] does not use
+//! it, the shader gate is unchanged, and the emitted HLSL is **not compiled** on this host — so no
+//! pipeline passes that did not before.
 //!
 //! # What a host wave32 program needs
 //!
@@ -174,6 +177,30 @@ pub fn try_emit_hlsl(
     }
 }
 
+/// The call a translated section must make, e.g.
+/// `bx_wave64_s0_reduction_add_u(SV_GroupIndex, v5, v6);`.
+///
+/// The emitted snippet carries the same text in a comment, so a caller can use this instead of
+/// re-deriving the function name. Registers are `uint` in the caller, which is what the helper's
+/// `uint` parameters are; the float operations do the `asfloat` inside the helper.
+pub fn call_text(ww: &WholeWave, io: &WholeWaveIo) -> String {
+    call_text_with(ww, io, "SV_GroupIndex")
+}
+
+/// [`call_text`] with the group-index expression the caller has in scope. The call must name the
+/// caller's own parameter: `SV_GroupIndex` is an HLSL **parameter semantic**, not an identifier a
+/// function body can name, so the generic form [`call_text`] renders appears only inside the
+/// emitted snippet's comment — a caller that emits the call passes its parameter name, e.g.
+/// `bx_group` for the compute entry point `uint bx_group : SV_GroupIndex`.
+pub fn call_text_with(ww: &WholeWave, io: &WholeWaveIo, group_index: &str) -> String {
+    format!(
+        "{}({group_index}, v{}, v{});",
+        function_name(ww, io),
+        io.input_vgpr,
+        io.result_vgpr
+    )
+}
+
 fn scratch_name(section: usize) -> String {
     format!("bx_wave64_s{section}")
 }
@@ -289,12 +316,7 @@ fn emit_reduction(ww: &WholeWave, io: &WholeWaveIo) -> String {
         io.result_vgpr
     )
     .expect("write to String");
-    writeln!(
-        out,
-        "// call from the section: {function}(SV_GroupIndex, v{}, v{});",
-        io.input_vgpr, io.result_vgpr
-    )
-    .expect("write to String");
+    writeln!(out, "// call from the section: {}", call_text(ww, io)).expect("write to String");
     writeln!(out, "groupshared {ty} {scratch}[{SCRATCH_SLOTS}];").expect("write to String");
     writeln!(out).expect("write to String");
     writeln!(
@@ -356,12 +378,7 @@ fn emit_prefix(ww: &WholeWave, io: &WholeWaveIo) -> String {
         io.result_vgpr
     )
     .expect("write to String");
-    writeln!(
-        out,
-        "// call from the section: {function}(SV_GroupIndex, v{}, v{});",
-        io.input_vgpr, io.result_vgpr
-    )
-    .expect("write to String");
+    writeln!(out, "// call from the section: {}", call_text(ww, io)).expect("write to String");
     writeln!(out, "groupshared {ty} {scratch}[{SCRATCH_SLOTS}];").expect("write to String");
     writeln!(out).expect("write to String");
     writeln!(

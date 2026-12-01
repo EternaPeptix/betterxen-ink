@@ -45,6 +45,12 @@
 //!   cache scope or on waiting for asynchronous memory would need those modelled; `s_barrier` is
 //!   refused rather than dropped.
 //!
+//! A **recognised whole-wave section** — a console wave64 reduction or prefix — is not translated
+//! instruction by instruction: [`crate::translate_compute_blobs`] replaces it with a call to a
+//! `groupshared`-based helper that re-derives the 64-lane result on a 32-lane host (task-33
+//! slice 3), and the entry point then carries `SV_GroupIndex`. A section the simulation does not
+//! recognise is left to the ordinary rules, which refuse its DPP instructions by name.
+//!
 //! A `tfe` load or store is refused: it writes a second VGPR with the bounds/cache status and the
 //! model has no status register, so translating it would leave that VGPR at its zero initialiser.
 //! Anything else that touches memory (`ds_*`, `s_barrier`, `global_*`, `flat_*`, `tbuffer_*`,
@@ -124,6 +130,25 @@ impl GroupSize {
         }
         Ok(total as u32)
     }
+}
+
+/// A recognised whole-wave section, rewritten to a call to the HLSL helper that
+/// [`crate::wave_emit`] emits for it.
+///
+/// A caller fills [`Translator::wave_calls`] and [`Translator::wave_snippets`] before
+/// [`Translator::run`]: the translator then emits `text` at the section's opening
+/// instruction, skips the section's own instructions (whose console-wide semantics the
+/// helper re-derives for a 32-lane host), and marks the two registers used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveCall {
+    /// The call, as [`crate::wave_emit::call_text`] renders it.
+    pub text: String,
+    /// The VGPR holding the section's per-lane input.
+    pub input_vgpr: u16,
+    /// The VGPR the section leaves the whole-wave result in.
+    pub result_vgpr: u16,
+    /// Index of the instruction that restores the saved mask: the last one to skip.
+    pub close: usize,
 }
 
 /// The kind of writable resource a root-table descriptor resolves to. A slot
@@ -531,6 +556,10 @@ pub struct Translator {
     pre_lines: Vec<String>,
     /// Whether `scc` was read by a translated compare or branch.
     used_scc: bool,
+    /// Whole-wave sections rewritten to helper calls, keyed by their opening instruction.
+    pub wave_calls: BTreeMap<usize, WaveCall>,
+    /// HLSL helpers for [`Translator::wave_calls`], emitted before the entry point.
+    pub wave_snippets: Vec<String>,
     /// Compute-stage UAVs: root-table slot -> the kind of resource the memory
     /// instructions through it require. `ByteAddress` for `buffer_*`,
     /// `Texture2D` for `image_*`. A slot used both ways is refused.
@@ -560,6 +589,8 @@ impl Translator {
             indent: 1,
             pre_lines: Vec::new(),
             used_scc: false,
+            wave_calls: BTreeMap::new(),
+            wave_snippets: Vec::new(),
             uavs: BTreeMap::new(),
         }
     }
@@ -640,8 +671,25 @@ impl Translator {
         self.run_linear(insts)
     }
 
+    /// Emit the helper call for a whole-wave section that opens here, and return the index of the
+    /// instruction that closes it — the caller advances past the section's own instructions.
+    fn emit_wave_call(&mut self, at: usize) -> Option<usize> {
+        let call = self.wave_calls.get(&at)?.clone();
+        self.used_v.insert(call.input_vgpr);
+        self.used_v.insert(call.result_vgpr);
+        self.emit(&call.text);
+        Some(call.close)
+    }
+
     fn run_linear(&mut self, insts: &[Inst]) -> Result<(), Unsupported> {
-        for inst in insts {
+        let mut i = 0;
+        while i < insts.len() {
+            if let Some(close) = self.emit_wave_call(i) {
+                i = close + 1;
+                continue;
+            }
+            let inst = &insts[i];
+            i += 1;
             if IGNORED.contains(&inst.name) {
                 continue;
             }
@@ -693,8 +741,14 @@ impl Translator {
         for (number, block) in flow.blocks.iter().enumerate() {
             self.emit_at(2, format!("case {number}u: {{"));
             self.indent = 3;
-            for inst in &insts[block.start..block.end] {
-                self.translate_body_inst(inst)?;
+            let mut i = block.start;
+            while i < block.end {
+                if let Some(close) = self.emit_wave_call(i) {
+                    i = close + 1;
+                    continue;
+                }
+                self.translate_body_inst(&insts[i])?;
+                i += 1;
             }
             // A block ends in its terminator or falls through to the next.
             match block.terminator {
@@ -1589,6 +1643,82 @@ impl Translator {
     }
 }
 
+/// Refuses a whole-wave section whose **skipped** registers are still read afterwards.
+///
+/// The helper reproduces only the section's result register. Every other register the section
+/// writes stops being written when its instructions are skipped, so a later read of one would
+/// silently see the zero initialiser instead of the console's value. Rather than guess at live
+/// ranges, this refuses — naming the register and the instruction that reads it — whenever any
+/// register the section writes (other than the result, and other than the EXEC save slot the
+/// section's own open instruction establishes) is read after the section.
+pub fn wave_live_out_refusal(insts: &[Inst], open: usize, call: &WaveCall) -> Option<String> {
+    let destination = |inst: &Inst| -> Option<u16> {
+        let writes = matches!(
+            inst.format,
+            Format::Vop1
+                | Format::Vop2
+                | Format::Vop3
+                | Format::Vop3p
+                | Format::Sop1
+                | Format::Sop2
+                | Format::Sopk
+                | Format::Smem
+        );
+        if !writes {
+            return None;
+        }
+        match inst.ops.first()? {
+            Operand::Vgpr { n, .. } | Operand::Sgpr { n, .. } => Some(*n),
+            _ => None,
+        }
+    };
+    let sources = |inst: &Inst| -> Vec<u16> {
+        // Where an instruction's sources start. MUBUF/MTBUF/MIMG carry their data register at
+        // operand 0 — a source for a store — so they must not be skipped like an ALU destination.
+        let from = match inst.format {
+            Format::Vop3 | Format::Vop3p => inst.first_src,
+            Format::Mubuf | Format::Mtbuf | Format::Mimg => 0,
+            _ => 1,
+        };
+        inst.ops
+            .iter()
+            .skip(from)
+            .filter_map(|op| match op {
+                Operand::Vgpr { n, .. } | Operand::Sgpr { n, .. } => Some(*n),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut written: BTreeSet<u16> = BTreeSet::new();
+    for inst in &insts[open..=call.close] {
+        if let Some(n) = destination(inst) {
+            written.insert(n);
+        }
+    }
+    // The open instruction's destination is the EXEC save slot: the section reads and restores it
+    // itself, and it is not a value the skipped body would have computed.
+    if let Some(save) = destination(&insts[open]) {
+        written.remove(&save);
+    }
+    written.remove(&call.result_vgpr);
+    for inst in &insts[call.close + 1..] {
+        for n in sources(inst) {
+            if written.contains(&n) {
+                let reg = if n < 256 {
+                    format!("register {n}")
+                } else {
+                    format!("{n}")
+                };
+                return Some(format!(
+                    "whole-wave section at instruction {open} writes {reg}, which '{inst}' reads \
+                     after the section; the emitted helper reproduces only the section's result"
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// HLSL for a translated pair, and the host pipeline description the shim needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translation {
@@ -1677,6 +1807,7 @@ pub fn build_ps(t: &Translator, vs_params: &[String]) -> Result<String, Unsuppor
 pub fn build_cs(t: &Translator, group: GroupSize) -> Result<String, Unsupported> {
     group.validate()?;
     let mut src = t.resources();
+    src.extend(t.wave_snippets.iter().cloned());
     for (slot, kind) in &t.uavs {
         match kind {
             UavKind::ByteAddress => src.push(format!(
@@ -1691,7 +1822,13 @@ pub fn build_cs(t: &Translator, group: GroupSize) -> Result<String, Unsupported>
         "[numthreads({}, {}, {})]",
         group.x, group.y, group.z
     ));
-    src.push("void main(uint3 bx_tid : SV_DispatchThreadID) {".to_string());
+    // A whole-wave helper needs the thread's index in the group, so the entry point carries it
+    // exactly when some section calls one.
+    src.push(if t.wave_snippets.is_empty() {
+        "void main(uint3 bx_tid : SV_DispatchThreadID) {".to_string()
+    } else {
+        "void main(uint3 bx_tid : SV_DispatchThreadID, uint bx_group : SV_GroupIndex) {".to_string()
+    });
     src.extend(t.regs());
     src.extend(t.pre_lines.iter().cloned());
     src.extend(t.lines.iter().cloned());

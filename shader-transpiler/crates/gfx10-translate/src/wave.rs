@@ -19,8 +19,11 @@
 //! The emission half lives in [`crate::wave_emit`], and it is re-exported here for callers that
 //! already hold a [`WholeWave`].
 //!
-//! Nothing here is called from [`crate::translate::translate_pair`]: the pass is additive, and no
-//! shader translates differently because of it.
+//! [`crate::translate_compute_blobs`] runs this pass and replaces each recognised section with a
+//! call to the helper [`crate::wave_emit`] emits (task-33 slice 3), so a compute shader with a
+//! whole-wave reduction translates instead of refusing its DPP instructions.
+//! [`crate::translate::translate_pair`] does **not** run it: no vertex or pixel shader translates
+//! differently, and the shader gate is unchanged, so no pipeline passes that did not before.
 //!
 //! # What is modelled
 //!
@@ -591,10 +594,15 @@ fn check_flow(insts: &[Inst], open: usize, close: usize) -> Result<(), Refusal> 
                 },
             ));
         }
-        if i > close && target <= open {
+        if i > close && target <= close {
             return Err(reached(
                 inst,
-                "a loop after the section jumps back over it, so it runs more than once",
+                if target <= open {
+                    "a loop after the section jumps back over it, so it runs more than once"
+                } else {
+                    "a branch after the section jumps into it, so the section is entered at a \
+                     point where its mask is not established"
+                },
             ));
         }
         if i < open && target > open && target <= close {

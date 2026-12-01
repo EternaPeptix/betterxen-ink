@@ -307,6 +307,36 @@ fn a_row_scan_without_the_cross_row_carries_is_refused() {
     );
 }
 
+/// The SOPP branch word for a jump from instruction `from` to instruction `target`, in words.
+fn s_branch(from: usize, target: usize) -> u32 {
+    let simm16 = (target as i32 - (from as i32 + 1)) as i16 as u16;
+    0xbf82_0000 | u32::from(simm16)
+}
+
+#[test]
+fn a_branch_from_after_a_section_into_it_is_refused() {
+    // Without this case the section is entered at a point where its EXEC mask is not established,
+    // and the tail instructions would be translated as ordinary code around the emitted call.
+    let mut program = words(SUM_REDUCTION);
+    let from = program.len();
+    program.push(s_branch(from, 5));
+    program.push(0xbf81_0000); // s_endpgm
+    let insts = decode(&program).unwrap();
+    let found = analyse(&insts);
+    assert_eq!(found.len(), 1, "{found:?}");
+    match &found[0].result {
+        Err(refusal) => {
+            assert_eq!(refusal.kind, Reason::ReachedTwice, "{refusal:?}");
+            assert!(
+                refusal.why.contains("jumps into it"),
+                "the reason names the branch-into-the-section case: {}",
+                refusal.why
+            );
+        }
+        Ok(whole) => panic!("a branch into the section must be refused, got {whole:?}"),
+    }
+}
+
 /// `s_nand_saveexec_b64 s[0:1], 0` selects the whole wave just as `s_or_saveexec_b64 s[0:1], -1`
 /// does (`exec = ~(saved & 0)`), so the same reduction is recognised through it.
 #[test]

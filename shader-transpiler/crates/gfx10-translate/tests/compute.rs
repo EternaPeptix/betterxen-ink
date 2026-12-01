@@ -300,6 +300,166 @@ fn a_wide_buffer_load_is_refused_by_name() {
     );
 }
 
+/// A synthetic 64-lane inclusive sum — the DPP row scans and `v_readlane` row totals that
+/// `tests/wave.rs` recognises as `Reduction(AddU)` — followed by
+/// `buffer_store_dword v1, v7, s[0:3], 0 idxen` and `s_endpgm`. Every word comes from
+/// `llvm-mc -arch=amdgcn -mcpu=gfx1030 -show-encoding`; `tests/wave.rs` quotes the assembly.
+const WAVE_SUM_THEN_STORE: &str = "\
+        be8025c1 7e020300 7e0402fa ff011101 4a020501 7e0402fa \
+        ff011201 4a020501 7e0402fa ff011401 4a020501 7e0402fa \
+        ff011801 4a020501 d7600002 00011f01 d7600003 00013f01 \
+        d7600004 00015f01 d7600005 00017f01 d5250003 00000602 \
+        d5250003 00000903 d5250003 00000b03 7e020303 befe0400 \
+        e0702000 80000107 bf810000";
+
+#[test]
+fn a_recognised_whole_wave_section_becomes_a_helper_call() {
+    // The section's own instructions are DPP/`v_readlane` steps that the ordinary rules refuse, so
+    // this program translating at all — and reaching the store — is what proves the section was
+    // rewritten rather than translated.
+    let t = translate_with(WAVE_SUM_THEN_STORE, GroupSize { x: 64, y: 1, z: 1 });
+    assert!(
+        t.ps_hlsl.contains("groupshared uint bx_wave64_s0[32];\n"),
+        "the section's scratch array is declared before the entry point:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains(
+            "void bx_wave64_s0_reduction_add_u(uint bx_group_index, uint bx_in_v0, out uint bx_out_v1) {\n"
+        ),
+        "the helper is one self-contained global-scope unit:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl
+            .contains("    bx_wave64_s0_reduction_add_u(bx_group, v0, v1);\n"),
+        "the section becomes one call, passing the entry point's own SV_GroupIndex:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains(
+            "void main(uint3 bx_tid : SV_DispatchThreadID, uint bx_group : SV_GroupIndex) {\n"
+        ),
+        "the entry point gains the group index exactly when a helper needs it:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains("    bx_uav0.Store(v7 + 0u, v1);\n"),
+        "the store after the section still translates:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        !t.ps_hlsl.contains("row_shr") && !t.ps_hlsl.contains("v_readlane"),
+        "no instruction of the section leaked into the body:\n{}",
+        t.ps_hlsl
+    );
+}
+
+#[test]
+fn a_whole_wave_section_needs_a_group_that_is_a_multiple_of_64() {
+    // The helper's cross-half exchange reads `bx_wave64[wave ^ 1]`, a slot only the other half of
+    // a 64-lane console wave writes; a 32-thread group leaves it unwritten, so it is refused.
+    let reason = refusal_with(WAVE_SUM_THEN_STORE, GroupSize { x: 32, y: 1, z: 1 });
+    assert!(
+        reason.contains("multiple of the console's 64 lanes") && reason.contains("is 32 threads"),
+        "a group smaller than one console wave is refused with its size: {reason}"
+    );
+}
+
+#[test]
+fn refuses_a_section_whose_scratch_registers_are_read_afterwards() {
+    // The same section, then `v_mov_b32_e32 v7, v3`: v3 is written only by the section's
+    // `v_add_nc_u32_e64`, so skipping the section leaves it at zero and the move would read a
+    // value the console never had. The helper reproduces only the result register (v1).
+    let reason = refusal_with(
+        "be8025c1 7e020300 7e0402fa ff011101 4a020501 7e0402fa \
+         ff011201 4a020501 7e0402fa ff011401 4a020501 7e0402fa \
+         ff011801 4a020501 d7600002 00011f01 d7600003 00013f01 \
+         d7600004 00015f01 d7600005 00017f01 d5250003 00000602 \
+         d5250003 00000903 d5250003 00000b03 7e020303 befe0400 \
+         7e0e0303 e0702000 80000108 bf810000",
+        GroupSize { x: 64, y: 1, z: 1 },
+    );
+    assert!(
+        reason.contains("writes register 3") && reason.contains("v_mov_b32_e32 v7, v3"),
+        "a live-out scratch register is refused by name: {reason}"
+    );
+}
+
+#[test]
+fn refuses_a_section_whose_scratch_register_is_stored_afterwards() {
+    // The same section, then `buffer_store_dword v3, v7, s[0:3], 0 idxen`: the store's **data**
+    // operand is a source, and v3 is written only inside the section, so the guard must catch it.
+    let reason = refusal_with(
+        "be8025c1 7e020300 7e0402fa ff011101 4a020501 7e0402fa \
+         ff011201 4a020501 7e0402fa ff011401 4a020501 7e0402fa \
+         ff011801 4a020501 d7600002 00011f01 d7600003 00013f01 \
+         d7600004 00015f01 d7600005 00017f01 d5250003 00000602 \
+         d5250003 00000903 d5250003 00000b03 7e020303 befe0400 \
+         e0702000 80000307 bf810000",
+        GroupSize { x: 64, y: 1, z: 1 },
+    );
+    assert!(
+        reason.contains("writes register 3") && reason.contains("buffer_store_dword v3, v7"),
+        "a stored live-out scratch register is refused by name: {reason}"
+    );
+}
+
+#[test]
+fn a_section_inside_a_branch_is_rewritten_in_its_block() {
+    // `s_cbranch_scc0` over the same 64-lane sum (target = the store after the section), so the
+    // section lives in one basic block of the emitted state machine.
+    let t = translate_with(
+        "bf84001e be8025c1 7e020300 7e0402fa ff011101 4a020501 7e0402fa \
+         ff011201 4a020501 7e0402fa ff011401 4a020501 7e0402fa \
+         ff011801 4a020501 d7600002 00011f01 d7600003 00013f01 \
+         d7600004 00015f01 d7600005 00017f01 d5250003 00000602 \
+         d5250003 00000903 d5250003 00000b03 7e020303 befe0400 \
+         e0702000 80000107 bf810000",
+        GroupSize { x: 64, y: 1, z: 1 },
+    );
+    assert!(
+        t.ps_hlsl.contains("case 1u: {\n")
+            && t.ps_hlsl
+                .contains("    bx_wave64_s0_reduction_add_u(bx_group, v0, v1);\n"),
+        "the call sits in the block the section opened in:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        t.ps_hlsl.contains("    bx_uav0.Store(v7 + 0u, v1);\n"),
+        "the store after the section still translates:\n{}",
+        t.ps_hlsl
+    );
+}
+
+#[test]
+fn the_group_multiple_of_64_rule_applies_only_when_a_section_is_rewritten() {
+    // No whole-wave section, so nothing needs the other half of a console wave resident: a
+    // 32-thread group is legal here and must not be refused.
+    let t = translate_with(
+        "e0702000 80000100 bf810000",
+        GroupSize { x: 32, y: 1, z: 1 },
+    );
+    assert!(
+        t.ps_hlsl
+            .contains("[numthreads(32, 1, 1)]\nvoid main(uint3 bx_tid : SV_DispatchThreadID) {\n"),
+        "the 32-thread group is [numthreads] as given:\n{}",
+        t.ps_hlsl
+    );
+}
+
+#[test]
+fn a_program_without_a_whole_wave_section_keeps_the_plain_entry_point() {
+    // The previous test's signature must not leak into shaders with no section to lower.
+    let t = translate("e0702000 80000100 bf810000");
+    assert!(
+        t.ps_hlsl
+            .contains("void main(uint3 bx_tid : SV_DispatchThreadID) {\n")
+    );
+    assert!(!t.ps_hlsl.contains("SV_GroupIndex"));
+    assert!(!t.ps_hlsl.contains("groupshared"));
+}
+
 #[test]
 fn a_group_size_whose_product_overflows_is_still_refused() {
     // 2^21 x 2^21 x 2^22 = 2^64: a `u64` product wraps to zero here, which would accept an

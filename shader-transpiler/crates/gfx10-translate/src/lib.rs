@@ -64,6 +64,46 @@ pub fn translate_compute_blobs(cs: &[u8], group: GroupSize) -> Result<Translatio
     // reaches the descriptor, because the container root signature that carries the
     // real kind is not modelled yet.
     translator.sprov.insert(0, translate::Prov::Uav(0));
+    // A recognised whole-wave section computes its value over 64 console lanes; on a 32-lane
+    // host the section's own instructions compute something else, so each recognised section is
+    // replaced by a call to the helper that re-derives it (task-33 slice 3). A section the
+    // simulation does not recognise is left alone: its instructions meet the ordinary rules and
+    // refuse there by name, which is the honest outcome for a sequence that is not understood.
+    for (ordinal, section) in crate::wave::analyse(&insts).into_iter().enumerate() {
+        let Ok(whole) = section.result else { continue };
+        let Some(close) = section.close else { continue };
+        let io = whole.io(ordinal);
+        let snippet = crate::wave_emit::try_emit_hlsl(&whole, &io, true).map_err(|e| {
+            Unsupported(format!(
+                "whole-wave section at instruction {}: {e}",
+                section.open
+            ))
+        })?;
+        translator.wave_snippets.push(snippet);
+        let call = translate::WaveCall {
+            text: crate::wave_emit::call_text_with(&whole, &io, "bx_group"),
+            input_vgpr: whole.input_vgpr,
+            result_vgpr: whole.result_vgpr,
+            close,
+        };
+        if let Some(reason) = translate::wave_live_out_refusal(&insts, section.open, &call) {
+            return Err(Unsupported(reason));
+        }
+        translator.wave_calls.insert(section.open, call);
+    }
+    // The helper's cross-half exchange assumes the console wave is one of the host group's
+    // consecutive 32-lane waves: lanes 0..31 and 32..63 must both be resident. A group that is not
+    // a multiple of 64 leaves `bx_wave64[wave ^ 1]` reading a slot no thread wrote.
+    if !translator.wave_calls.is_empty() {
+        let total = group.validate()?;
+        if total % 64 != 0 {
+            return Err(Unsupported(format!(
+                "a whole-wave section needs a thread group that is a multiple of the console's 64 \
+                 lanes, but the group ({}, {}, {}) is {total} threads",
+                group.x, group.y, group.z
+            )));
+        }
+    }
     translator.run(&insts)?;
     let cs_hlsl = build_cs(&translator, group)?;
     let layout: String = translator
