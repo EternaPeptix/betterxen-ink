@@ -21,7 +21,13 @@ use std::path::{Path, PathBuf};
 
 /// Shims loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32` (or shadowed by Wine builtin stubs in
 /// `system32`, which Windows searches before `WINEPATH`).
-pub const SYSTEM32_SHIMS: &[&str] = &["xgameruntime.dll", "GameInput.dll"];
+///
+/// `bx_shader_bridge.dll` is here for a different reason: `d3d12_xs.dll` loads it with an
+/// **absolute** path built from its own module path (`shader_gate.cpp`, `load_bridge`), i.e.
+/// beside `d3d12_xs.dll` in `system32`. Without this entry the bridge is only in
+/// `build-shims/bin`, so that load fails and every shader passes unclassified -- measured on a
+/// CrossOver host, where `test_shader_gate` then reported no `pass_dxil` records at all.
+pub const SYSTEM32_SHIMS: &[&str] = &["xgameruntime.dll", "GameInput.dll", "bx_shader_bridge.dll"];
 
 /// Returns true when `bytes` is a Wine `winebuild` fake-DLL placeholder stub in `system32`
 /// (`"MZ"` header, `"Wine builtin DLL\0"` at DOS offset `0x40`, and `"PE\0\0"` at `e_lfanew`).

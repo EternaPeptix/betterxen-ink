@@ -1309,6 +1309,7 @@ void init_config_and_logging() {
     if (GetEnvironmentVariableA(BX_ENV_LOG_LEVEL, buf, sizeof(buf)) > 0) {
         if (_stricmp(buf, "error") == 0) g_config.log_level = BX_LOG_ERROR;
         else if (_stricmp(buf, "warn") == 0) g_config.log_level = BX_LOG_WARN;
+        else if (_stricmp(buf, "info") == 0) g_config.log_level = BX_LOG_INFO;
         else if (_stricmp(buf, "trace") == 0) g_config.log_level = BX_LOG_TRACE;
     }
     if (GetEnvironmentVariableA(BX_ENV_TRACE_D3D, buf, sizeof(buf)) > 0 && buf[0] == '1') {
