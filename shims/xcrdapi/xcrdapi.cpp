@@ -540,12 +540,16 @@ CopyResult decompress_gdeflate(HANDLE file, const Request& request) {
 }
 
 CopyResult fulfill(HANDLE file, const Request& request) {
-    {
+    /* Diagnostics, off unless BX_DSTORAGE_TRACE=1: a record per request is a
+     * critical section and a WriteFile on the copy hot path, and at a few
+     * thousand requests a second it writes gigabytes (measured: 1.6 GB in 24
+     * minutes of the M5 soak) for information the trace flag already covers. */
+    if (dstorage_trace_enabled()) {
         char dbg[128];
         std::snprintf(dbg, sizeof(dbg), "fulfill: compression=%u size=%lu uncompressed=%lu",
                       request.compression, static_cast<unsigned long>(request.size),
                       static_cast<unsigned long>(request.uncompressed_size));
-        bx_log_emit(BX_LOG_WARN, "xcrdapi", "fulfill_probe", dbg);
+        bx_log_emit(BX_LOG_INFO, "xcrdapi", "fulfill_probe", dbg);
     }
     if (request.compression == compression_gdeflate) return decompress_gdeflate(file, request);
     if (request.compression == compression_lz) {
@@ -621,13 +625,13 @@ public:
         Entry entry{};
         entry.kind = Kind::request;
         entry.request = *request;
-        {
+        if (dstorage_trace_enabled()) {
             char dbg[160];
             std::snprintf(dbg, sizeof(dbg), "enqueue: req->compression=%u entry.compression=%u size=%lu uncompressed=%lu",
                           request->compression, entry.request.compression,
                           static_cast<unsigned long>(entry.request.size),
                           static_cast<unsigned long>(entry.request.uncompressed_size));
-            bx_log_emit(BX_LOG_WARN, "xcrdapi", "enqueue_probe", dbg);
+            bx_log_emit(BX_LOG_INFO, "xcrdapi", "enqueue_probe", dbg);
         }
         if (request->resource) request->resource->AddRef();
         // A compressed request reads its source through this file too, so the
@@ -1239,10 +1243,12 @@ private:
         const UINT compression = static_cast<UINT>(options.CompressionFormat);
         if (compression == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
             out->compression = compression_gdeflate; // decompressed on the CPU by the vendored decoder
-            char dbg[96];
-            std::snprintf(dbg, sizeof(dbg), "translate: compression=%u -> out->compression=%u, uncompressed=%lu",
-                          compression, out->compression, static_cast<unsigned long>(request->UncompressedSize));
-            bx_log_emit(BX_LOG_WARN, "xcrdapi", "translate_probe", dbg);
+            if (dstorage_trace_enabled()) {
+                char dbg[96];
+                std::snprintf(dbg, sizeof(dbg), "translate: compression=%u -> out->compression=%u, uncompressed=%lu",
+                              compression, out->compression, static_cast<unsigned long>(request->UncompressedSize));
+                bx_log_emit(BX_LOG_INFO, "xcrdapi", "translate_probe", dbg);
+            }
         } else if (compression != DSTORAGE_COMPRESSION_FORMAT_NONE) {
             BX_VTABLE_STUB_LOG("IDStorageQueue", kSlotEnqueueRequest,
                                compression == DSTORAGE_COMPRESSION_FORMAT_ZSTD ? "compression_zstd"
