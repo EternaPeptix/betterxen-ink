@@ -31,8 +31,14 @@ static int failures = 0;
     } while (0)
 
 int main() {
-    SetEnvironmentVariableA("BX_SHADER_CACHE", "console-cache-test");
-    CreateDirectoryA("console-cache-test", nullptr);
+    // Use a unique cache directory per run so a previous run's entries cannot
+    // turn the "first read must miss" assertion into a hit. Wine reuses low
+    // PIDs, so a timestamp is more reliable than GetCurrentProcessId().
+    char cache_dir[MAX_PATH];
+    std::snprintf(cache_dir, sizeof(cache_dir), "console-cache-test-%llu",
+                  static_cast<unsigned long long>(GetTickCount64()));
+    SetEnvironmentVariableA("BX_SHADER_CACHE", cache_dir);
+    CreateDirectoryA(cache_dir, nullptr);
 
     const char* source = "float4 main() : SV_Target0 { return float4(1,0,0,1); }";
     const size_t size = std::strlen(source);
@@ -41,6 +47,7 @@ int main() {
     CHECK(!path.empty(), "the cache path must be non-empty");
     CHECK(path.find(".ps.dxil") != std::string::npos, "the pixel-stage suffix must be used");
 
+    std::fprintf(stderr, "console_cache: path=%s\n", path.c_str());
     std::vector<uint8_t> out;
     CHECK(!console_cache_read(path, out), "the first read must miss");
 
