@@ -27,7 +27,15 @@ use std::path::{Path, PathBuf};
 /// beside `d3d12_xs.dll` in `system32`. Without this entry the bridge is only in
 /// `build-shims/bin`, so that load fails and every shader passes unclassified -- measured on a
 /// CrossOver host, where `test_shader_gate` then reported no `pass_dxil` records at all.
-pub const SYSTEM32_SHIMS: &[&str] = &["xgameruntime.dll", "GameInput.dll", "bx_shader_bridge.dll"];
+/// `XAudio2_9.dll` is here because Wine ships a built-in `xaudio2_9` (its system32 entry is a
+/// `"Wine builtin DLL"` placeholder), so a `LOAD_LIBRARY_SEARCH_SYSTEM32` load would otherwise
+/// reach Wine's engine. `SHIM_DLL_OVERRIDES` supplies the matching `native` preference.
+pub const SYSTEM32_SHIMS: &[&str] = &[
+    "xgameruntime.dll",
+    "GameInput.dll",
+    "bx_shader_bridge.dll",
+    "XAudio2_9.dll",
+];
 
 /// Returns true when `bytes` is a Wine `winebuild` fake-DLL placeholder stub in `system32`
 /// (`"MZ"` header, `"Wine builtin DLL\0"` at DOS offset `0x40`, and `"PE\0\0"` at `e_lfanew`).
@@ -602,9 +610,11 @@ mod tests {
         let (_t, shims, prefix) = setup("deps");
         let sys = system32_dir(&prefix);
         let staged = stage(&shims, &sys).unwrap();
-        assert_eq!(staged.len(), 4, "{staged:?}");
+        // Every SYSTEM32_SHIMS root plus the one shared dependency (bx_runtime_veh.dll).
+        assert_eq!(staged.len(), SYSTEM32_SHIMS.len() + 1, "{staged:?}");
         assert_eq!(fs::read(sys.join("bx_runtime_veh.dll")).unwrap(), b"veh v1");
         assert_eq!(fs::read(sys.join("gameinput.dll")).unwrap(), b"shim v1");
+        assert_eq!(fs::read(sys.join("xaudio2_9.dll")).unwrap(), b"shim v1");
         assert_eq!(
             fs::read(sys.join("bx_shader_bridge.dll")).unwrap(),
             b"shim v1"
