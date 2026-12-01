@@ -216,6 +216,10 @@ int check_compressed_rejection(Factory* factory) {
     const UINT formats[] = {compression_lz, compression_bcpack};
     constexpr UINT kFormats = sizeof(formats) / sizeof(formats[0]);
 
+    // compression_lz is now implemented (routed to the zlib inflate path), so it
+    // needs a valid zlib stream. compression_bcpack is still E_NOTIMPL.
+    static const unsigned char zlib_4bytes[] = {0x78, 0x9c, 0x73, 0x76, 0x71, 0x75, 0x03, 0x00, 0x02, 0xac, 0x01, 0x13};
+
     Com<Status> status;
     CHECK(factory->CreateStatusArray(kFormats, status_iid, status.out()) == S_OK);
     Com<Queue> queue;
@@ -225,6 +229,11 @@ int check_compressed_rejection(Factory* factory) {
 
     for (UINT i = 0; i < kFormats; ++i) {
         Request request{nullptr, 0, source, dests[i], 4, formats[i]};
+        if (formats[i] == compression_lz) {
+            request.source = zlib_4bytes;
+            request.size = sizeof(zlib_4bytes);
+            request.uncompressed_size = 4;
+        }
         CHECK(queue->EnqueueRequest(&request) == S_OK);
         CHECK(queue->EnqueueStatus(status.value, i) == S_OK);
     }
@@ -235,15 +244,22 @@ int check_compressed_rejection(Factory* factory) {
 
     for (UINT i = 0; i < kFormats; ++i) {
         const HRESULT hr = status->GetResult(i);
-        if (hr != E_NOTIMPL) {
-            std::fprintf(stderr, "xcrdapi: compression %u hr=0x%08lx\n", i, static_cast<unsigned long>(hr));
-            return 1;
+        if (formats[i] == compression_lz) {
+            // Implemented: valid zlib data decompresses to "CDEF".
+            CHECK(hr == S_OK);
+            CHECK(std::memcmp(dests[i], "CDEF", 4) == 0);
+        } else {
+            if (hr != E_NOTIMPL) {
+                std::fprintf(stderr, "xcrdapi: compression %u hr=0x%08lx\n", i, static_cast<unsigned long>(hr));
+                return 1;
+            }
+            CHECK(bytes_match(dests[i], unchanged, 4, "compressed"));
         }
-        CHECK(bytes_match(dests[i], unchanged, 4, "compressed"));
     }
     ErrorRecord error{};
     CHECK(queue->RetrieveErrorRecord(&error) == S_OK);
-    CHECK(error.failure_count == kFormats && error.first_error == E_NOTIMPL);
+    // compression_lz now succeeds; only compression_bcpack fails (E_NOTIMPL).
+    CHECK(error.failure_count == 1 && error.first_error == E_NOTIMPL);
     CHECK(queue->Close() == S_OK);
     return 0;
 }
@@ -979,6 +995,9 @@ int check_public_interfaces(const WCHAR* path, const char* contents) {
         DSTORAGE_REQUEST compressed = memory_to_memory(kUnequalPages, compressed_dest, sizeof(kUnequalPages));
         compressed.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
         compressed.UncompressedSize = kPlain;
+        // memory_to_memory sets Destination.Memory.Size to the *compressed* source
+        // size; a GDeflate request's destination must hold the *uncompressed* bytes.
+        compressed.Destination.Memory.Size = kPlain;
         compressed_queue->EnqueueRequest(&compressed);
         compressed_queue->EnqueueStatus(compressed_status.value, 0);
         compressed_queue->EnqueueSetEvent(done.handle);
@@ -1153,7 +1172,11 @@ int main() {
     ErrorRecord error{};
     CHECK(queue->RetrieveErrorRecord(&error) == S_OK && error.failure_count == 0);
     Request past_end{file.value, sizeof(contents), nullptr, first.data(), 1, 0};
-    Request compressed{nullptr, 0, first.data(), copied.data(), 4, compression_lz};
+    // zlib compression of "CDEF" (RFC 1950): 0x78 0x9c ... 12 bytes.
+    // compression_lz is routed to the zlib inflate path (matching upstream).
+    static const unsigned char zlib_cdef[] = {0x78, 0x9c, 0x73, 0x76, 0x71, 0x75, 0x03, 0x00, 0x02, 0xac, 0x01, 0x13};
+    Request compressed{nullptr, 0, zlib_cdef, copied.data(), sizeof(zlib_cdef), compression_lz};
+    compressed.uncompressed_size = 4;
     CHECK(queue->EnqueueRequest(&past_end) == S_OK);
     CHECK(queue->EnqueueRequest(&compressed) == S_OK);
     CHECK(queue->EnqueueStatus(status.value, 0) == S_OK);
@@ -1166,7 +1189,10 @@ int main() {
     CHECK(status->GetResult(0) == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF));
     CHECK(status->GetResult(1) == S_OK);
     CHECK(queue->RetrieveErrorRecord(&error) == S_OK);
-    CHECK(error.failure_count == 2 && error.first_error == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF));
+    std::fprintf(stderr, "xcrdapi: error.failure_count=%llu first_error=0x%08lx (want 1 / 0x%08lx)\n",
+                 (unsigned long long)error.failure_count, (unsigned long)error.first_error,
+                 (unsigned long)HRESULT_FROM_WIN32(ERROR_HANDLE_EOF));
+    CHECK(error.failure_count == 1 && error.first_error == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF));
     CHECK(queue->RetrieveErrorRecord(&error) == S_OK && error.failure_count == 0);
     CHECK(queue->EnqueueRequest(&copy) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
     QueueInfo info{};

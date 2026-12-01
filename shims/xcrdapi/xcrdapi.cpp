@@ -423,7 +423,9 @@ CopyResult copy_staged(HANDLE file, const Request& request) {
 }
 
 HRESULT inflate_request(HANDLE file, const Request& request) {
-    if (!request.destination || !request.uncompressed_size || request.size >= request.uncompressed_size) return E_INVALIDARG;
+    // Note: `size >= uncompressed_size` is NOT an error — zlib's header+checksum
+    // overhead can make a tiny payload's compressed form larger than the original.
+    if (!request.destination || !request.uncompressed_size) return E_INVALIDARG;
     auto* compressed = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, request.size));
     if (!compressed) return E_OUTOFMEMORY;
     HRESULT hr = read_bytes(file, request.file_offset, compressed, request.source, request.size);
@@ -479,7 +481,7 @@ CopyResult fulfill_traced(HANDLE file, const Request& request) {
 }
 
 CopyResult fulfill_request(HANDLE file, const Request& request) {
-    if (request.compression == compression_zlib) {
+    if (request.compression == compression_zlib || request.compression == compression_lz) {
         if (request.resource) return {E_NOTIMPL, false};
         return {inflate_request(file, request), false};
     }
@@ -518,6 +520,12 @@ CopyResult decompress_gdeflate(HANDLE file, const Request& request) {
     if (FAILED(read_hr)) return {read_hr, false};
     if (!bx::gdeflate::decompress(compressed.data.get(), compressed.size, plain.data.get(),
                                   request.uncompressed_size)) {
+        char dbg[160];
+        std::snprintf(dbg, sizeof(dbg), "gdeflate decompress failed: compressed=%lu uncompressed=%lu source=%p file=%p",
+                      static_cast<unsigned long>(compressed.size),
+                      static_cast<unsigned long>(request.uncompressed_size),
+                      request.source, static_cast<void*>(file));
+        bx_log_emit(BX_LOG_WARN, "xcrdapi", "gdeflate_probe", dbg);
         return {E_DSTORAGE_DECOMPRESSION_ERROR, false};
     }
 
@@ -532,6 +540,13 @@ CopyResult decompress_gdeflate(HANDLE file, const Request& request) {
 }
 
 CopyResult fulfill(HANDLE file, const Request& request) {
+    {
+        char dbg[128];
+        std::snprintf(dbg, sizeof(dbg), "fulfill: compression=%u size=%lu uncompressed=%lu",
+                      request.compression, static_cast<unsigned long>(request.size),
+                      static_cast<unsigned long>(request.uncompressed_size));
+        bx_log_emit(BX_LOG_WARN, "xcrdapi", "fulfill_probe", dbg);
+    }
     if (request.compression == compression_gdeflate) return decompress_gdeflate(file, request);
     if (request.compression == compression_lz) {
         /* DSTORAGE_COMPRESSION_LZ with no uncompressed_size is a stored
@@ -603,7 +618,17 @@ public:
             || (request->compression == compression_gdeflate && !request->uncompressed_size)) {
             return E_INVALIDARG;
         }
-        Entry entry{Kind::request, *request};
+        Entry entry{};
+        entry.kind = Kind::request;
+        entry.request = *request;
+        {
+            char dbg[160];
+            std::snprintf(dbg, sizeof(dbg), "enqueue: req->compression=%u entry.compression=%u size=%lu uncompressed=%lu",
+                          request->compression, entry.request.compression,
+                          static_cast<unsigned long>(entry.request.size),
+                          static_cast<unsigned long>(entry.request.uncompressed_size));
+            bx_log_emit(BX_LOG_WARN, "xcrdapi", "enqueue_probe", dbg);
+        }
         if (request->resource) request->resource->AddRef();
         // A compressed request reads its source through this file too, so the
         // handle must be retained for it as well; otherwise the decompressor
@@ -1214,6 +1239,10 @@ private:
         const UINT compression = static_cast<UINT>(options.CompressionFormat);
         if (compression == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE) {
             out->compression = compression_gdeflate; // decompressed on the CPU by the vendored decoder
+            char dbg[96];
+            std::snprintf(dbg, sizeof(dbg), "translate: compression=%u -> out->compression=%u, uncompressed=%lu",
+                          compression, out->compression, static_cast<unsigned long>(request->UncompressedSize));
+            bx_log_emit(BX_LOG_WARN, "xcrdapi", "translate_probe", dbg);
         } else if (compression != DSTORAGE_COMPRESSION_FORMAT_NONE) {
             BX_VTABLE_STUB_LOG("IDStorageQueue", kSlotEnqueueRequest,
                                compression == DSTORAGE_COMPRESSION_FORMAT_ZSTD ? "compression_zstd"
