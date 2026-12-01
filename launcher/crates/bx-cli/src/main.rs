@@ -150,7 +150,53 @@ fn cmd_doctor() -> ExitCode {
             .as_deref()
             .unwrap_or("missing (brew install mingw-w64)")
     );
+    report_slow_state_causes(mem_bytes);
     ExitCode::SUCCESS
+}
+
+/// Report the two host conditions that produce a measured 3-4x slowdown that is not the
+/// shim's fault, without changing either one.
+///
+/// Both come from an independently measured console-on-Apple-Silicon stack (see
+/// `docs/research/victory-halfwave-adaptation-audit.md`): macOS evicting wired GPU memory
+/// inside the driver's submit call (kernel log `FAILED To Free`), and App Nap throttling a
+/// covered window. Neither is diagnosable from inside a guest process, so `doctor` reports
+/// the host setting and the exact log predicate to check afterwards.
+fn report_slow_state_causes(mem_bytes: u64) {
+    let wire_limit: u64 = run_capture("sysctl", &["-n", "vm.global_user_wire_limit"])
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    println!();
+    println!("=== Slow-run causes (read-only; nothing is changed) ===");
+    if wire_limit > 0 {
+        println!(
+            "vm.global_user_wire_limit : {} GiB{}",
+            wire_limit / (1024 * 1024 * 1024),
+            if mem_bytes > 0 && wire_limit == mem_bytes {
+                " (= all physical memory)"
+            } else {
+                ""
+            }
+        );
+    } else {
+        println!("vm.global_user_wire_limit : not reported by this kernel");
+    }
+    let app_nap = run_capture("defaults", &["read", "-g", "NSAppSleepDisabled"])
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|| "unset".into());
+    println!("NSAppSleepDisabled        : {app_nap} (unset means App Nap is on)");
+    println!("After a run that got slow, tell the two causes apart with:");
+    println!(
+        "  /usr/bin/log show --last 30m --predicate \'process == \"kernel\" AND eventMessage \
+         CONTAINS \"FAILED To Free\"\' | grep -c \"FAILED To Free\""
+    );
+    println!(
+        "  /usr/bin/log show --last 30m --predicate \'process == \"runningboardd\" AND \
+         eventMessage CONTAINS \"Set AppNap state\"\' | grep -c \"cpu:Y\""
+    );
+    println!("A non-zero first count means the GPU driver evicted the title\'s wired memory;");
+    println!("a non-zero second means macOS throttled the window. See");
+    println!("docs/testing/slow-runs.md for what each one means and the trade-offs.");
 }
 
 /// One preflight requirement: its name and what was found, or why it is not met.
