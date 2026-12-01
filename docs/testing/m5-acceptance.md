@@ -50,7 +50,7 @@ PASS test_m5_soak ... pso_set=8 pso_churn=0 retained_per_pso=266 B covered=d3d12
 30.3 million iterations over two hours with **0.50 MiB** of growth — **6.9e-5 MiB/s**, against the **0.458 MiB/s**
 the fixture measured while it still created a PSO every iteration (a model no title uses; the rate is what grows
 without bound there, not here). The earlier 600 s failure was the fixture's model, not
-the engine; `-- --pso-churn -- --seconds 600` still reproduces it (at 60 s the churn run passes at
+the engine; `-- --seconds 600 --pso-churn` still reproduces it (at 60 s the churn run passes at
 29.05 MiB — the drift needs roughly two minutes to cross the bound), and the retention is reported as
 its own ungated number (`retained_per_pso`, ~266 B here) because it is sample-size dependent.
 
