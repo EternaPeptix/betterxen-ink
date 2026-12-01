@@ -143,6 +143,25 @@ pub struct Inst {
     pub mods: Mods,
     /// SDWA or DPP extension word. Its real first source is in that word, not in `ops`.
     pub ext: Option<Extension>,
+    /// MIMG in the NSA (non-sequential address) encoding: the address VGPRs after the first, one
+    /// per byte of the extra words. Empty when the addresses are one contiguous range (`ops[1]`).
+    /// Adopted from upstream #778 (`7433aa14`).
+    pub nsa: Vec<u16>,
+}
+
+impl Inst {
+    /// The VGPR holding address `k` of an image instruction: `ops[1]` and the ones after it, or,
+    /// in the NSA encoding, the first address in `ops[1]` and the rest from the NSA words.
+    pub fn address(&self, k: usize) -> Option<u16> {
+        let (first, count) = self.ops.get(1)?.vgpr()?;
+        if k == 0 {
+            return Some(first);
+        }
+        if self.nsa.is_empty() {
+            return (k < usize::from(count)).then(|| first + k as u16);
+        }
+        self.nsa.get(k - 1).copied()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +358,7 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
     };
     let mut mods = Mods::default();
     let mut ops = Vec::new();
+    let mut nsa_addresses: Vec<u16> = Vec::new();
     let mut first_src = 0;
     let named = |table: Table, format: Format, op: u32| {
         lookup(table, op as u16).ok_or(DecodeError::UnknownOpcode {
@@ -700,7 +720,17 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
                     mods.dmask.count_ones().max(1) as u8
                 };
                 ops.push(vgpr(bits(w1, 8, 8), data + u8::from(mods.tfe)));
-                ops.push(vgpr(bits(w1, 0, 8), address_count(name, mods.dim)));
+                let addresses = address_count(name, mods.dim);
+                ops.push(vgpr(bits(w1, 0, 8), addresses));
+                if nsa > 0 {
+                    // The addresses after the first are listed one per byte in the NSA words.
+                    for k in 0..usize::from(addresses).saturating_sub(1) {
+                        if k / 4 >= nsa {
+                            return Err(DecodeError::Truncated { at });
+                        }
+                        nsa_addresses.push(bits(word(2 + k / 4)?, 8 * (k % 4) as u32, 8) as u16);
+                    }
+                }
                 ops.push(Operand::Sgpr {
                     n: (bits(w1, 16, 5) * 4) as u16,
                     count: if mods.r128 { 4 } else { 8 },
@@ -848,6 +878,7 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
         first_src,
         mods,
         ext,
+        nsa: nsa_addresses,
     })
 }
 
@@ -966,6 +997,15 @@ impl fmt::Display for Inst {
             };
             let neg = matches!(self.format, Format::Vop3) && s < 3 && m.neg & (1 << s) != 0;
             let abs = matches!(self.format, Format::Vop3) && s < 3 && m.abs & (1 << s) != 0;
+            if i == 1 && self.format == Format::Mimg && !self.nsa.is_empty() {
+                // NSA addresses, as LLVM prints them: [v4, v7]
+                write!(f, "[v{}", op.vgpr().map_or(0, |(n, _)| n))?;
+                for v in &self.nsa {
+                    write!(f, ", v{v}")?;
+                }
+                f.write_str("]")?;
+                continue;
+            }
             match (neg, abs) {
                 (true, true) => write!(f, "-|{op}|")?,
                 (true, false) => write!(f, "-{op}")?,

@@ -115,6 +115,8 @@ e8eb2008 80000004 | tbuffer_load_format_xyzw v[0:3], v4, s[0:3], 0 format:[BUF_F
 f0800f08 00820004 | image_sample v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D
 f0800808 00820004 | image_sample v0, v[4:5], s[8:15], s[16:19] dmask:0x8 dim:SQ_RSRC_IMG_2D
 f09c0308 00820002 | image_sample_lz v[0:1], v[2:3], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D
+f080010a 01250304 00000007 | image_sample  v3, [v4, v7], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D
+f09c0712 00820004 00000209 | image_sample_lz  v[0:2], [v4, v9, v2], s[8:15], s[16:19] dmask:0x7 dim:SQ_RSRC_IMG_3D
 f80008cf 03020100 | exp pos0, v0, v1, v2, v3 done
 f800180f 03020100 | exp mrt0, v0, v1, v2, v3 done vm
 f8000001 00000000 | exp mrt0, v0, off, off, off

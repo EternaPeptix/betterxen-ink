@@ -232,6 +232,38 @@ fn ps_with(words: &[u32]) -> Result<String, String> {
     gfx10_translate::translate::build_ps(&t, &[]).map_err(|e| e.0)
 }
 
+/// Image instructions in the NSA (non-sequential address) encoding list the address VGPRs after
+/// the first one byte each in an extra word, so the addresses need not be consecutive registers
+/// (RDNA 2 ISA, MIMG NSA; fix adopted from upstream #778). A 2D sample's s,t come from v4, v7 —
+/// not v[4:5], which is what a contiguous read would use. The texture provenance is inserted
+/// directly, because the point of the test is the coordinates the translator reads.
+#[test]
+fn image_sample_reads_nsa_addresses() {
+    // image_sample v3, [v4, v7], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D
+    // exp mrt0, v3, off, off, off done; s_endpgm. Words from llvm-mc (gfx1030).
+    let insts = decode(&words(
+        "f080010a 01250304 00000007 f8000801 03000000 bf810000",
+    ))
+    .unwrap();
+    assert_eq!(
+        insts[0].to_string(),
+        "image_sample v3, [v4, v7], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D"
+    );
+    let mut t = Translator::new(Stage::Pixel);
+    t.sprov
+        .insert(20, gfx10_translate::translate::Prov::Texture(1));
+    t.run(&insts).unwrap_or_else(|e| panic!("{e}"));
+    let ps = gfx10_translate::translate::build_ps(&t, &[]).unwrap();
+    assert!(
+        ps.contains("tex1.Sample(smp0, float2(asfloat(v4), asfloat(v7)))"),
+        "the coordinates are the registers the encoding lists:\n{ps}"
+    );
+    assert!(
+        !ps.contains("asfloat(v5)"),
+        "a contiguous read would have sampled v[4:5]:\n{ps}"
+    );
+}
+
 /// A backward `s_branch` loop: `s_branch -3` at dword 2 targets dword 0.
 /// **Before this change** it refused with `instruction 's_branch -3'`.
 #[test]
