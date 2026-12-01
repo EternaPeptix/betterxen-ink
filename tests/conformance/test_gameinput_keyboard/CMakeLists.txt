@@ -1,0 +1,2 @@
+add_executable(test_gameinput_keyboard main.cpp)
+target_link_libraries(test_gameinput_keyboard PRIVATE kernel32 user32 uuid)
