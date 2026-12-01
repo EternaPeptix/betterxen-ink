@@ -25,7 +25,10 @@ pub mod wave;
 pub mod wave_emit;
 
 pub use decode::{Format, Inst, Operand, decode};
-pub use translate::{GroupSize, Stage, Translation, Unsupported, build_cs, translate_pair};
+pub use translate::{
+    GroupSize, RootKind, RootLayout, RootParameter, Stage, Translation, Unsupported, build_cs,
+    translate_pair, translate_pair_rooted,
+};
 
 /// Translate one **compute** container to HLSL.
 ///
