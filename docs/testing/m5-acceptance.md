@@ -29,8 +29,10 @@ a skip is not a pass.
 
 Apple M3 Max, 64 GiB, macOS 26.5.1, CrossOver 26.3.0, D3DMetal 3.0: **5 ok, exit 0**; the shim set
 is **18 PE32+ DLLs / 118 exact exports**. `test_audio_playback` measured **max_delta 1.524e-05**
-against the generated sine (PCM16 quantisation), peak 0.5, and passes a heap-growth gate that has a
-negative control.
+against the generated sine (PCM16 quantisation), peak 0.5, and passes a heap-growth gate whose
+**negative control was a one-off source edit** — the queue free was disabled by hand, measuring
+524,288 bytes of growth and failing the gate. There is **no flag** for it, so the control is
+reproducible by editing the shim, not by re-running with an option; the gate itself runs every time.
 
 ## Where M5 stands
 
