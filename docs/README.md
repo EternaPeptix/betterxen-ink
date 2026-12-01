@@ -29,6 +29,7 @@
 - [Upstream Take Inventory (2026-11-29)](research/upstream-take-inventory-2026-11-29.md) — What on upstream `main` is worth taking into our fork, with the XG rewrite flagged as a regression risk.
 - [M3](testing/m3-acceptance.md), [M4](testing/m4-acceptance.md) and [M5](testing/m5-acceptance.md) acceptance runners — what each milestone receipt runs, how to reproduce it, and what each receipt does **not** show.
 - [Diagnosing a Run That Got Slow](testing/slow-runs.md) — The two measured host causes (GPU wired-memory eviction, App Nap), how to tell them apart from the kernel log, and why `bx-cli` only reports them.
+- [Lowering WaveSize(64) to 32 Lanes: Design Note](research/wave64-lowering-design.md) — Three problems (whole-wave reductions, lockstep loops, everything else), where the code goes, how it would be evidenced, and why refusal stays the fallback.
 - [VIctory / Halfwave Adaptation Audit (2026-12-01)](research/victory-halfwave-adaptation-audit.md) — What a comparable GPL-3.0 console-on-Apple-Silicon stack does differently, ranked by value to us (wave64 lowering instead of refusal, host slow-state diagnosis, `RTS0` root signatures), with the licence/provenance rule for any port.
 - [Public Technical References](research/sources.md), [Xbox GDK Notes](research/xbox-gdk.md), [RDNA 2 Notes](research/rdna2.md), and [Shader Containers](research/shader-containers.md) — Public specification references for shim and shader work.
 
