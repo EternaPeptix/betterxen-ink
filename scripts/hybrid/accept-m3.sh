@@ -120,7 +120,7 @@ done
 # Recorded separately from the ordered run, as docs/testing/d3d12-multiqueue.md requires.
 if [ -f "$BIN/d3d12-multiqueue.exe" ]; then
     "$ROOT/target/release/bx-cli" run --bottle "$BOTTLE" --backend "$BACKEND" \
-        --shims "$BIN" --log "$LOG" --exe "$BIN/d3d12-multiqueue.exe" --omit-compute-wait \
+        --shims "$BIN" --log "$LOG" --exe "$BIN/d3d12-multiqueue.exe" -- --omit-compute-wait \
         >"$OUT/d3d12-multiqueue-missing-wait.out" 2>&1
     status=$?
     case $status in
