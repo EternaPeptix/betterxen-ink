@@ -56,9 +56,13 @@ if [ ! -x "$ROOT/target/release/bx-cli" ] || [ -n "$RUST_SOURCES" ]; then
         { echo "FAIL build runner; see $OUT/build-runner.log" >&2; exit 1; }
 fi
 # The same trap for the shim set: a stale build-shims/bin tests the old DLLs.
-SHIM_SOURCES=$(find "$ROOT/shims" "$ROOT/abi" -newer "$BIN/d3d12_xs.dll" 2>/dev/null | head -1)
-if [ -n "$SHIM_SOURCES" ]; then
-    echo "note: shims are older than their sources; run scripts/build-shims.sh first"
+# Compare the newest built DLL against the newest shim/abi source: testing against
+# one representative DLL produced a false warning after a rebuild that did not
+# relink it, and could let stale DLLs through.
+NEWEST_DLL=$(ls -t "$BIN"/*.dll 2>/dev/null | head -1)
+NEWEST_SRC=$(find "$ROOT/shims" "$ROOT/abi" \( -name '*.cpp' -o -name '*.h' -o -name '*.def' \) -newer "$NEWEST_DLL" 2>/dev/null | head -1)
+if [ -n "$NEWEST_SRC" ]; then
+    echo "note: $NEWEST_SRC is newer than $NEWEST_DLL; run scripts/build-shims.sh first"
 fi
 
 failed=0

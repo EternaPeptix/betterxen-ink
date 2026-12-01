@@ -58,6 +58,9 @@ const DIAGNOSTIC_ENV_ALLOWLIST: &[&str] = &[
     // is a non-negative second count, never a secret.
     "BX_SOAK_SECONDS",
     "BX_CONSOLE_SHADERS",
+    // The xcrdapi per-request probe switch (#121). 0/1 only: it gates diagnostic
+    // logging, never addressing, so it carries nothing sensitive.
+    "BX_DSTORAGE_TRACE",
     "BX_VEH_AV_CONTEXT",
     "BX_VEH_AV_ALL",
     "BX_VEH_WATCH",
@@ -2723,6 +2726,29 @@ sub setup_bottle_wineprefix {
         assert!(!child.contains_key("BX_VEH_UNKNOWN"));
         assert!(!child.contains_key("BX_LOG_FILE"));
         assert!(!child.contains_key("GH_TOKEN"));
+    }
+
+    /// Every diagnostic switch the shims read must survive the isolated child
+    /// environment, or the switch is unreachable through the sanctioned runner
+    /// (the reviewer of #121 measured `BX_DSTORAGE_TRACE=1` being stripped, so
+    /// the probe gating looked like "the probes are gone" either way).
+    #[test]
+    fn isolated_env_passes_the_diagnostic_switches_the_shims_read() {
+        let names = [
+            "BX_LOG_LEVEL",
+            "BX_CONSOLE_SHADERS",
+            "BX_DSTORAGE_TRACE",
+            "BX_SOAK_SECONDS",
+        ];
+        let host: BTreeMap<&str, &str> = names.iter().map(|n| (*n, "1")).collect();
+        let child = collect_isolated_host_env(|k| host.get(k).map(|s| (*s).to_string()));
+        for name in names {
+            assert_eq!(
+                child.get(name).map(String::as_str),
+                Some("1"),
+                "{name} must reach the guest"
+            );
+        }
     }
 
     #[test]
