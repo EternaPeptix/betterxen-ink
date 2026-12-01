@@ -398,9 +398,22 @@ int main(int argc, char **argv) {
     direct_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     direct_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     direct_list->DrawInstanced(3, 1, 0, 0);
-    barrier(direct_list, target, D3D12_RESOURCE_STATE_RENDER_TARGET,
-        D3D12_RESOURCE_STATE_COPY_SOURCE);
-    copy_texture(direct_list, target, readback, false);
+    if (omit_compute_wait) {
+        // Negative control: copy the render target. ps_main samples the SRV
+        // (FXC cannot compile RWTexture2D.Load), so target holds the unmodified
+        // source, not the compute output — the missing COMPUTE wait is
+        // guaranteed to produce a mismatch, which is what the control proves.
+        barrier(direct_list, target, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy_texture(direct_list, target, readback, false);
+    } else {
+        // Ordered: the byte-exact readback comes from the compute UAV, copied
+        // after DIRECT Wait(COMPUTE). ps_main samples the SRV, so target would
+        // not contain the compute output.
+        barrier(direct_list, uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy_texture(direct_list, uav, readback, false);
+    }
     API(direct_list->Close(), "Close DIRECT list");
     execute(direct_queue, direct_list);
     API(direct_queue->Signal(direct_fence, 1), "DIRECT Signal");
