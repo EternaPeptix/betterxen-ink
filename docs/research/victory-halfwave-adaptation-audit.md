@@ -75,6 +75,17 @@ Silicon through Wine + Rosetta 2 + D3DMetal — but at different scales and with
   shader hash, exposure pacing). These tune one title's rendering; our equivalents belong in a
   per-title profile, not in a conformance shim.
 
+## Status in this tree (updated 1 Dec 2026)
+
+| Item | State |
+| --- | --- |
+| 1. Wave64 lowering instead of refusal | **In progress.** [Design note](wave64-lowering-design.md). Slice 1 (#119) recognises whole-wave reductions and prefixes from decoded GFX10.3 by symbolic 64-lane simulation, refusing anything it cannot model **by instruction name**. Slice 2 (#124) emits the corresponding HLSL — `WaveActive*` over the half, a `groupshared` exchange, a group barrier, then the fold with the other half — for reductions of `AddU/AddF/MinU/MaxU/MinI/MaxI/MinF/MaxF/Or/And/Xor` and prefixes of `AddU/AddF`, refusing `v_add_f16` low halves, other prefixes, non-32-lane hosts and non-64-lane waves. **Nothing is wired in**: `translate_pair` does not call either slice and the gate still refuses wave64, so no pipeline passes that did not before. The emitted HLSL has not been compiled (no DXC here). |
+| 2. Host slow-state diagnosis | **Done.** `bx-cli doctor` reports `vm.global_user_wire_limit` and `NSAppSleepDisabled` and prints both log predicates, read-only; [docs/testing/slow-runs.md](../testing/slow-runs.md) explains the two causes and states that this project has **not** reproduced the source's experiments. |
+| 3. `RTS0` root-signature semantics | **Not started.** `gfx10-translate` has no root model, so `bx_shader_translate_pair_rooted` stays `UNSUPPORTED` and `bx-cli shader translate` has no `--root`. |
+| 4. Linked (pipeline-level) shader cache | **Implemented, verification pending** (see the `console_shaders` linked-cache entry in `CHANGELOG.md`): one `.pair.dxil` entry keyed on both stages' HLSL plus the layout, read before any per-stage lookup, with per-stage entries still written. |
+| 5. Per-barrier descriptor census | **Not started.** |
+| 6. Row-band parallel detiling | **Not started.** |
+
 ## Licence and provenance
 
 Both projects are GPL-3.0(-or-later), so code could be ported with attribution. BetterXen's rule

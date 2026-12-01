@@ -265,8 +265,15 @@ bool console_linked_cache_read(const std::string& path, std::vector<uint8_t>& vs
     if (!ok) {
         vs_out.clear();
         ps_out.clear();
+        return false;
     }
-    return ok;
+    /* Both stages came from disk: the per-stage counter keeps its meaning (so a linked
+     * hit cannot look like a free pipeline in `bx-cli trace`), and the linked counter
+     * makes this cache's own effect measurable. */
+    ++g_from_cache;
+    ++g_from_cache;
+    ++g_linked_hits;
+    return true;
 }
 
 void console_linked_cache_store(const std::string& path, const void* vs, size_t vs_size,
@@ -404,11 +411,6 @@ bool console_translate_and_compile(const D3D12_SHADER_BYTECODE& vs,
         translation.vs_hlsl, translation.vs_hlsl_len, translation.ps_hlsl,
         translation.ps_hlsl_len, translation.layout, translation.layout_len);
     if (console_linked_cache_read(linked, vs_dxil, ps_dxil)) {
-        /* Two stages came from disk, so the counter keeps its per-stage meaning and a
-         * linked hit cannot look like a free pipeline in `bx-cli trace`'s summary. */
-        ++g_from_cache;
-        ++g_from_cache;
-        ++g_linked_hits;
         t.release(&translation);
         console_log_once("console_pair_cache_hit", BX_LOG_INFO,
                          "the linked pair cache answered before compilation");
