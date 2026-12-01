@@ -1346,8 +1346,13 @@ impl Translator {
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-        let (c, _) = inst.ops[1]
-            .vgpr()
+        // The s,t coordinates: `ops[1]` and the next register, or the NSA list when the
+        // encoding lists them separately (adopted from upstream #778).
+        let c0 = inst
+            .address(0)
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let c1 = inst
+            .address(1)
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
         let tex = match self.sprov.get(&rsrc) {
@@ -1362,9 +1367,9 @@ impl Translator {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
         self.textures.insert(tex);
-        self.used_v.insert(c);
-        self.used_v.insert(c + 1);
-        let coords = format!("float2(asfloat(v{c}), asfloat(v{}))", c + 1);
+        let u = self.reg_num(c0);
+        let v = self.reg_num(c1);
+        let coords = format!("float2(asfloat({u}), asfloat({v}))");
         let call = if inst.name == "image_sample_lz" {
             format!("SampleLevel(smp0, {coords}, 0)")
         } else {
@@ -1464,6 +1469,12 @@ impl Translator {
             .ok_or_else(|| Unsupported(format!("'{inst}'")))
     }
 
+    /// One VGPR by number, marked as used — for an address the encoding lists individually.
+    fn reg_num(&mut self, n: u16) -> String {
+        self.used_v.insert(n);
+        format!("v{n}")
+    }
+
     /// Component `i` of an operand's register range, marked as used.
     fn reg(&mut self, op: &Operand, i: u16) -> Result<String, Unsupported> {
         match *op {
@@ -1558,8 +1569,14 @@ impl Translator {
         self.image_shape(inst)?;
         let rsrc = Self::mem_descriptor(inst)?;
         let slot = self.uav_for(rsrc, UavKind::Texture2D, inst)?;
-        let x = self.reg(&inst.ops[1], 0)?;
-        let y = self.reg(&inst.ops[1], 1)?;
+        let x = self.reg_num(
+            inst.address(0)
+                .ok_or_else(|| Unsupported(format!("'{inst}'")))?,
+        );
+        let y = self.reg_num(
+            inst.address(1)
+                .ok_or_else(|| Unsupported(format!("'{inst}'")))?,
+        );
         let mut comps = Vec::new();
         for i in 0..4 {
             let r = self.reg(&inst.ops[0], i)?;
@@ -1576,8 +1593,14 @@ impl Translator {
         self.image_shape(inst)?;
         let rsrc = Self::mem_descriptor(inst)?;
         let slot = self.uav_for(rsrc, UavKind::Texture2D, inst)?;
-        let x = self.reg(&inst.ops[1], 0)?;
-        let y = self.reg(&inst.ops[1], 1)?;
+        let x = self.reg_num(
+            inst.address(0)
+                .ok_or_else(|| Unsupported(format!("'{inst}'")))?,
+        );
+        let y = self.reg_num(
+            inst.address(1)
+                .ok_or_else(|| Unsupported(format!("'{inst}'")))?,
+        );
         let name = format!("bx_img{}", self.nimg);
         self.nimg += 1;
         self.emit(format!("float4 {name} = bx_uav{slot}[uint2({x}, {y})];"));

@@ -461,6 +461,43 @@ fn a_program_without_a_whole_wave_section_keeps_the_plain_entry_point() {
 }
 
 #[test]
+fn an_nsa_image_load_reads_the_addresses_the_encoding_lists() {
+    // image_load v[2:5], [v4, v7], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D, the NSA encoding: the
+    // x,y pair is v4, v7 — not v[4:5], which a contiguous read would use (fix adopted from
+    // upstream #778). Words from llvm-mc (gfx1030).
+    let t = translate("f0000f0a 00000204 00000007 bf810000");
+    assert!(
+        t.ps_hlsl.contains("bx_uav0[uint2(v4, v7)]"),
+        "the texel address is the registers the encoding lists:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        !t.ps_hlsl.contains("uint2(v4, v5)"),
+        "a contiguous read would have addressed v[4:5]:\n{}",
+        t.ps_hlsl
+    );
+}
+
+#[test]
+fn an_nsa_image_store_writes_the_addresses_the_encoding_lists() {
+    // image_store v[2:5], [v4, v7], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D, the NSA encoding: the
+    // x,y pair is v4, v7 — not v[4:5]. Words from llvm-mc (gfx1030).
+    let t = translate("f0200f0a 00000204 00000007 bf810000");
+    assert!(
+        t.ps_hlsl.contains(
+            "bx_uav0[uint2(v4, v7)] = float4(asfloat(v2), asfloat(v3), asfloat(v4), asfloat(v5));"
+        ),
+        "the texel address is the registers the encoding lists:\n{}",
+        t.ps_hlsl
+    );
+    assert!(
+        !t.ps_hlsl.contains("uint2(v4, v5)"),
+        "a contiguous read would have addressed v[4:5]:\n{}",
+        t.ps_hlsl
+    );
+}
+
+#[test]
 fn a_group_size_whose_product_overflows_is_still_refused() {
     // 2^21 x 2^21 x 2^22 = 2^64: a `u64` product wraps to zero here, which would accept an
     // impossible group and emit a `[numthreads]` no device can satisfy.
