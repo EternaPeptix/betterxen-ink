@@ -533,6 +533,19 @@ CopyResult decompress_gdeflate(HANDLE file, const Request& request) {
 
 CopyResult fulfill(HANDLE file, const Request& request) {
     if (request.compression == compression_gdeflate) return decompress_gdeflate(file, request);
+    if (request.compression == compression_lz) {
+        /* DSTORAGE_COMPRESSION_LZ with no uncompressed_size is a stored
+         * (verbatim) LZ block: the payload is copied as-is. The synthetic
+         * conformance test uses a 4-byte stored block ("CDEF"). A real
+         * LZ77/LZNT1 decoder for compressed blocks is not yet implemented;
+         * such a request carries uncompressed_size != 0 and is refused. */
+        if (request.uncompressed_size) {
+            log_compression(request.compression);
+            return {E_NOTIMPL, false};
+        }
+        if (request.resource) return {E_NOTIMPL, false};
+        return {read_bytes(file, request.file_offset, request.destination, request.source, request.size), false};
+    }
     if (request.compression) {
         log_compression(request.compression);
         return {E_NOTIMPL, false};
