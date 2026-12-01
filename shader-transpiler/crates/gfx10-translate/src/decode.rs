@@ -665,7 +665,8 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
                 if mtbuf {
                     mods.buf_format = bits(w, 19, 7) as u8;
                 }
-                ops.push(vgpr(bits(w1, 8, 8), data_count(name)));
+                // A `tfe` access writes one extra data register (the bounds/cache status).
+                ops.push(vgpr(bits(w1, 8, 8), data_count(name) + u8::from(mods.tfe)));
                 let addresses = u8::from(mods.offen) + u8::from(mods.idxen);
                 ops.push(if addresses == 0 {
                     Operand::Off
@@ -988,6 +989,9 @@ impl fmt::Display for Inst {
                 }
                 if m.idxen {
                     f.write_str(" idxen")?;
+                }
+                if m.tfe {
+                    f.write_str(" tfe")?;
                 }
                 if m.offset != 0 {
                     write!(f, " offset:{}", m.offset)?;

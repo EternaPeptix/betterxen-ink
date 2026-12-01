@@ -1,4 +1,4 @@
-//! GFX10.3 vertex and pixel shaders to HLSL, one rule per instruction.
+//! GFX10.3 vertex, pixel and compute shaders to HLSL, one rule per instruction.
 //!
 //! A port of the prototype `scripts/console-shader/translate.py`, which stays as the reference:
 //! for the same input this module emits the same HLSL. Model (inferences from the console
@@ -15,6 +15,43 @@
 //! HLSL resources use register space 100; the shim widens each title root signature with
 //! overlapping ranges in that space so table entry k is register k. Only straight-line code with
 //! the instructions below is accepted; anything else is refused with the reason.
+//!
+//! # Compute
+//!
+//! [`Stage::Compute`] translates one UAV path end to end: `buffer_store_dword`/`x2`/`x4`,
+//! `buffer_load_dword`, `image_store` and `image_load` become one `RWByteAddressBuffer` or
+//! `RWTexture2D<float4>` per root-table descriptor **slot 0** — the only slot this slice seeds —
+//! emitted by [`build_cs`] under `[numthreads(x, y, z)]` with the thread id in
+//! `SV_DispatchThreadID`. The thread-group size is **not** in the instruction stream, so it is an
+//! explicit [`GroupSize`] input. `bx_tid` is declared in the entry point's signature but **not
+//! mapped into any register**: the console thread id arrives through `v_mbcnt_*`/`s_getreg`, which
+//! this module does not model, so a kernel that derives its address from the thread id refuses by
+//! name rather than writing every thread to the same address.
+//!
+//! Four inferences hold that up, and each is an assumption to measure rather than a contract:
+//!
+//! * The **resource kind** of a descriptor comes from the first instruction that reaches it
+//!   (see `uav_for`). The container's root signature, the only place the real kind is
+//!   written, is not modelled yet; a slot reached by both `buffer_*` and `image_*` is refused.
+//! * A `buffer_*` **address** is taken to be a byte address with `V#` base 0 and stride 1, because
+//!   the host root signature replaces the `V#` and nothing in the instruction stream pins either.
+//!   A register `soffset` or a register offset is refused: the model cannot add it.
+//! * An **image** must be the 2-D, full-`dmask` `float4` form, which is what an
+//!   `RWTexture2D<float4>` texel is; any other dim, `dmask`, array, msaa or 16-bit form is refused.
+//! * **Cache and ordering controls are dropped**: `glc`, `slc` and `dlc` have no per-instruction
+//!   counterpart on a host UAV read or write, and `s_waitcnt` is ignored (it is in the module's
+//!   `IGNORED` list) because every
+//!   modelled access is a synchronous UAV load or store. A shader that depends on the console's
+//!   cache scope or on waiting for asynchronous memory would need those modelled; `s_barrier` is
+//!   refused rather than dropped.
+//!
+//! A `tfe` load or store is refused: it writes a second VGPR with the bounds/cache status and the
+//! model has no status register, so translating it would leave that VGPR at its zero initialiser.
+//! Anything else that touches memory (`ds_*`, `s_barrier`, `global_*`, `flat_*`, `tbuffer_*`,
+//! atomics) is **refused by name** — see [`memory_refusal`] — because the address spaces, strides
+//! and ordering have no modelled host counterpart yet. The vertex and pixel shapes (`v_interp_*`,
+//! `exp`, `tbuffer_*`) are refused in a compute shader for the same reason: the entry point
+//! declares no attribute and exports nothing.
 //!
 //! Adding an instruction: an entry in one of the family tables ([`VOP2_UINT`], [`VOP2_FLOAT`],
 //! [`VOP1_FLOAT`], [`SOP2_UINT`]) when it fits one, otherwise an arm in [`Translator::step`].
@@ -44,11 +81,64 @@ fn refuse<T>(why: impl Into<String>) -> Result<T, Unsupported> {
 pub enum Stage {
     Vertex,
     Pixel,
+    Compute,
+}
+
+/// The `[numthreads(x, y, z)]` size of a compute shader's thread group.
+///
+/// **The crate cannot derive this.** The decoded RDNA 2 instruction stream carries no
+/// `numthreads` metadata, and the container field that would supply it is **unmeasured** — the
+/// design note's stance (`docs/research/wave64-lowering-design.md`) is to derive it from an
+/// authorized target build rather than to guess. Callers must therefore pass the size explicitly
+/// (from a measured container field, a fixture, or a synthetic test).
+/// A zero dimension, or a product above 1024 threads, is refused with a stated reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupSize {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+impl GroupSize {
+    /// The D3D12/HLSL limit on threads in one group.
+    pub const MAX_THREADS: u32 = 1024;
+
+    pub fn validate(self) -> Result<u32, Unsupported> {
+        if self.x == 0 || self.y == 0 || self.z == 0 {
+            return refuse(format!(
+                "compute group size ({}, {}, {}) has a zero dimension; every numthreads dimension must be at least 1",
+                self.x, self.y, self.z
+            ));
+        }
+        // `u128`: the product of three `u32`s is at most 2^96, so it cannot wrap here (a `u64`
+        // accumulator overflows for e.g. (2^21, 2^21, 2^22), which is a valid public input).
+        let total = u128::from(self.x) * u128::from(self.y) * u128::from(self.z);
+        if total > u128::from(Self::MAX_THREADS) {
+            return refuse(format!(
+                "compute group size ({}, {}, {}) is {total} threads, above the {}-thread numthreads limit",
+                self.x,
+                self.y,
+                self.z,
+                Self::MAX_THREADS
+            ));
+        }
+        Ok(total as u32)
+    }
+}
+
+/// The kind of writable resource a root-table descriptor resolves to. A slot
+/// used both ways is refused: the two have incompatible addressing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UavKind {
+    /// `RWByteAddressBuffer`, for `buffer_store_*`/`buffer_load_*`.
+    ByteAddress,
+    /// `RWTexture2D<float4>`, for `image_store`/`image_load`.
+    Texture2D,
 }
 
 /// Where a scalar register's value came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Prov {
+pub enum Prov {
     Sgpr(u16),
     Imm(u32),
     Unknown,
@@ -58,6 +148,8 @@ enum Prov {
     ConstantBuffer(u32),
     Texture(u32),
     CbWord(u32, u32),
+    /// A writable resource: the root-table slot of a `USE UAV <n>` layout line.
+    Uav(u32),
 }
 
 /// A vertex input element the host input layout provides.
@@ -414,7 +506,7 @@ fn fill(template: &str, a: &str, b: &str) -> String {
 pub struct Translator {
     pub stage: Stage,
     lines: Vec<String>,
-    sprov: HashMap<u16, Prov>,
+    pub sprov: HashMap<u16, Prov>,
     pub cbs: BTreeSet<u32>,
     pub textures: BTreeSet<u32>,
     pub inputs: Vec<InputElement>,
@@ -427,6 +519,8 @@ pub struct Translator {
     pub fetch_attrs: BTreeSet<u16>,
     nexp: usize,
     ntmp: usize,
+    /// `image_load` temporaries, so each holds a distinct name.
+    nimg: usize,
     tmps: Vec<(usize, usize)>,
     /// Indentation of `emit`, in 4-space units. 1 for straight-line code; the
     /// control-flow state machine raises it inside a `case` body.
@@ -437,6 +531,10 @@ pub struct Translator {
     pre_lines: Vec<String>,
     /// Whether `scc` was read by a translated compare or branch.
     used_scc: bool,
+    /// Compute-stage UAVs: root-table slot -> the kind of resource the memory
+    /// instructions through it require. `ByteAddress` for `buffer_*`,
+    /// `Texture2D` for `image_*`. A slot used both ways is refused.
+    pub uavs: BTreeMap<u32, UavKind>,
 }
 
 impl Translator {
@@ -457,10 +555,12 @@ impl Translator {
             fetch_attrs: BTreeSet::new(),
             nexp: 0,
             ntmp: 0,
+            nimg: 0,
             tmps: Vec::new(),
             indent: 1,
             pre_lines: Vec::new(),
             used_scc: false,
+            uavs: BTreeMap::new(),
         }
     }
 
@@ -855,6 +955,16 @@ impl Translator {
         let (base, suffix) = base_name(name);
         let ops = &inst.ops;
 
+        // Vertex and pixel shapes: an interpolation reads an attribute the vertex stage exported,
+        // an `exp` is a render-target export, and a `tbuffer_*` fetch is a typed read of a vertex
+        // buffer. A compute shader has none of the three, so translating them would emit a
+        // reference to a value the compute entry point never declares — refuse by name instead.
+        if self.stage == Stage::Compute
+            && (base.starts_with("v_interp_") || base == "exp" || base.starts_with("tbuffer_"))
+        {
+            return refuse(format!("instruction '{inst}'"));
+        }
+
         if let Some(&(_, t)) = VOP2_UINT.iter().find(|(n, _)| *n == base) {
             let a = self.source(inst, 0, false)?;
             let b = self.source(inst, 1, false)?;
@@ -1014,10 +1124,20 @@ impl Translator {
             "s_buffer_load_dwordx4" => self.s_buffer_load(inst, 4)?,
             "s_buffer_load_dwordx8" => self.s_buffer_load(inst, 8)?,
             "s_buffer_load_dwordx16" => self.s_buffer_load(inst, 16)?,
-            "buffer_load_dword" => self.fetch(inst, "R32_UINT", false)?,
-            "buffer_load_dwordx2" => self.fetch(inst, "R32G32_UINT", false)?,
-            "buffer_load_dwordx3" => self.fetch(inst, "R32G32B32_UINT", false)?,
-            "buffer_load_dwordx4" => self.fetch(inst, "R32G32B32A32_UINT", false)?,
+            // A vertex shader's `buffer_load_*` is the vertex fetch the console runtime
+            // builds from the input layout; a compute shader's is a UAV read, handled below.
+            "buffer_load_dword" if self.stage != Stage::Compute => {
+                self.fetch(inst, "R32_UINT", false)?
+            }
+            "buffer_load_dwordx2" if self.stage != Stage::Compute => {
+                self.fetch(inst, "R32G32_UINT", false)?
+            }
+            "buffer_load_dwordx3" if self.stage != Stage::Compute => {
+                self.fetch(inst, "R32G32B32_UINT", false)?
+            }
+            "buffer_load_dwordx4" if self.stage != Stage::Compute => {
+                self.fetch(inst, "R32G32B32A32_UINT", false)?
+            }
             "tbuffer_load_format_xyzw" => {
                 let buf = BUF_FORMATS
                     .iter()
@@ -1129,7 +1249,13 @@ impl Translator {
             }
             "image_sample" | "image_sample_lz" => self.image_sample(inst)?,
             "exp" => self.export(inst)?,
-            _ => return refuse(format!("instruction '{inst}'")),
+            "buffer_store_dword" | "buffer_store_dwordx2" | "buffer_store_dwordx4" => {
+                self.buffer_store(inst)?
+            }
+            "buffer_load_dword" => self.buffer_load(inst)?,
+            "image_store" => self.image_store(inst)?,
+            "image_load" => self.image_load(inst)?,
+            _ => return self.memory_refusal(inst),
         }
         Ok(())
     }
@@ -1247,6 +1373,177 @@ impl Translator {
         Ok(())
     }
 
+    /// Resolve a memory instruction's descriptor SGPR to a writable resource.
+    /// `rsrc` is the SGPR holding the descriptor; the provenance map must name a
+    /// `USE UAV <slot>` layout entry, or the access is refused. The resource kind
+    /// comes from the first instruction that reaches the descriptor, because the
+    /// container's root signature — the only place the real kind is written — is
+    /// not modelled yet; a slot reached by both `buffer_*` and `image_*` is
+    /// refused rather than guessed.
+    fn uav_for(&mut self, rsrc: u16, want: UavKind, inst: &Inst) -> Result<u32, Unsupported> {
+        let Some(Prov::Uav(slot)) = self.sprov.get(&rsrc).cloned() else {
+            return Err(Unsupported(format!(
+                "descriptor s{rsrc} in '{inst}' does not resolve to a writable resource"
+            )));
+        };
+        match self.uavs.get(&slot) {
+            Some(kind) if *kind == want => {}
+            Some(other) => {
+                return Err(Unsupported(format!(
+                    "descriptor s{rsrc} is used as {other:?} elsewhere, but '{inst}' needs {want:?}"
+                )));
+            }
+            None => {
+                self.uavs.insert(slot, want);
+            }
+        }
+        Ok(slot)
+    }
+
+    /// The descriptor SGPR of a memory instruction: the 4-dword `V#` or 8-dword
+    /// `T#` table entry the access reads its bounds and format from.
+    fn mem_descriptor(inst: &Inst) -> Result<u16, Unsupported> {
+        inst.ops
+            .get(2)
+            .and_then(Operand::sgpr)
+            .map(|(n, _)| n)
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))
+    }
+
+    /// Component `i` of an operand's register range, marked as used.
+    fn reg(&mut self, op: &Operand, i: u16) -> Result<String, Unsupported> {
+        match *op {
+            Operand::Vgpr { n, count } if i < u16::from(count) => {
+                self.used_v.insert(n + i);
+                Ok(format!("v{}", n + i))
+            }
+            _ => refuse(format!("operand {op}")),
+        }
+    }
+
+    /// A byte address for a `buffer_*` access: the address register plus the
+    /// instruction's constant offset. The `V#` that supplies base and stride is
+    /// replaced by the host root signature, so the model assumes base 0 and byte
+    /// addressing — that the address register already holds a byte address is an
+    /// **assumption** (`docs/research/wave64-lowering-design.md`: measure, do not
+    /// guess); a register `soffset` or a register offset is refused because the
+    /// model cannot add it.
+    fn buffer_address(&mut self, inst: &Inst) -> Result<String, Unsupported> {
+        if inst.mods.offen {
+            return refuse(format!("register offset in '{inst}'"));
+        }
+        let mut offset = inst.mods.offset;
+        match inst.ops.get(3) {
+            None | Some(Operand::Special("null")) => {}
+            Some(Operand::Imm(v)) if *v >= 0 => offset = offset.wrapping_add(*v as u32),
+            Some(Operand::Int(v)) if *v >= 0 => offset = offset.wrapping_add(*v as u32),
+            Some(_) => return refuse(format!("soffset in '{inst}'")),
+        }
+        let addr = self.reg(&inst.ops[1], 0)?;
+        Ok(if offset == 0 {
+            addr
+        } else {
+            format!("({addr} + {offset}u)")
+        })
+    }
+
+    fn buffer_store(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if inst.mods.tfe {
+            return refuse(format!("tfe in '{inst}'"));
+        }
+        let rsrc = Self::mem_descriptor(inst)?;
+        let slot = self.uav_for(rsrc, UavKind::ByteAddress, inst)?;
+        let count: u16 = match inst.name {
+            "buffer_store_dword" => 1,
+            "buffer_store_dwordx2" => 2,
+            "buffer_store_dwordx4" => 4,
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let addr = self.buffer_address(inst)?;
+        // One `Store` per dword: the ISA addresses dwords here, so each tapped
+        // register lands four bytes further on.
+        for i in 0..count {
+            let value = self.reg(&inst.ops[0], i)?;
+            self.emit(format!("bx_uav{slot}.Store({addr} + {}u, {value});", i * 4));
+        }
+        Ok(())
+    }
+
+    fn buffer_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        // `tfe` makes the load write a second VGPR with the bounds/cache status; the model has no
+        // status register, so a shader that asks for one is refused rather than given a stale zero.
+        if inst.mods.tfe {
+            return refuse(format!("tfe in '{inst}'"));
+        }
+        let rsrc = Self::mem_descriptor(inst)?;
+        let slot = self.uav_for(rsrc, UavKind::ByteAddress, inst)?;
+        let addr = self.buffer_address(inst)?;
+        let d = self.dst(&inst.ops[0])?;
+        self.emit(format!("{d} = bx_uav{slot}.Load({addr});"));
+        Ok(())
+    }
+
+    /// The image form the model supports: one 2D texture of `float4`-shaped
+    /// texels, a full `dmask`, and no array, cube, msaa or 16-bit variants. Every
+    /// other form is refused by name rather than approximated.
+    fn image_shape(&self, inst: &Inst) -> Result<(), Unsupported> {
+        // dim 1 is `SQ_RSRC_IMG_2D`; the address is then one x,y pair.
+        if inst.mods.dim != 1 {
+            return refuse(format!("image dim {} in '{inst}'", inst.mods.dim));
+        }
+        if inst.mods.dmask != 0xf {
+            return refuse(format!("image dmask {:#x} in '{inst}'", inst.mods.dmask));
+        }
+        if inst.mods.tfe || inst.mods.a16 || inst.mods.d16 || inst.mods.r128 {
+            return refuse(format!("image modifier in '{inst}'"));
+        }
+        Ok(())
+    }
+
+    fn image_store(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        self.image_shape(inst)?;
+        let rsrc = Self::mem_descriptor(inst)?;
+        let slot = self.uav_for(rsrc, UavKind::Texture2D, inst)?;
+        let x = self.reg(&inst.ops[1], 0)?;
+        let y = self.reg(&inst.ops[1], 1)?;
+        let mut comps = Vec::new();
+        for i in 0..4 {
+            let r = self.reg(&inst.ops[0], i)?;
+            comps.push(format!("asfloat({r})"));
+        }
+        self.emit(format!(
+            "bx_uav{slot}[uint2({x}, {y})] = float4({});",
+            comps.join(", ")
+        ));
+        Ok(())
+    }
+
+    fn image_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        self.image_shape(inst)?;
+        let rsrc = Self::mem_descriptor(inst)?;
+        let slot = self.uav_for(rsrc, UavKind::Texture2D, inst)?;
+        let x = self.reg(&inst.ops[1], 0)?;
+        let y = self.reg(&inst.ops[1], 1)?;
+        let name = format!("bx_img{}", self.nimg);
+        self.nimg += 1;
+        self.emit(format!("float4 {name} = bx_uav{slot}[uint2({x}, {y})];"));
+        for i in 0..4u16 {
+            let d = self.reg(&inst.ops[0], i)?;
+            let c = ["x", "y", "z", "w"][usize::from(i)];
+            self.emit(format!("{d} = asuint({name}.{c});"));
+        }
+        Ok(())
+    }
+
+    /// Everything else that touches memory is refused **by name**: the address
+    /// spaces, strides and ordering have no modelled host counterpart yet, so
+    /// translating them approximately would produce a wrong shader rather than
+    /// an honest refusal.
+    fn memory_refusal(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        // The mnemonic is the message: `instruction 'ds_write_b32 v0, v1'` names what refused.
+        Err(Unsupported(format!("instruction '{inst}'")))
+    }
+
     fn resources(&self) -> Vec<String> {
         let mut out = Vec::new();
         for cb in &self.cbs {
@@ -1296,8 +1593,11 @@ impl Translator {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translation {
     pub vs_hlsl: String,
+    /// The pixel-stage HLSL, or — for a compute translation — the compute entry point. The struct
+    /// carries no third field: a compute shader has no vertex or pixel stage, so
+    /// [`crate::translate_compute_blobs`] leaves `vs_hlsl` empty and puts the whole HLSL here.
     pub ps_hlsl: String,
-    /// The `.il` text: FETCH, ATTR, USE CB and USE TEX lines.
+    /// The `.il` text: FETCH, ATTR, USE CB and USE TEX lines; `USE UAV <slot>` for compute.
     pub layout: String,
 }
 
@@ -1369,6 +1669,33 @@ pub fn build_ps(t: &Translator, vs_params: &[String]) -> Result<String, Unsuppor
     src.extend(t.pre_lines.iter().cloned());
     src.extend(t.lines.iter().cloned());
     src.push(format!("    return float4({});\n}}", mrt0.join(", ")));
+    Ok(src.join("\n") + "\n")
+}
+
+/// Emit the compute entry point: `[numthreads(x, y, z)]`, the thread id in
+/// `SV_DispatchThreadID`, one writable resource per `USE UAV` slot, then the body.
+pub fn build_cs(t: &Translator, group: GroupSize) -> Result<String, Unsupported> {
+    group.validate()?;
+    let mut src = t.resources();
+    for (slot, kind) in &t.uavs {
+        match kind {
+            UavKind::ByteAddress => src.push(format!(
+                "RWByteAddressBuffer bx_uav{slot} : register(u{slot}, space100);"
+            )),
+            UavKind::Texture2D => src.push(format!(
+                "RWTexture2D<float4> bx_uav{slot} : register(u{slot}, space100);"
+            )),
+        }
+    }
+    src.push(format!(
+        "[numthreads({}, {}, {})]",
+        group.x, group.y, group.z
+    ));
+    src.push("void main(uint3 bx_tid : SV_DispatchThreadID) {".to_string());
+    src.extend(t.regs());
+    src.extend(t.pre_lines.iter().cloned());
+    src.extend(t.lines.iter().cloned());
+    src.push("}".to_string());
     Ok(src.join("\n") + "\n")
 }
 
