@@ -87,11 +87,14 @@ BX_IMPORT HRESULT WINAPI XApuConnect(void** out_conn);
 BX_IMPORT HRESULT WINAPI XApuDisconnect(void* conn);
 BX_IMPORT uint32_t WINAPI XApuGetResultCount(void* conn);
 
-/* chad.dll */
-BX_IMPORT HRESULT WINAPI XDspConnectWithMaximumStreamLimit(uint32_t max_streams, void** out_handle);
-BX_IMPORT HRESULT WINAPI XDspActivate(void* handle);
-BX_IMPORT HRESULT WINAPI XDspDeactivate(void* handle);
-BX_IMPORT HRESULT WINAPI XDspDisconnect(void* handle);
+/* chad.dll, with the prototypes of the GDK header xdspaudio.h (#776) */
+BX_IMPORT HRESULT WINAPI XDspConnectWithMaximumStreamLimit(float* base_buffer, uint32_t base_buffer_length,
+                                                           uint32_t aggregate_impulse_response_seconds,
+                                                           uint32_t maximum_stream_count, uint32_t maximum_channel_count,
+                                                           void** out_client);
+BX_IMPORT HRESULT WINAPI XDspActivate(void* client, void* params, void** status, void** out_stream);
+BX_IMPORT HRESULT WINAPI XDspDeactivate(void* stream);
+BX_IMPORT HRESULT WINAPI XDspDisconnect(void* client);
 
 /* GameInput.dll (ordinal 1) */
 BX_IMPORT HRESULT WINAPI GameInputCreate(void** out_game_input);
@@ -833,15 +836,24 @@ int main(int argc, char** argv) {
     }
 
     begin_stage("chad_connect");
+    /* XDSP is not modelled: connecting with the documented argument list succeeds with a
+       placeholder client handle (a title asserts when it fails), and activating a stream on it is
+       refused with E_NOTIMPL. */
+    static float dsp_buffer[1024];
     void* dsp = nullptr;
-    HRESULT dsp_hr = XDspConnectWithMaximumStreamLimit(8u, &dsp);
-    HRESULT dsp_activate_hr = (dsp_hr == S_OK && dsp) ? XDspActivate(dsp) : E_FAIL;
-    bool dsp_active = dsp_activate_hr == S_OK;
-    if (dsp_hr == S_OK && dsp && dsp_active) {
-        checkpoint("chad_connect", Status::Pass, "DSP connection opened (max 8 streams) and activated");
+    HRESULT dsp_hr = XDspConnectWithMaximumStreamLimit(dsp_buffer, 1024u, 1u, 8u, 2u, &dsp);
+    void* dsp_stream = nullptr;
+    void* dsp_status = nullptr;
+    HRESULT dsp_activate_hr = (dsp_hr == S_OK && dsp) ? XDspActivate(dsp, nullptr, &dsp_status, &dsp_stream) : E_FAIL;
+    bool dsp_active = dsp_activate_hr == S_OK && dsp_stream;
+    if (dsp_hr == S_OK && dsp && dsp_activate_hr == E_NOTIMPL && !dsp_stream && !dsp_status) {
+        checkpoint("chad_connect", Status::Pending,
+                   "XDspConnectWithMaximumStreamLimit connects without a DSP model; XDspActivate is a stub (E_NOTIMPL)");
     } else {
-        checkpoint("chad_connect", Status::Fail, "XDspConnectWithMaximumStreamLimit hr=0x%08lx handle=%s XDspActivate hr=0x%08lx",
+        checkpoint("chad_connect", Status::Fail,
+                   "XDspConnectWithMaximumStreamLimit hr=0x%08lx handle=%s, XDspActivate hr=0x%08lx (expected S_OK, non-null, E_NOTIMPL)",
                    static_cast<unsigned long>(dsp_hr), dsp ? "non-null" : "null", static_cast<unsigned long>(dsp_activate_hr));
+        if (dsp_hr != S_OK) dsp = nullptr;
     }
 
     begin_stage("gameinput_create");
@@ -876,7 +888,7 @@ int main(int argc, char** argv) {
     release_com(game_input);
     bool dsp_closed = true;
     if (dsp) {
-        HRESULT deact_hr = dsp_active ? XDspDeactivate(dsp) : S_OK;
+        HRESULT deact_hr = dsp_active ? XDspDeactivate(dsp_stream) : S_OK;
         dsp_closed = deact_hr == S_OK && XDspDisconnect(dsp) == S_OK;
     }
     bool apu_closed = apu_conn ? XApuDisconnect(apu_conn) == S_OK : true;
