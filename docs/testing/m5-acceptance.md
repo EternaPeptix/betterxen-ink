@@ -34,14 +34,39 @@ negative control.
 
 ## Where M5 stands
 
-Two of the three gate items are met — save round-trip and audio playback. The **multi-hour soak point
-is not met**, and the receipts say why: a 600 s run of the soak completes 2,234,223 iterations with
-working-set growth **274.61 MiB** against the 64 MiB bound, i.e. **0.458 MiB/s ≈ 129 B retained per
-created PSO** in D3DMetal's bookkeeping. The fixture churns ~3,700 PSOs/s, which no title does, so
-the follow-up is to model a title's PSO lifetime (a small warm-up set kept alive) and to report PSO
-retention as its own number instead of gating on it. See the M5 row of
-[`docs/roadmap.md`](../roadmap.md) for the current wording.
+**All three gate items are met.** Save round-trip and audio playback by the fixtures above, and the
+**multi-hour soak point by a 2-hour run**:
+
+```
+gate soak.iterations pass requested=7200s elapsed=7200.00s
+gate soak.memory.bounded pass warmup_max=92.82MiB peak=93.33MiB growth=0.50MiB bound=64.00MiB iterations=30305539
+gate soak.no_device_removal pass device_removed_reason=0x00000000
+gate soak.clean_exit pass live_d3d12_objects=0 live_pso=0 subsystem_errors=0
+PASS test_m5_soak ... pso_set=8 pso_churn=0 retained_per_pso=266 B covered=d3d12-resources,pso,xmem,dstorage,xgameruntime
+```
+
+30.3 million iterations over two hours with **0.50 MiB** of growth — 0.007 MiB/s, against 0.458 MiB/s
+when the fixture created a PSO every iteration. The earlier 600 s failure was the fixture's model, not
+the engine; `-- --pso-churn` still reproduces it, and the retention is reported as its own ungated
+number (`retained_per_pso`, ~266 B here) because it is sample-size dependent.
+
+To reproduce the long run yourself:
+
+```sh
+BX_LOG_LEVEL=warn target/release/bx-cli run --bottle <bottle> --backend d3dmetal \
+  --shims build-shims/bin --log /tmp/soak.jsonl \
+  --exe build-shims/bin/test_m5_soak.exe -- --seconds 7200
+```
+
+Run it at the default log level: at `BX_LOG_LEVEL=info` the Soak's per-operation records dominate
+(1.6 GB in 24 minutes before `xcrdapi`'s per-request probes were gated), which is why the harness's
+bounded receipt is short.
+
+## Honest limits
 
 Audio playback is a **software mixer with a capture sink**: nothing is audible, because no
 CoreAudio/Metal output path exists yet. `xapu`/`chad` remain command-ring stubs with no DSP
-decoding, and the save-quota queries are stubs.
+decoding, and the save-quota queries are stubs. `PrivateUsage` reads 0 under Wine, so only the
+working set is gated. The D3D12 part of the soak measures host `d3d12.dll` (D3DMetal), not the
+`d3d12_xs` proxy, and its DirectStorage copy uses BetterXen's synthetic factory contract rather than
+public PC `IDStorageFactory`.
