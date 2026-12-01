@@ -13,6 +13,8 @@ path = "src/main.rs"
 bx-probe = { path = "../bx-probe" }
 bx-telemetry = { path = "../bx-telemetry" }
 dxbc-accc = { path = "../../../shader-transpiler/crates/dxbc-accc" }
+# `bx-cli shader translate` / `shader coverage` (console GFX10.3 -> HLSL).
+gfx10-translate = { path = "../../../shader-transpiler/crates/gfx10-translate" }
 bx-runtime = { path = "../bx-runtime" }
 # POSIX signals and process groups for `run` supervision.
 libc = "=0.2.191"
