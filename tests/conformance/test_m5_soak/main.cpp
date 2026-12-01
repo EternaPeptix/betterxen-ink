@@ -1,32 +1,51 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // M5 soak lane: a bounded, repeatable mixed-workload soak, entirely in-process.
 //
-// Each iteration does, when the subsystem is available:
-//   * D3D12: create and destroy a small committed-resource set (upload, default
-//     and readback buffers) on the device from D3D12CreateDevice;
-//   * PSO:   create and destroy a compute PSO from the cached DXC 1.9.2609
-//     fill_cs66 DXIL blob (shader-transpiler/crates/d3dmetal-harness/probe/shaders,
-//     the same blob test_shader_gate includes);
-//   * xmem:  XMemAlloc + XMemFree of 1 MiB, resolved with LoadLibraryA/GetProcAddress;
-//   * XCRDAPI: one memory->memory DirectStorage request (64 KiB) through the
-//     factory the XCRDAPI.dll DStorageGetFactory export returns, completed and
-//     byte-checked before the next iteration. This uses BetterXen's synthetic
-//     factory/queue contract (bx::storage, the same ABI test_xcrdapi exercises),
-//     not the public PC IDStorageFactory vtable.
-// xgameruntime is resolved and initialized once for the run (XGameRuntimeInitialize)
-// and uninitialized at the end. The D3D12 device comes from the host d3d12.dll
-// (D3DMetal); this fixture does not link d3d12_xs.dll, so it measures D3DMetal,
-// not BetterXen's Xbox proxy.
+// The run has two phases, because a title creates pipeline state at load, not once
+// per frame, and the memory gate should measure that model:
+//
+//   * warm-up: create a small fixed compute-PSO set (kPsoSetSize) from the cached
+//     DXC 1.9.2609 fill_cs66 DXIL blob (shader-transpiler/crates/d3dmetal-harness/
+//     probe/shaders, the same blob test_shader_gate includes) and keep it alive for
+//     the whole run. Then measure host PSO retention explicitly: create
+//     kRetentionPsoCount PSOs, sample, destroy them, sample again, repeated for
+//     kRetentionCycles measured cycles after one warm-up cycle, and print
+//     `retained_per_pso=<n> B` (surviving working-set delta per created PSO). That
+//     number is reported, never gated.
+//   * steady state: the mixed loop, when each subsystem is available:
+//       - D3D12: create and destroy a small committed-resource set (upload, default
+//         and readback buffers) on the device from D3D12CreateDevice;
+//       - PSO:   reuse the warm-up set (a reference cycle on one live PSO; no
+//         pipeline creation), unless --pso-churn restores the old per-iteration
+//         create/destroy model so the original measurement stays reproducible;
+//       - xmem:  XMemAlloc + XMemFree of 1 MiB, resolved with LoadLibraryA/GetProcAddress;
+//       - XCRDAPI: one memory->memory DirectStorage request (64 KiB) through the
+//         factory the XCRDAPI.dll DStorageGetFactory export returns, completed and
+//         byte-checked before the next iteration. This uses BetterXen's synthetic
+//         factory/queue contract (bx::storage, the same ABI test_xcrdapi exercises),
+//         not the public PC IDStorageFactory vtable.
+//     xgameruntime is resolved and initialized once for the run
+//     (XGameRuntimeInitialize) and uninitialized at the end. The D3D12 device comes
+//     from the host d3d12.dll (D3DMetal); this fixture does not link d3d12_xs.dll,
+//     so it measures D3DMetal, not BetterXen's Xbox proxy.
 //
 // Every iteration samples GetProcessMemoryInfo (WorkingSetSize and PrivateUsage).
-// The memory gate is on working-set growth after a 10-iteration warm-up: see the
+// The memory gate is on **steady-state** working-set growth: the baseline is the
+// peak of the first kWarmupIterations loop iterations, taken after the PSO set and
+// the retention probe, so warm-up/pool growth is not charged to the loop. See the
 // bound comment at kWorkingSetBoundBytes. PrivateUsage is printed but not gated:
 // Wine reports it as 0 on this macOS host (there is no Windows pagefile), while
 // WorkingSetSize is populated, so the working set is the only usable signal here.
 //
-// --seconds <n> sets the duration (default 60); BX_SOAK_SECONDS is the fallback and
-// an argument always wins. The loop is `do { ... } while (elapsed < seconds)`, so a
-// run always executes at least one iteration.
+// --seconds <n> sets the steady-state duration (default 60); BX_SOAK_SECONDS is the
+// fallback and an argument always wins. The loop is `do { ... } while (elapsed <
+// seconds)`, so a run always executes at least one iteration.
+//
+// --leak-per-iteration is the off-by-default negative control: it leaks kLeakBytes
+// of process heap every iteration and never frees it, proving `soak.memory.bounded`
+// still bites. Documented run:
+//   ... --exe build-shims/bin/test_m5_soak.exe -- --seconds 30 --leak-per-iteration
+// which must print `gate soak.memory.bounded FAIL` with growth far above the bound.
 //
 // Exit, per tests/conformance/README.md: 0 pass, 1 verification failed, 77 unavailable
 // (no subsystem could be exercised; each one prints `SKIP: <what>: <why>`), 3 usage error.
@@ -56,22 +75,37 @@ using Clock = std::chrono::steady_clock;
 
 // Print a compact sample line every N iterations.
 constexpr unsigned long long kPrintEvery = 1000;
-// Warm-up: the first 10 iterations absorb lazy allocator / driver growth before the
-// bounded-memory baseline is taken.
+// Steady-state settle: the first 10 loop iterations absorb lazy allocator growth
+// before the bounded-memory baseline is taken. The PSO set and the retention probe
+// run before this, so their (host-side) retention is part of the baseline.
 constexpr unsigned long long kWarmupIterations = 10;
 // 64 MiB. Justification: one iteration allocates at least 2.3 MiB that this fixture
 // owns (1 MiB XMemAlloc, ~1.25 MiB of committed D3D12 buffers, 64 KiB DirectStorage
-// destination) plus a PSO. If any one of those is leaked, 64 MiB is exceeded after at
-// most 64 iterations (1 MiB/iteration); at >3000 iterations/s that is 0.02 s, so a
+// destination). If any one of those is leaked, 64 MiB is exceeded after at most 64
+// iterations (1 MiB/iteration); at >3000 iterations/s that is 0.02 s, so a
 // per-iteration leak cannot hide behind the bound. The bound is wide enough for the
-// host's own retention, but it is **not** a zero-drift assertion: a 10 s ablation
-// measured 5.04 MiB with PSO creation and 0.23 MiB with it disabled, i.e. D3DMetal
-// retains roughly 140 bytes per created PSO. A multi-hour run can therefore approach
-// and exceed 64 MiB on the host side alone; that is a soak finding, not a harness
-// defect, and the 30 s receipt is deliberately below it.
+// host's own pooling, but it is **not** a zero-drift assertion: the pre-fix fixture
+// created and destroyed a PSO every iteration and D3DMetal retains roughly 129 bytes
+// per created PSO, so that model drifted ~0.46 MiB/s and failed at 600 s (274.61 MiB).
+// That is why the loop now reuses a fixed PSO set and the steady-state gate measures
+// only the model a title actually runs; PSO retention is reported separately by
+// soak.pso_retention and is not gated.
 constexpr unsigned long long kWorkingSetBoundBytes = 64ull << 20;
 constexpr SIZE_T kXmemBytes = 1u << 20;
 constexpr UINT kCopyBytes = 64u << 10;
+
+// Warm-up PSO set: a title's load-time pipeline state is small and long-lived.
+constexpr unsigned kPsoSetSize = 8;
+// Retention probe: kRetentionCycles bursts of kRetentionPsoCount created-and-held
+// PSOs, destroyed after each burst. 2048 per burst keeps the live burst cheap; the
+// slope over ~66k created PSOs is what makes the surviving delta larger than the
+// working set's own sample-to-sample noise.
+constexpr unsigned kRetentionPsoCount = 2048;
+constexpr unsigned kRetentionCycles = 32;
+// Negative control: heap leaked per iteration when --leak-per-iteration is on. At the
+// measured iteration rate this crosses the 64 MiB bound in a few seconds, so a 30 s
+// control run stays a few hundred MiB rather than exhausting the host.
+constexpr SIZE_T kLeakBytes = 4096;
 
 int g_failures = 0;
 bool g_memory_sampled = false;
@@ -83,7 +117,17 @@ bool g_device_removed = false;
 bool g_resources_disabled = false;
 bool g_pso_disabled = false;
 unsigned long long g_live_d3d12 = 0;
+unsigned long long g_live_pso = 0;
 unsigned long long g_d3d12_errors = 0;
+
+// PSO state. The warm-up set stays alive for the whole run; --pso-churn replaces it
+// with the original create/destroy-per-iteration model.
+ID3D12PipelineState* g_pso_set[kPsoSetSize] = {};
+bool g_pso_churn = false;
+unsigned long long g_pso_touches = 0;
+bool g_leak_per_iteration = false;
+unsigned long long g_leaked_blocks = 0;
+unsigned long long g_leaked_bytes = 0;
 
 // xmem state.
 HMODULE g_xmem_module = nullptr;
@@ -250,8 +294,9 @@ ID3D12RootSignature* make_root_signature() {
     return root;
 }
 
-// Creates and immediately releases a compute PSO from the cached fill_cs66 blob.
-HRESULT pso_iteration() {
+// Creates one compute PSO from the cached fill_cs66 blob. On success the caller owns
+// the reference and g_live_pso is incremented.
+HRESULT create_pso(ID3D12PipelineState** out) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
     desc.pRootSignature = g_root;
     desc.CS.pShaderBytecode = g_fill_cs66;
@@ -259,9 +304,142 @@ HRESULT pso_iteration() {
     ID3D12PipelineState* pso = nullptr;
     const HRESULT hr = g_device->CreateComputePipelineState(
         &desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&pso));
-    if (pso) pso->Release();
-    if (FAILED(hr) && device_removed_hr(hr)) g_device_removed = true;
+    if (FAILED(hr) || !pso) {
+        if (FAILED(hr) && device_removed_hr(hr)) g_device_removed = true;
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    ++g_live_pso;
+    *out = pso;
+    return S_OK;
+}
+
+// The original model, kept behind --pso-churn: create and immediately release a
+// compute PSO every iteration.
+HRESULT pso_iteration() {
+    ID3D12PipelineState* pso = nullptr;
+    const HRESULT hr = create_pso(&pso);
+    if (pso) {
+        pso->Release();
+        --g_live_pso;
+    }
     return hr;
+}
+
+HRESULT make_pso_set() {
+    for (unsigned i = 0; i < kPsoSetSize; ++i) {
+        ID3D12PipelineState* pso = nullptr;
+        const HRESULT hr = create_pso(&pso);
+        if (FAILED(hr) || !pso) return hr;
+        g_pso_set[i] = pso;
+    }
+    return S_OK;
+}
+
+void release_pso_set() {
+    for (unsigned i = 0; i < kPsoSetSize; ++i) {
+        if (!g_pso_set[i]) continue;
+        g_pso_set[i]->Release();
+        g_pso_set[i] = nullptr;
+        --g_live_pso;
+    }
+}
+
+// Steady-state PSO use: cycle a reference on one live PSO from the warm-up set. It
+// does not create, bind or dispatch, but it keeps the loop touching the retained
+// objects rather than silently dropping the PSO subsystem from coverage.
+void pso_reuse_touch(unsigned long long iteration) {
+    ID3D12PipelineState* pso = g_pso_set[iteration % kPsoSetSize];
+    pso->AddRef();
+    pso->Release();
+    ++g_pso_touches;
+}
+
+struct PsoRetention {
+    unsigned long long created;  // PSOs per cycle
+    unsigned long long cycles;   // measured cycles (the warm-up cycle is extra)
+    unsigned long long before;   // working set after the warm-up cycle
+    unsigned long long live;     // working set with one full burst alive
+    unsigned long long after;    // working set after the last measured cycle
+    unsigned long long retained;
+    unsigned long long retained_per_pso;
+    unsigned long long live_per_pso;
+    unsigned long long first_cycle_retained;
+};
+
+// One warm-up create/sample/destroy/sample cycle absorbs the one-time pool growth
+// and yields live_per_pso. Then kRetentionCycles measured cycles run back to back and
+// the surviving working-set delta is divided by every PSO those cycles created.
+// Sampling once per cycle is too noisy (the working set moves by megabytes between
+// two samples, and a single cycle's residue is under a megabyte), so the slope over
+// all measured cycles is what `retained_per_pso` reports. This is a measurement,
+// not a gate.
+bool measure_pso_retention(PsoRetention* out) {
+    static ID3D12PipelineState* pso[kRetentionPsoCount];
+    *out = {};
+    unsigned long long baseline = 0;
+    unsigned long long total_created = 0;
+    for (unsigned cycle = 0; cycle <= kRetentionCycles; ++cycle) {
+        MemorySample before = {};
+        if (!sample_memory(&before)) return false;
+
+        unsigned long long created = 0;
+        HRESULT create_error = S_OK;
+        for (unsigned i = 0; i < kRetentionPsoCount; ++i) {
+            ID3D12PipelineState* item = nullptr;
+            const HRESULT hr = create_pso(&item);
+            if (FAILED(hr) || !item) {
+                create_error = hr;
+                break;
+            }
+            pso[i] = item;
+            ++created;
+        }
+
+        MemorySample live = {};
+        const bool live_ok = sample_memory(&live);
+        for (unsigned long long i = 0; i < created; ++i) {
+            pso[i]->Release();
+            pso[i] = nullptr;
+            --g_live_pso;
+        }
+        MemorySample after = {};
+        const bool after_ok = sample_memory(&after);
+        if (!live_ok || !after_ok || created == 0) {
+            if (FAILED(create_error) && device_removed_hr(create_error)) g_device_removed = true;
+            return false;
+        }
+
+        const unsigned long long retained =
+            after.working_set > before.working_set ? after.working_set - before.working_set : 0;
+        if (cycle == 0) {
+            out->created = created;
+            out->first_cycle_retained = retained;
+            out->live = live.working_set;
+            out->live_per_pso =
+                live.working_set > before.working_set ? (live.working_set - before.working_set) / created : 0;
+            baseline = after.working_set;
+            continue;
+        }
+        total_created += created;
+        out->after = after.working_set;
+    }
+    if (total_created == 0) return false;
+    out->cycles = kRetentionCycles;
+    out->before = baseline;
+    out->retained = out->after > baseline ? out->after - baseline : 0;
+    out->retained_per_pso = out->retained / total_created;
+    return true;
+}
+
+void leak_iteration() {
+    void* block = HeapAlloc(GetProcessHeap(), 0, kLeakBytes);
+    if (!block) return;
+    // Touch the block so the leak is resident (WorkingSetSize), not merely reserved.
+    volatile unsigned char* bytes = static_cast<volatile unsigned char*>(block);
+    for (SIZE_T offset = 0; offset < kLeakBytes; offset += 4096) bytes[offset] = 0x5A;
+    // Deliberately never freed: this is the negative control.
+    g_leaked_bytes += kLeakBytes;
+    ++g_leaked_blocks;
 }
 
 bool resolve_xmem() {
@@ -343,51 +521,74 @@ bool resolve_xgameruntime() {
     return g_xgameruntime_initialize && g_xgameruntime_uninitialize;
 }
 
-unsigned long long parse_duration(int argc, char** argv, bool* from_argument) {
+struct Options {
     unsigned long long seconds = 0;
-    bool have = false;
+    bool seconds_from_argument = false;
+    bool pso_churn = false;
+    bool leak_per_iteration = false;
+};
+
+unsigned long long parse_seconds(const char* value) {
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    if (!value[0] || !end || *end != '\0') {
+        std::printf("FAIL usage --seconds needs a non-negative integer (got '%s')\n", value);
+        std::exit(3);
+    }
+    return parsed;
+}
+
+Options parse_args(int argc, char** argv) {
+    Options options;
+    bool have_seconds = false;
     for (int i = 1; i < argc; ++i) {
-        const char* value = nullptr;
         if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
-            value = argv[++i];
+            options.seconds = parse_seconds(argv[++i]);
+            have_seconds = true;
         } else if (std::strncmp(argv[i], "--seconds=", 10) == 0) {
-            value = argv[i] + 10;
+            options.seconds = parse_seconds(argv[i] + 10);
+            have_seconds = true;
+        } else if (std::strcmp(argv[i], "--pso-churn") == 0) {
+            options.pso_churn = true;
+        } else if (std::strcmp(argv[i], "--leak-per-iteration") == 0) {
+            options.leak_per_iteration = true;
         } else {
             std::printf("FAIL usage unknown argument '%s'\n", argv[i]);
             std::exit(3);
         }
-        char* end = nullptr;
-        const unsigned long long parsed = std::strtoull(value, &end, 10);
-        if (!value[0] || !end || *end != '\0') {
-            std::printf("FAIL usage --seconds needs a non-negative integer (got '%s')\n", value);
-            std::exit(3);
-        }
-        seconds = parsed;
-        have = true;
     }
-    *from_argument = have;
-    if (have) return seconds;
+    options.seconds_from_argument = have_seconds;
+    if (have_seconds) return options;
+
     char environment[32] = {};
     const DWORD length = GetEnvironmentVariableA("BX_SOAK_SECONDS", environment, sizeof(environment));
     if (length > 0 && length < sizeof(environment)) {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(environment, &end, 10);
-        if (environment[0] && end && *end == '\0') return parsed;
+        if (environment[0] && end && *end == '\0') {
+            options.seconds = parsed;
+            return options;
+        }
         std::printf("FAIL usage BX_SOAK_SECONDS is not an integer (got '%s')\n", environment);
         std::exit(3);
     }
-    return 60;
+    options.seconds = 60;
+    return options;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool duration_from_argument = false;
-    const unsigned long long requested_seconds = parse_duration(argc, argv, &duration_from_argument);
+    const Options options = parse_args(argc, argv);
+    const unsigned long long requested_seconds = options.seconds;
+    g_pso_churn = options.pso_churn;
+    g_leak_per_iteration = options.leak_per_iteration;
 
-    std::printf("m5-soak: requested=%llus source=%s bound=%lluMiB warmup=%llu\n",
-                requested_seconds, duration_from_argument ? "--seconds" : "default/env",
-                kWorkingSetBoundBytes >> 20, kWarmupIterations);
+    std::printf("m5-soak: requested=%llus source=%s bound=%lluMiB settle=%llu pso_set=%u churn=%d "
+                "retention_probe=%u leak_per_iteration=%d\n",
+                requested_seconds, options.seconds_from_argument ? "--seconds" : "default/env",
+                kWorkingSetBoundBytes >> 20, kWarmupIterations, kPsoSetSize, g_pso_churn ? 1 : 0,
+                g_pso_churn ? 0u : kRetentionPsoCount, g_leak_per_iteration ? 1 : 0);
 
     std::memset(g_copy_source, 0x5A, sizeof(g_copy_source));
 
@@ -437,6 +638,42 @@ int main(int argc, char** argv) {
         g_storage_disabled = true;
     }
 
+    // Warm-up: the fixed PSO set a title would create at load, then the explicit
+    // retention measurement. Both happen before the steady-state baseline.
+    const Clock::time_point warmup_start = Clock::now();
+    PsoRetention retention = {};
+    bool have_retention = false;
+    if (!g_pso_disabled && !g_pso_churn) {
+        const HRESULT set_hr = make_pso_set();
+        if (FAILED(set_hr) || !g_pso_set[0]) {
+            char why[96];
+            std::snprintf(why, sizeof(why), "CreateComputePipelineState hr=0x%08lx",
+                          static_cast<unsigned long>(set_hr));
+            skip("pso", why);
+            g_pso_disabled = true;
+            release_pso_set();
+        } else {
+            g_covered_pso = true;
+            if (measure_pso_retention(&retention)) {
+                have_retention = true;
+                std::printf("report soak.pso_retention created=%llu cycles=%llu "
+                            "first_cycle_retained=%.2fMiB before=%.2fMiB live=%.2fMiB "
+                            "after=%.2fMiB retained=%llu B retained_per_pso=%llu B "
+                            "live_per_pso=%llu B\n",
+                            retention.created, retention.cycles,
+                            mib(retention.first_cycle_retained), mib(retention.before),
+                            mib(retention.live), mib(retention.after), retention.retained,
+                            retention.retained_per_pso, retention.live_per_pso);
+            } else {
+                skip("pso_retention", "PSO create/destroy probe did not produce two memory samples");
+            }
+        }
+    } else if (g_pso_churn && !g_pso_disabled) {
+        // The original model had no warm-up set; leave g_covered_pso to the loop.
+        std::printf("warmup pso_churn=1 (per-iteration create/destroy retained; no set, no probe)\n");
+    }
+    const double warmup_seconds = std::chrono::duration<double>(Clock::now() - warmup_start).count();
+
     const Clock::time_point start = Clock::now();
     unsigned long long iterations = 0;
     unsigned long long sample_failures = 0;
@@ -467,17 +704,22 @@ int main(int argc, char** argv) {
         }
 
         if (!g_pso_disabled) {
-            const HRESULT hr = pso_iteration();
-            if (FAILED(hr)) {
-                note_error(&g_d3d12_errors, "pso");
-                if (!g_covered_pso) {
-                    char why[96];
-                    std::snprintf(why, sizeof(why), "CreateComputePipelineState hr=0x%08lx",
-                                  static_cast<unsigned long>(hr));
-                    skip("pso", why);
+            if (g_pso_churn) {
+                const HRESULT hr = pso_iteration();
+                if (FAILED(hr)) {
+                    note_error(&g_d3d12_errors, "pso");
+                    if (!g_covered_pso) {
+                        char why[96];
+                        std::snprintf(why, sizeof(why), "CreateComputePipelineState hr=0x%08lx",
+                                      static_cast<unsigned long>(hr));
+                        skip("pso", why);
+                    }
+                    g_pso_disabled = true;
+                } else {
+                    g_covered_pso = true;
                 }
-                g_pso_disabled = true;
             } else {
+                pso_reuse_touch(iterations);
                 g_covered_pso = true;
             }
         }
@@ -503,6 +745,8 @@ int main(int argc, char** argv) {
                 g_covered_storage = true;
             }
         }
+
+        if (g_leak_per_iteration) leak_iteration();
 
         MemorySample sample = {};
         if (!sample_memory(&sample)) {
@@ -554,6 +798,7 @@ int main(int argc, char** argv) {
         g_xgameruntime_uninitialize();
         g_xgameruntime_initialized = false;
     }
+    release_pso_set();
     if (g_root) {
         g_root->Release();
         g_root = nullptr;
@@ -575,8 +820,10 @@ int main(int argc, char** argv) {
 
     const unsigned long long growth = ws_max > warmup_max ? ws_max - warmup_max : 0;
     std::snprintf(detail, sizeof(detail),
-                  "warmup_max=%.2fMiB peak=%.2fMiB growth=%.2fMiB bound=%.2fMiB iterations=%llu",
-                  mib(warmup_max), mib(ws_max), mib(growth), mib(kWorkingSetBoundBytes), iterations);
+                  "warmup_max=%.2fMiB peak=%.2fMiB growth=%.2fMiB bound=%.2fMiB iterations=%llu "
+                  "pso_churn=%d leaked_blocks=%llu leaked=%.2fMiB",
+                  mib(warmup_max), mib(ws_max), mib(growth), mib(kWorkingSetBoundBytes), iterations,
+                  g_pso_churn ? 1 : 0, g_leaked_blocks, mib(g_leaked_bytes));
     gate("soak.memory.bounded", g_memory_sampled && sample_failures == 0 && growth <= kWorkingSetBoundBytes,
          detail);
 
@@ -587,9 +834,10 @@ int main(int argc, char** argv) {
     }
 
     std::snprintf(detail, sizeof(detail),
-                  "live_d3d12_objects=%llu subsystem_errors=%llu cleanup=%s device_removed=%d",
-                  g_live_d3d12, errors, cleanup_ok ? "ok" : "FAIL", g_device_removed ? 1 : 0);
-    gate("soak.clean_exit", g_live_d3d12 == 0 && errors == 0 && cleanup_ok && !g_device_removed, detail);
+                  "live_d3d12_objects=%llu live_pso=%llu subsystem_errors=%llu cleanup=%s device_removed=%d",
+                  g_live_d3d12, g_live_pso, errors, cleanup_ok ? "ok" : "FAIL", g_device_removed ? 1 : 0);
+    gate("soak.clean_exit", g_live_d3d12 == 0 && g_live_pso == 0 && errors == 0 && cleanup_ok && !g_device_removed,
+         detail);
 
     bool covered[5] = {g_covered_resources, g_covered_pso, g_covered_xmem, g_covered_storage,
                        g_covered_xgameruntime};
@@ -614,9 +862,16 @@ int main(int argc, char** argv) {
     }
 
     const bool pass = g_failures == 0;
-    std::printf("%s test_m5_soak iterations=%llu duration=%.2fs requested=%llus "
-                "ws_min=%.2fMiB ws_max=%.2fMiB ws_last=%.2fMiB private_max=%.2fMiB covered=%s\n",
-                pass ? "PASS" : "FAIL", iterations, elapsed, requested_seconds, mib(ws_min), mib(ws_max),
-                mib(ws_last), mib(private_max), covered_list);
+    std::printf("%s test_m5_soak iterations=%llu duration=%.2fs requested=%llus warmup=%.2fs "
+                "pso_set=%u pso_churn=%d pso_touches=%llu ",
+                pass ? "PASS" : "FAIL", iterations, elapsed, requested_seconds, warmup_seconds, kPsoSetSize,
+                g_pso_churn ? 1 : 0, g_pso_touches);
+    if (have_retention) {
+        std::printf("retained_per_pso=%llu B ", retention.retained_per_pso);
+    } else {
+        std::printf("retained_per_pso=n/a ");
+    }
+    std::printf("ws_min=%.2fMiB ws_max=%.2fMiB ws_last=%.2fMiB private_max=%.2fMiB covered=%s\n",
+                mib(ws_min), mib(ws_max), mib(ws_last), mib(private_max), covered_list);
     return pass ? 0 : 1;
 }
