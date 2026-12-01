@@ -72,7 +72,10 @@ static ID3D12RootSignature *make_empty_root_signature() {
     return root;
 }
 
-static void wait_gpu(ID3D12CommandQueue *queue) {
+// Returns true when the fence signalled within the 10 s bound. A timeout is
+// reported to the caller rather than exiting, so the DispatchRays gate can own
+// a failure instead of the process aborting before it prints.
+static bool wait_gpu(ID3D12CommandQueue *queue) {
     ID3D12Fence *fence = nullptr;
     API(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
         __uuidof(ID3D12Fence), (void **)&fence), "CreateFence");
@@ -81,16 +84,15 @@ static void wait_gpu(ID3D12CommandQueue *queue) {
         std::printf("FAIL api CreateEvent error=%lu\n", (unsigned long)GetLastError());
         std::exit(3);
     }
+    bool completed = true;
     API(queue->Signal(fence, 1), "Signal");
     if (fence->GetCompletedValue() < 1) {
         API(fence->SetEventOnCompletion(1, event), "SetEventOnCompletion");
-        if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0) {
-            std::printf("FAIL api GPU completion within 10 s\n");
-            std::exit(3);
-        }
+        completed = WaitForSingleObject(event, 10000) == WAIT_OBJECT_0;
     }
     CloseHandle(event);
     fence->Release();
+    return completed;
 }
 
 int main() {
@@ -212,30 +214,55 @@ int main() {
         allocator, nullptr, __uuidof(ID3D12GraphicsCommandList4), (void **)&list4),
         "CreateCommandList ID3D12GraphicsCommandList4");
 
+    // BuildRaytracingAccelerationStructure, SetPipelineState1 and DispatchRays all
+    // return void: recording them cannot fail. The earlier version gated them with
+    // gate(..., true, ...), which proved only that the calls had been made. Each
+    // milestone is now its own command list, executed to a fence, so the gate can
+    // fail: the list ran, the GPU completed inside the 10 s bound, and the device
+    // was not removed.
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build = {};
     build.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
     build.Inputs = inputs;
     build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
     list4->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-    gate("blas.build.record", true, "one indexed triangle");
 
-    // Minimal state objects have no shader exports. Empty tables are the
-    // only valid records to submit without inventing a shader identifier.
-    D3D12_DISPATCH_RAYS_DESC dispatch = {};
-    dispatch.Width = 1;
-    dispatch.Height = 1;
-    dispatch.Depth = 1;
-    list4->SetPipelineState1(state_object);
-    list4->DispatchRays(&dispatch);
-    gate("dispatch_rays.record", true, "1x1x1; empty raygen/miss/hit/callable tables");
-
-    API(list4->Close(), "Close command list");
+    API(list4->Close(), "Close BLAS command list");
     ID3D12CommandList *lists[] = {(ID3D12CommandList *)list4};
     queue->ExecuteCommandLists(1, lists);
-    wait_gpu(queue);
+    bool executed = wait_gpu(queue);
     hr = device->GetDeviceRemovedReason();
-    std::snprintf(detail, sizeof(detail), "device_removed_reason=0x%08lx", (unsigned long)hr);
-    gate("device.healthy", hr == S_OK, detail);
+    std::snprintf(detail, sizeof(detail),
+        "one indexed triangle; gpu_completed=%d device_removed_reason=0x%08lx",
+        executed ? 1 : 0, (unsigned long)hr);
+    gate("blas.build.execute", executed && hr == S_OK, detail);
+
+    if (FAILED(hr)) {
+        // A removed device fails every later gate for the same reason; report once.
+        std::snprintf(detail, sizeof(detail), "device_removed_reason=0x%08lx", (unsigned long)hr);
+        gate("device.healthy", false, detail);
+    } else {
+        // Minimal state objects have no shader exports. Empty tables are the
+        // only valid records to submit without inventing a shader identifier.
+        API(allocator->Reset(), "Reset command allocator");
+        API(list4->Reset(allocator, nullptr), "Reset command list");
+        D3D12_DISPATCH_RAYS_DESC dispatch = {};
+        dispatch.Width = 1;
+        dispatch.Height = 1;
+        dispatch.Depth = 1;
+        list4->SetPipelineState1(state_object);
+        list4->DispatchRays(&dispatch);
+
+        API(list4->Close(), "Close DispatchRays command list");
+        queue->ExecuteCommandLists(1, lists);
+        executed = wait_gpu(queue);
+        hr = device->GetDeviceRemovedReason();
+        std::snprintf(detail, sizeof(detail),
+            "1x1x1 empty raygen/miss/hit/callable tables; gpu_completed=%d device_removed_reason=0x%08lx",
+            executed ? 1 : 0, (unsigned long)hr);
+        gate("dispatch_rays.execute", executed && hr == S_OK, detail);
+        std::snprintf(detail, sizeof(detail), "device_removed_reason=0x%08lx", (unsigned long)hr);
+        gate("device.healthy", hr == S_OK, detail);
+    }
 
     skip("ray.hit.nonzero", "no precompiled SM 6.5 DXIL raygen/closest-hit shaders; minimal state object has no shader exports");
     bx_log_emit(BX_LOG_INFO, "test_d3d12_dxr", "fixture_result", "PASS minimal-state-object");
