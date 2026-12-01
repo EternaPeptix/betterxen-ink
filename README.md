@@ -9,13 +9,13 @@
 ![Platform: Apple Silicon](https://img.shields.io/badge/platform-Apple%20Silicon%20(ARM64)-1f6feb?logo=apple&logoColor=white)
 ![Graphics: D3DMetal 3.0](https://img.shields.io/badge/graphics-D3DMetal%203.0%20%2F%20Metal-8957e5)
 ![Stack: Rust + C++20 PE32+](https://img.shields.io/badge/stack-Rust%20%2B%20C%2B%2B20%20PE32%2B-dea584)
-![Status: experimental](https://img.shields.io/badge/status-experimental%20(M3)-0969da)
+![Status: experimental](https://img.shields.io/badge/status-experimental%20(M5)-0969da)
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2ea043)
 
 </div>
 
 > [!IMPORTANT]
-> **Experimental status.** BetterXen is an active, open-source compatibility engineering project with **Milestone M0 and Milestone M1 verified complete** on synthetic PE32+ workloads under CrossOver 26.3 + Rosetta 2, and **Milestone M3** (`Full Shaders, Streaming & Texture Correctness`) currently active. **Commercial Xbox game execution is not yet supported.** CrossOver, Rosetta 2, and D3DMetal are externally installed dependencies and are never bundled or redistributed.
+> **Experimental status.** BetterXen is an active, open-source compatibility engineering project. **Milestones M0–M4 are verified complete** on synthetic PE32+ workloads under CrossOver 26.3 + Rosetta 2 + D3DMetal: M3 (`Full Shaders, Streaming & Texture Correctness`) and M4 (`3D Rendering, DXR/BVH4 & Upscaling`) each have a recorded, independently reviewed receipt from `scripts/hybrid/accept-m3.sh` and `accept-m4.sh` on a real Apple Silicon host. **Milestone M5** (`Software Audio/DSP, Saves & Stability`) is active. **Commercial Xbox game execution is not yet supported**, and no live GPU frame has been measured. CrossOver, Rosetta 2, and D3DMetal are externally installed dependencies and are never bundled or redistributed.
 
 BetterXen builds the missing Xbox Game OS layer around **CrossOver 26.3+**, **Rosetta 2**, and **D3DMetal 3.0** on Apple Silicon:
 - **Native ARM64 macOS tooling** (`launcher/`, Rust) for host diagnostics, PE32+ static probing, CrossOver bottle orchestration, and structured trace aggregation.
@@ -36,9 +36,9 @@ flowchart LR
     M0["M0: Foundation & Shims\n(Verified Complete)"]:::done
     M1["M1: Boot to D3D12\n(Verified Complete — 16/16)"]:::done
     M2["M2: First Frame &\nShader Gate\n(Verified Complete)"]:::done
-    M3["M3: Shaders &\nTexture Tiling\n(Active)"]:::active
-    M4["M4: 3D, DXR/BVH\n& Input"]:::planned
-    M5["M5: Audio, Saves\n& Stability"]:::planned
+    M3["M3: Shaders &\nTexture Tiling\n(Verified Complete — 10/10)"]:::done
+    M4["M4: 3D, DXR/BVH\n& Input\n(Verified Complete — 5/5)"]:::done
+    M5["M5: Audio, Saves\n& Stability\n(Active)"]:::active
     M6["M6: Cache & 16 GB\nOptimization"]:::planned
 
     M0 --> M1 --> M2 --> M3 --> M4 --> M5 --> M6
@@ -70,9 +70,9 @@ Legend: 🟢 **Done / Merged** · 🔵 **Active Milestone** · ⚪ **Planned**
 | **M0 — Repo, ABI & Cross-Build** | 6-track layout, frozen `abi/`, ARM64 `bx-cli`, 16 mingw-w64 C++ PE32+ shims plus the Rust `bx_shader_bridge.dll` (17 verified DLLs), live CrossOver + Rosetta 2 smoke tests (`test_veh_clwb`, `test_shim_exports`) | 🟢 **Verified complete (`#406`)** |
 | **M1 — Boot to `D3D12XboxCreateDevice`** | Full startup shim coverage (`xmem` physical/scatter pages, `XCRDAPI` async file reads, `d3d12_xs` auto-logging COM proxy, offline `xgameruntime` + dynamic loader exports, audio queue stubs, supervised `bx-cli run`, ADR 0007, `test_integration_boot` 19 pass / 2 pending / 0 fail) | 🟢 **Verified complete ([Milestone #17](https://github.com/MacosPorters/betterxen/milestone/17))** |
 | **M2 — First Frame & Shader Gate** | Reversible `system32` staging, public GDK COM `QueryApiImpl` dispatch, `PresentX` → `IDXGISwapChain3::Present` via D3DMetal 3.0, `dxbc-accc` Windows bridge, D3DMetal GPU limits, and Shader Format Gate ADR | 🟢 **Verified complete** |
-| **M3 — Shaders, Streaming & Textures** | DirectStorage decompression, RDNA 2 `xg_xs` texture deswizzling, full shader pipeline. **Branch D2** (`gfx10-translate`, RDNA 2 ISA → HLSL) now translates **control flow** (loops and conditionals, including irreducible flow) as a numbered basic-block state machine; `vcc`/`exec` per-lane branch conditions still refuse by name. The 64-bit-atomic lane's writer prerequisites have all landed (`declare_function`, `insert_call`, `append_function_type`, `inst_num_at` correctness). **The gate is not met:** no M3 PE32+ fixture has a recorded live CrossOver 26.3 + D3DMetal run. | 🔵 **Active** |
-| **M4 — 3D Rendering, DXR/BVH & Input** | BVH4 rehydration → live D3DMetal 3.0 DXR rebuild, PC FidelityFX/MetalFX upscaling shim, full `GameInput` | ⚪ Planned |
-| **M5 — Audio, Saves & Stability** | Software audio/DSP decoding (`AcpHal`/`xapu`/`chad`), `PersistentLocalStorage`, multi-hour soak stability | ⚪ Planned |
+| **M3 — Shaders, Streaming & Textures** | DirectStorage decompression, RDNA 2 `xg_xs` texture deswizzling, full shader pipeline. **Branch D2** (`gfx10-translate`, RDNA 2 ISA → HLSL) now translates **control flow** (loops and conditionals, including irreducible flow) as a numbered basic-block state machine; `vcc`/`exec` per-lane branch conditions still refuse by name. The 64-bit-atomic lane's writer prerequisites have all landed (`declare_function`, `insert_call`, `append_function_type`, `inst_num_at` correctness). **The gate is met:** `scripts/hybrid/accept-m3.sh betterxen d3dmetal` runs all M3 PE32+ fixtures on the real CrossOver 26.3.0 + D3DMetal host and reports **10 ok, exit 0** (`test_xg_xs`, `test_shader_gate`, `test_xcrdapi`, `test_xcrdapi_xbox`, `test_xcrdapi_abi`, `d3d12-multiqueue` plus its `--omit-compute-wait` control, `test_console_cache`, `test_wave_lanes`, and the native `test_dxil_normalize`); independently reproduced in review (SOUND WITH CAVEATS). No live GPU frame was measured. | 🟢 **Verified complete** |
+| **M4 — 3D Rendering, DXR/BVH & Input** | **Shipped:** a keyboard-backed `GameInput` pad with scripted presses and `int3` assert stepping; a synthetic DXR fixture (`ID3D12Device5` query, minimal `CreateStateObject`, BLAS prebuild/build, `DispatchRays`); a synthetic upscaled scene (`vs_5_0`/`ps_5_0` low-res render → bilinear 64×64 upscale, **byte-exact** readback). **Gate met:** `scripts/hybrid/accept-m4.sh betterxen d3dmetal` reports **5 ok, exit 0** on the real CrossOver 26.3.0 + D3DMetal host (independently reviewed, SOUND WITH CAVEATS). **Limits:** the DXR evidence is D3DMetal API-surface acceptance — **no ray-hit/raygen correctness** (`ray.hit.nonzero` is a documented SKIP: no SM 6.5 DXIL raygen shader) and both D3D12 fixtures link `d3d12.dll` directly, so they evidence D3DMetal, **not** BetterXen's `d3d12_xs` proxy; the "upscaled scene" is a full-screen gradient with a bilinear sample pass, **not** FidelityFX/MetalFX compute; console FSPX compute translation and the Xbox vtable facade are not implemented. | 🟢 **Verified complete** |
+| **M5 — Audio, Saves & Stability** | Software audio/DSP decoding (`AcpHal`/`xapu`/`chad`), `PersistentLocalStorage`, multi-hour soak stability. **Measured so far:** `test_xgameruntime_saves` passes on the real host (round trip, SCID isolation, damaged files, failed replace, 64 threaded + 160 cross-process submits); `AcpHal` matches upstream (64 MiB default APU heap, `SHAPE_CONTEXTS`); `xapu`/`chad` are still command-ring stubs with **no DSP decoding**, there is **no audio output path** (no XAudio2_9/CoreAudio sink), and there is **no soak fixture**. | 🔵 **Active** |
 | **M6 — Cache, 16 GB Tuning & Polish** | Persistent PSO/shader disk cache, Lockhart 16 GB unified memory optimization, Metal System Trace tuning | ⚪ Planned |
 
 See [docs/architecture/parallel-tracks.md](docs/architecture/parallel-tracks.md) and [docs/roadmap.md](docs/roadmap.md) for full details.
@@ -130,12 +130,12 @@ The repository is organized into disjoint track directories around a single froz
 | Directory | Track | Stack | Contents |
 | --- | --- | --- | --- |
 | [`abi/`](abi/README.md) | Shared (frozen) | C headers + `.def` | Versioned cross-DLL headers (`bx_config.h`, `bx_log.h`, `bx_xmem_internal.h`, `bx_shader_bridge.h`) and canonical export tables for all 17 shim DLLs (16 mingw-w64 C++ shims plus the Rust `bx_shader_bridge.dll`) |
-| `launcher/` | Track A | Rust (`arm64`) | `bx-cli` (`doctor`, `probe`, `shader`, `trace`, `run`), `bx-probe` (PE32+ import classifier), `bx-telemetry` (JSONL trace aggregator) |
+| `launcher/` | Track A | Rust (`arm64`) | `bx-cli` (`doctor`, `probe`, `shader` + `shader translate`/`shader coverage`, `setup`, `preflight`, `trace`, `run`, `stop`), `bx-probe` (PE32+ import classifier), `bx-telemetry` (JSONL trace aggregator) |
 | `shims/runtime_veh/` | Track A | C++20 (`x86_64` PE) | `bx_runtime_veh.dll`: `clwb` VEH trap, `adcx`/`adox` tripwire, Lockhart/Anaconda memory profile config, structured JSONL logging |
 | `shims/win32_bridge/` | Track A | C++20 (`x86_64` PE) | `api-ms-win-core-psm-appnotify-l1-1-0/1.dll` stubs and `ext-ms-win-rtcore-ntuser-*` → `user32.dll` forwarders; CrossOver answers these API-set names itself for static imports, so the files are not loaded that way ([ADR 0007](docs/adr/0007-api-set-shims-under-crossover.md)) |
 | `shims/xmem/`, `shims/xcrdapi/` | Track B | C++20 (`x86_64` PE) | `xmem.dll` (13 Xbox memory APIs + internal region stats) and `XCRDAPI.dll` (`DStorageGetFactory` async I/O) |
 | `shims/d3d12_xs/`, `shims/xg_xs/`, `shims/ffx_bvh_hooks/` | Track C | C++20 (`x86_64` PE) | Xbox D3D12 COM proxy over D3DMetal 3.0, RDNA 2 texture tiling (`XG`), and future FidelityFX/BVH4 hooks |
-| `shader-transpiler/` | Track D | Rust (`arm64`) | `dxbc-accc` (`DXBC`/`DXIL`/`ACCC`/`FSPX` classifier), future RDNA 2 transpiler & `d3dmetal-native` isolation harness |
+| `shader-transpiler/` | Track D | Rust (`arm64`) | `dxbc-accc` (`DXBC`/`DXIL`/`ACCC`/`FSPX` classifier, bitstream reader/writer), `gfx10-translate` (GFX10.3 ISA → HLSL for **VS/PS**, including control flow as a basic-block state machine), `dxil-atomic64`/`dxil-wave32` (64-bit-atomic lock-sequence and wave32 lowering), `d3dmetal-harness` (isolation probe + golden VS/PS pairs) |
 | `shims/xgameruntime/`, `shims/gameinput/`, `shims/audio/` | Track E | C++20 (`x86_64` PE) | Offline GDK runtime (`xgameruntime.dll`), `GameInput.dll` (`@1`), and `AcpHal.dll`/`xapu.dll`/`chad.dll` |
 | [`tests/conformance/`](tests/conformance/README.md) | Track F | C++20 (`x86_64` PE) | Auto-discovered clean-room synthetic PE32+ test binaries (`test_*/CMakeLists.txt`) |
 
@@ -175,7 +175,12 @@ target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp
 target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_shim_exports.exe
 target/debug/bx-cli trace /tmp/bx-test.jsonl
 
-# 5. Check Markdown links & repository hygiene
+# 5. Reproduce a milestone exit gate on a CrossOver host and write a receipt
+#    (one line per fixture plus the raw JSONL under artifacts/m3 or artifacts/m4)
+scripts/hybrid/accept-m3.sh betterxen d3dmetal   # M3: 10 ok expected
+scripts/hybrid/accept-m4.sh betterxen d3dmetal   # M4: 5 ok expected
+
+# 6. Check Markdown links & repository hygiene
 python3 scripts/audit/docs_hygiene.py
 ```
 
@@ -188,6 +193,10 @@ python3 scripts/audit/docs_hygiene.py
 | `bx-cli shader <blob>` | Classifies a `DXBC` shader container (`DXIL` vs. legacy `SHDR`/`SHEX` vs. `ACCC`/`FSPX`) |
 | `bx-cli run --exe <path> ...` | Launches a PE32+ binary under CrossOver/Wine with `env_clear()` host isolation (`--inherit-env` opt-in), `ROSETTA_ADVERTISE_AVX=1`, `WINEDLLOVERRIDES`, `BX_PROFILE`, and JSONL trace capture. Needs `--bottle` or `--prefix`; supervised with timeout, stall, memory and output limits and writes a JSON record |
 | `bx-cli stop (--bottle B \| --prefix P)` | Recovers an environment after a supervisor was force-killed |
+| `bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]` | Translates a console `ACCC`/`FSPX` **VS/PS pair** to HLSL with `gfx10-translate`; `<layout>` is the root signature's parameters (e.g. `T,S:0:0,C2:1:0,B:2:0`) |
+| `bx-cli shader coverage <dir>` | Ranks what blocks translation across a folder of `*_VS.*` / `*_PS.*` shaders |
+| `bx-cli setup [--find] [--target-exe <p>] [--gdk-root <d>] [--ghidra-results <d>] [--dxc-dir <d>]` | Remembers where the target build, GDK, Ghidra results and open-source DXC are on this machine (outside the repository) |
+| `bx-cli preflight` | Checks host, CrossOver, the target build, the GDK, the Ghidra results and disk space; fails if anything is missing |
 | `bx-cli trace <log.jsonl>` | Aggregates `bx_runtime_veh.dll` logs (unimplemented API counts, COM vtable misses, `clwb` VEH traps, ADX tripwires) |
 
 ---
@@ -208,19 +217,23 @@ See [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [docs/architectu
 
 ## Current Verified Scope & Limitations
 
-- **Verified (local Apple M5, macOS 27.2.1, CrossOver 26.3, Rosetta 2):**
-  - Native ARM64 `bx-cli`, `bx-probe`, `bx-telemetry`, and `dxbc-accc` unit tests.
-  - All 17 x86-64 PE32+ shim DLLs — the 16 mingw-w64 C++ shims plus the Rust-built `bx_shader_bridge.dll` — pass strict PE Export Directory verification (111 exact names, ordinals, forwarders, 0 extra exports) and carry zero dynamic MinGW runtime dependencies. `scripts/build-shims.sh` cross-compiles the 16 C++ shims with CMake/mingw-w64 and builds `bx_shader_bridge.dll` with `cargo` for `x86_64-pc-windows-gnu`.
-  - `test_veh_clwb.exe` executes AVX2+FMA, traps and skips `clwb` via `bx_runtime_veh.dll`, and exercises starter `XMemAlloc`/`XMemTransferMemory` under CrossOver/Wine.
-  - `test_shim_exports.exe` loads all 16 mingw-w64 C++ shim DLLs and resolves 25 runtime exports via `LoadLibraryA` / `GetProcAddress` inside CrossOver/Wine.
-- **Not yet verified at runtime (built and export-verified locally, not run under CrossOver):**
-  - The build of `test_shim_exports.exe` on this revision also loads the Rust-built `bx_shader_bridge.dll` and resolves its three frozen exports (`bx_shader_inspect`, `bx_shader_prepare_for_d3dmetal`, `bx_shader_free_buffer`), so the table covers 17 DLLs / 28 checks. The fixture compiles and links and `scripts/build-shims.sh` confirms the bridge's three exports statically, but the 28-check run across 17 DLLs under CrossOver/Wine has **not** been executed on this revision — the previous 16-DLL / 25-check pass was. Compiling, linking and export agreement do not establish that `LoadLibraryA` / `GetProcAddress` succeed for the bridge. This remains a load-and-resolve check in any case: it does not show the bridge *works*; `test_shader_gate.exe` exercises it functionally.
-- **Not yet implemented (M1–M6):**
-  - `d3d12_xs.dll` COM device/command-list/PSO proxy and `PresentX` swapchain presentation.
-  - `xmem.dll` physical/scatter page mapping and `XCRDAPI.dll` async DirectStorage queues.
-  - `xg_xs.dll` RDNA 2 texture tiling/deswizzling and DXR/BVH4 rehydration interception.
-  - Console `ACCC`/`FSPX` RDNA 2 → DXIL/MSL shader transpilation (gated on M2).
-  - Real software audio/DSP decoding behind `AcpHal`/`xapu`/`chad` and full `GameInput` polling.
+- **Verified (local Apple M3 Max, 64 GiB, macOS 26.5.1, CrossOver 26.3.0, Rosetta 2, D3DMetal 3.0)** — every line below was measured on this host; none is inherited from an earlier revision:
+  - **Rust workspace:** `cargo test --locked --workspace --no-fail-fast -- --test-threads=1` → **371 passed, 0 failed** across the launcher, probe, telemetry, shader-transpiler and native-lowering suites (the 127 GFX10.3 ISA decoder vectors and the 3 golden VS/PS pairs included).
+  - **Shim set:** `scripts/build-shims.sh` cross-compiles the 16 mingw-w64 C++ shims and the Rust `bx_shader_bridge.dll` and strictly verifies **17 PE32+ DLLs, 116 exact exports, 0 extra, 0 forbidden MinGW imports**.
+  - **`test_shim_exports.exe` passes: 28 checks verified across 17 shim DLLs** — every C++ shim loads via `LoadLibraryA` and the Rust bridge's frozen exports resolve via `GetProcAddress` inside CrossOver/Wine.
+  - **M3 receipt — `scripts/hybrid/accept-m3.sh betterxen d3dmetal` → 10 ok, exit 0** (`artifacts/m3/`): `test_xg_xs` (RDNA 2 tiling), `test_shader_gate` (75 checks: DXIL SM 6.6 pass, ACCC-only refusal, wave-wide refusal), `test_xcrdapi` and `test_xcrdapi_xbox` (DirectStorage, including GDeflate and zlib `compression_lz`), `test_xcrdapi_abi`, `d3d12-multiqueue` **plus its `--omit-compute-wait` negative control** (compute → direct cross-queue texture read-back, byte-exact), `test_console_cache` (HLSL disk cache), `test_wave_lanes` (carried `PSV0` wave lanes), and the native `test_dxil_normalize`. Independently reviewed: **SOUND WITH CAVEATS**, gaps fixed.
+  - **M4 receipt — `scripts/hybrid/accept-m4.sh betterxen d3dmetal` → 5 ok, exit 0** (`artifacts/m4/`): `test_d3d12_dxr` (`ID3D12Device5` query, minimal `CreateStateObject`, BLAS prebuild/build, `DispatchRays` — each executed to a fence), `test_d3d12_upscale` (16×16 gradient scene → bilinear 64×64 upscale, **byte-exact** read-back against an independent integer CPU model, tolerance 0), `test_gameinput_keyboard`, `test_gameinput_script` (scripted presses), `test_veh_continue_asserts`. Independently reviewed: **SOUND WITH CAVEATS**, every caveat closed.
+  - **M5 partial:** `test_xgameruntime_saves` passes on the same host (round trip, SCID isolation, damaged files, failed replace, 64 threaded + 160 cross-process submits).
+- **Measured limits — do not read the receipts as more than they are:**
+  - The **DXR** evidence is D3DMetal **API-surface acceptance**, not ray-tracing correctness: `ray.hit.nonzero` is a documented **SKIP** (no SM 6.5 DXIL raygen/closest-hit shader is available), so BLAS traversal, triangle hits, shader-binding tables and payload delivery are unproven.
+  - Both D3D12 fixtures link **`d3d12.dll` directly**, so they measure **D3DMetal**, not BetterXen's `d3d12_xs` proxy; `CreateStateObject` hands out a raw host `ID3D12StateObject` (`child_unproxied`), and the Xbox vtable facade upstream carries is not adopted here.
+  - The M4 "upscaled scene" is a full-screen gradient with a **bilinear pixel-shader sample pass** — not FidelityFX/MetalFX, and not console compute translation.
+  - **No live GPU frame has been measured** (no `Present`-to-display receipt).
+- **Not yet implemented:**
+  - Console `ACCC`/`FSPX` **compute** shader translation — `gfx10-translate` is VS/PS only, which is the blocker for the FidelityFX upscaler's 29 console compute containers; the deeper lane is broken down in the roadmap.
+  - Real software audio/DSP decoding behind `xapu`/`chad` (both are command-ring stubs) and **any audio output path** — there is no `XAudio2_9` or CoreAudio sink in the tree.
+  - A multi-hour soak benchmark with bounded-memory evidence.
+  - `XGameSaveGetRemainingQuota` / `XGameSaveFilesGetRemainingQuota` quota reporting (stubs; the save round trip itself works).
   - Commercial Xbox game execution.
 
 ---

@@ -76,7 +76,14 @@ for name in $FIXTURES; do
         --shims "$BIN" --log "$LOG" --exe "$exe" >"$OUT/$name.out" 2>&1
     status=$?
     case $status in
-        0)   ok "$name (0)"
+        0)   # A fixture may exit 0 while printing its own SKIP (test_d3d12_dxr does,
+             # for ray-hit correctness). Surface that on the receipt line so a skip
+             # cannot hide behind a plain "ok".
+             if grep -q '^SKIP:' "$OUT/$name.out" 2>/dev/null; then
+                 ok "$name (0; internal SKIP: $(grep -m1 '^SKIP:' "$OUT/$name.out" | cut -c7-))"
+             else
+                 ok "$name (0)"
+             fi
              ;;
         77)  skip "$name (77: $(grep -m1 '^SKIP:' "$OUT/$name.out" 2>/dev/null || echo 'no SKIP line'))"
              ;;
