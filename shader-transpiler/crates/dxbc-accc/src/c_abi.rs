@@ -21,6 +21,8 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
+use gfx10_translate::{Inst, RootKind, RootLayout, RootParameter, Translation, Unsupported};
+
 use super::{
     DxbcSummary, ShaderInspection, ShaderKind, ShaderStage, dxil_container_len, inspect_dxbc,
     summarize_dxbc,
@@ -538,7 +540,18 @@ fn translate_pair_status(vs: &[u8], ps: &[u8], out: &mut BxShaderPairTranslation
     {
         return BX_SHADER_ERR_INVALID_BLOB;
     }
-    match gfx10_translate::translate_blobs(vs, ps) {
+    publish_translation(gfx10_translate::translate_blobs(vs, ps), out)
+}
+
+/// Publish a successful translation, or the reason it was refused, into `out`.
+///
+/// The buffers use the ownership of [`publish`], so both free functions release
+/// them.
+fn publish_translation(
+    translated: Result<Translation, Unsupported>,
+    out: &mut BxShaderPairTranslation,
+) -> i32 {
+    match translated {
         Ok(translated) => {
             let published = publish(&translated.vs_hlsl, &mut out.vs_hlsl, &mut out.vs_hlsl_len)
                 .and_then(|()| publish(&translated.ps_hlsl, &mut out.ps_hlsl, &mut out.ps_hlsl_len))
@@ -553,6 +566,141 @@ fn translate_pair_status(vs: &[u8], ps: &[u8], out: &mut BxShaderPairTranslation
             Err(()) => BX_SHADER_ERR_OOM,
         },
     }
+}
+
+/// Decode one console blob exactly as [`gfx10_translate::translate_blobs`] does,
+/// so a rooted refusal reads like an unrooted one.
+fn decode_console_blob(blob: &[u8], what: &str) -> Result<Vec<Inst>, Unsupported> {
+    let words = gfx10_translate::container::code_words(blob)
+        .map_err(|e| Unsupported(format!("{what}: {e}")))?;
+    gfx10_translate::decode(&words).map_err(|e| Unsupported(format!("{what} decode: {e}")))
+}
+
+/// Read and validate the caller's root layout.
+///
+/// `None` is the invalid layout the header names: `parameters` NULL with a
+/// non-zero `parameter_count`, a parameter `type` outside `0..=4`, or a count
+/// whose element slice would not be addressable. A parameter's
+/// `num_32bit_values`, `shader_register` and `register_space` are copied as
+/// given.
+///
+/// `memory_based` is always `false`, and **that is a caller-visible limitation, not a
+/// default**: the header names `D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI` as
+/// the memory mapping form of the rooted call but does not define that flag's bit for this
+/// ABI (and `flags` carries the whole `D3D12_ROOT_SIGNATURE_FLAGS` set), so choosing the
+/// memory form from an unknown bit would guess. The register form is therefore the only one
+/// this entry point asks the translator for, and a caller that passes a signature it knows
+/// to be memory-based would get its shader translated with the **register** mapping —
+/// `s(8 + d)` rather than byte `4 * d` of root data — and `BX_SHADER_OK` with wrong HLSL.
+/// Do not pass a memory-based signature to this call until the flag's bit is defined and
+/// handled here.
+///
+/// # Safety
+///
+/// When `layout.parameters` is non-null and `layout.parameter_count` is
+/// non-zero, the array must be readable for that many
+/// [`BxShaderRootParameter`]s.
+unsafe fn read_root_layout(layout: &BxShaderRootLayout) -> Option<RootLayout> {
+    let count = layout.parameter_count as usize;
+    // A NULL array with no parameters describes an empty signature; every root
+    // value a shader reads is then outside it. This is not the header's
+    // invalid layout, which is a NULL array with a non-zero count.
+    if count == 0 {
+        return Some(RootLayout::default());
+    }
+    if layout.parameters.is_null() {
+        return None;
+    }
+    // `from_raw_parts` requires the slice's byte size not to exceed
+    // `isize::MAX`. A count that large cannot be satisfied on any real root
+    // signature, and reserving it eagerly would abort the process on allocation
+    // failure, so a count that cannot be reserved is reported instead of
+    // attempted.
+    if count > isize::MAX as usize / std::mem::size_of::<BxShaderRootParameter>() {
+        return None;
+    }
+    let mut root = Vec::new();
+    if root.try_reserve_exact(count).is_err() {
+        return None;
+    }
+    // SAFETY: non-null, and the caller guarantees this many readable elements.
+    let parameters = unsafe { std::slice::from_raw_parts(layout.parameters, count) };
+    for parameter in parameters {
+        let kind = match parameter.r#type {
+            0 => RootKind::Table,
+            1 => RootKind::Constants,
+            2 => RootKind::Cbv,
+            3 => RootKind::Srv,
+            4 => RootKind::Uav,
+            _ => return None,
+        };
+        root.push(RootParameter {
+            kind,
+            values: parameter.num_32bit_values,
+            register: parameter.shader_register,
+            space: parameter.register_space,
+        });
+    }
+    Some(RootLayout {
+        parameters: root,
+        memory_based: false,
+    })
+}
+
+/// The rooted form of [`translate_pair_status`]: the same keys and console-code
+/// validation, then a translation against the validated layout.
+fn translate_pair_status_rooted(
+    vs: &[u8],
+    ps: &[u8],
+    layout: &BxShaderRootLayout,
+    out: &mut BxShaderPairTranslation,
+) -> i32 {
+    if vs.is_empty() || ps.is_empty() {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    // The header promises the keys whenever both inputs are readable, also
+    // when the translation is refused.
+    out.vs_key = fnv1a64(vs);
+    out.ps_key = fnv1a64(ps);
+    if gfx10_translate::container::code_words(vs).is_err()
+        || gfx10_translate::container::code_words(ps).is_err()
+    {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    // SAFETY: the entry point requires `layout` to be readable, and its
+    // `parameters` array readable for `parameter_count` elements.
+    let Some(root) = (unsafe { read_root_layout(layout) }) else {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    };
+    // The header promises entry k of root parameter i at register k of space
+    // `100 + i`, with `USE CB <root parameter> <entry>` lines. `gfx10-translate`
+    // keeps every table in space 100 and drops the table index, so a second
+    // table (or a table that is not root parameter 0) would be declared at the
+    // wrong space and named as table 0. Refuse that rather than hand the caller
+    // a layout that binds the wrong resources.
+    let tables: Vec<usize> = root
+        .parameters
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.kind == RootKind::Table)
+        .map(|(i, _)| i)
+        .collect();
+    if tables.len() > 1 || tables.first().is_some_and(|&i| i != 0) {
+        let reason = format!(
+            "descriptor tables are declared in space 100 at the entry's own register \
+             (USE CB <entry>, not the ABI's USE CB <root parameter> <entry> at space \
+             100 + <root parameter>), so this layout's table at root parameter {} cannot be \
+             honoured; a layout with one table at root parameter 0 is the only rooted form \
+             this bridge translates",
+            tables[0]
+        );
+        return publish_translation(Err(gfx10_translate::Unsupported(reason)), out);
+    }
+    let translated = decode_console_blob(vs, "VS").and_then(|vs| {
+        decode_console_blob(ps, "PS")
+            .and_then(|ps| gfx10_translate::translate_pair_rooted(&vs, &ps, Some(&root)))
+    });
+    publish_translation(translated, out)
 }
 
 /// Translate a console vertex/pixel shader pair to HLSL.
@@ -595,18 +743,34 @@ pub unsafe extern "C" fn bx_shader_translate_pair(
     status
 }
 
-/// The rooted form of [`bx_shader_translate_pair`].
+/// Translate a console vertex/pixel shader pair with the pipeline's root layout.
 ///
-/// Ink's `gfx10-translate` does **not** yet model a root layout, so this
-/// returns [`BX_SHADER_ERR_UNSUPPORTED`] with a reason rather than silently
-/// falling back to the unrooted path — which would produce a **wrong input
-/// layout**, because the unrooted translator treats every root parameter as a
-/// descriptor table. A null `layout` gives exactly
-/// [`bx_shader_translate_pair`], as the header promises.
+/// A null `layout` is exactly [`bx_shader_translate_pair`]. Otherwise the
+/// layout is validated and [`gfx10_translate::translate_pair_rooted`] resolves
+/// each packed root value to the parameter the layout says it is: a table
+/// stays in space 100, and a root CBV, SRV, UAV or constants parameter is
+/// declared at the title's own register and space and adds a
+/// `USE ROOT <root parameter>` layout line. A shader that reads root data the
+/// layout does not describe is [`BX_SHADER_ERR_UNSUPPORTED`] with a reason.
+///
+/// A layout whose `parameters` is NULL with a non-zero `parameter_count`, or
+/// whose parameter `type` is outside `0..=4`, is
+/// [`BX_SHADER_ERR_INVALID_BLOB`], as the header says. A layout with more than one descriptor
+/// table, or a table that is not root parameter 0, is [`BX_SHADER_ERR_UNSUPPORTED`]: the header
+/// promises entry `k` of root parameter `i` at space `100 + i` with
+/// `USE CB <root parameter> <entry>` lines, and `gfx10-translate` keeps every table in space 100
+/// and drops the table index, so those layouts would bind the wrong resources.
+///
+/// `flags` is accepted and ignored, and **a memory-based signature must not be passed here**: the
+/// header names `D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI` as the memory mapping form
+/// but does not define its bit for this call, so this ABI cannot detect it and would translate
+/// such a shader with the register mapping and return `BX_SHADER_OK`.
 ///
 /// # Safety
 ///
-/// As [`bx_shader_translate_pair`]. `layout` must be null or readable.
+/// As [`bx_shader_translate_pair`]. `layout` must be null or readable, and
+/// `layout.parameters` readable for `layout.parameter_count` elements when it
+/// is non-null with a non-zero count.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bx_shader_translate_pair_rooted(
     vs_bytes: *const u8,
@@ -623,22 +787,15 @@ pub unsafe extern "C" fn bx_shader_translate_pair_rooted(
     if out.is_null() {
         return BX_SHADER_ERR_INVALID_BLOB;
     }
+    // SAFETY: `out` is non-null and the caller guarantees it is writable.
+    unsafe { out.write(BxShaderPairTranslation::EMPTY) };
     let mut result = BxShaderPairTranslation::EMPTY;
     let status = match catch_unwind(AssertUnwindSafe(|| {
         match (input_bytes(vs_bytes, vs_len), input_bytes(ps_bytes, ps_len)) {
             (Some(vs), Some(ps)) => {
-                if vs.is_empty() || ps.is_empty() {
-                    return BX_SHADER_ERR_INVALID_BLOB;
-                }
-                result.vs_key = fnv1a64(vs);
-                result.ps_key = fnv1a64(ps);
-                let reason = "rooted translation is not implemented: gfx10-translate \
-                              models no root signature layout, so a root CBV, SRV, UAV or \
-                              constants parameter would be mis-read as a descriptor table";
-                match publish(reason, &mut result.reason, &mut result.reason_len) {
-                    Ok(()) => BX_SHADER_ERR_UNSUPPORTED,
-                    Err(()) => BX_SHADER_ERR_OOM,
-                }
+                // SAFETY: `layout` is non-null and the caller guarantees it is
+                // readable for one structure and its parameter array.
+                translate_pair_status_rooted(vs, ps, unsafe { &*layout }, &mut result)
             }
             _ => BX_SHADER_ERR_INVALID_BLOB,
         }
@@ -646,6 +803,7 @@ pub unsafe extern "C" fn bx_shader_translate_pair_rooted(
         Ok(status) => status,
         Err(_) => BX_SHADER_ERR_TRANSLATE,
     };
+    // Buffers that do not belong to the returned status are not handed out.
     if status != BX_SHADER_OK && status != BX_SHADER_ERR_UNSUPPORTED {
         result.free_buffers();
     }
@@ -698,6 +856,72 @@ mod pair_translation_tests {
         (words(&golden("alu.vs.hex")), words(&golden("alu.ps.hex")))
     }
 
+    /// The bytes of a published buffer. A zero length must come with a null
+    /// pointer, as [`publish`] leaves it.
+    fn published(ptr: *const u8, len: usize) -> Vec<u8> {
+        if len == 0 {
+            assert!(ptr.is_null(), "an empty buffer must not carry a pointer");
+            return Vec::new();
+        }
+        assert!(!ptr.is_null(), "a non-empty buffer must carry a pointer");
+        // SAFETY: a published buffer is readable for its length until the
+        // translation is freed.
+        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+    }
+
+    fn published_text(ptr: *const u8, len: usize) -> String {
+        String::from_utf8(published(ptr, len)).expect("published text is UTF-8")
+    }
+
+    fn root_parameter(kind: u32, values: u32, register: u32, space: u32) -> BxShaderRootParameter {
+        BxShaderRootParameter {
+            r#type: kind,
+            num_32bit_values: values,
+            shader_register: register,
+            register_space: space,
+        }
+    }
+
+    /// The synthetic programs of `gfx10-translate/tests/root.rs` (our own
+    /// assembly, llvm-mc gfx1030), used there to pin the translator's root
+    /// model; the ABI must resolve the same root values.
+    ///
+    /// v_mov_b32 v0, 1.0 ; exp mrt0 v0, v0, v0, v0 done vm ; s_endpgm
+    const FLAT_PS: &str = "7e0002f2 f800180f 00000000 bf810000";
+    // Root values: 0 table pointer (s8); 1, 2 SRV address (s9, s10);
+    // 3, 4 constants (s11, s12); 5, 6 CBV address (s13, s14).
+    //   s_load_dwordx4 s[16:19], s[8:9], 0x20     entry 1 of the table
+    //   buffer_load_dwordx4 v[0:3], v0, s[0:3]    the root SRV's element v0
+    //   s_buffer_load_dwordx4 s[4:7], s[4:7], 0x10   the root CBV's bytes 16..31
+    //   v0 *= s11 ; v1 *= s12 ; v2 += s4 ; v3 += s16 ; exp pos0 ; s_endpgm
+    const REGISTER_FORM_VS: &str = "be800309 8801ff0a 00100000 be8203c1 be8303ff 11014fac e0382000 80000000 \
+         be84030d 8805ff0e 00100000 be8603c1 be8703ff 11014fac f4280102 fa000010 be890380 f4080404 fa000020 f4280408 fa000000 \
+         1000000b 1002020c 06040404 06060610 f80008cf 03020100 bf810000";
+
+    /// Run the rooted entry point over an instruction-word pair.
+    fn translate_rooted(
+        vs_hex: &str,
+        ps_hex: &str,
+        layout: &BxShaderRootLayout,
+    ) -> (i32, BxShaderPairTranslation) {
+        let vs = words(vs_hex);
+        let ps = words(ps_hex);
+        let mut out = BxShaderPairTranslation::EMPTY;
+        // SAFETY: both blobs are readable for their lengths, `layout` points
+        // at a live parameter array, and `out` is writable.
+        let status = unsafe {
+            bx_shader_translate_pair_rooted(
+                vs.as_ptr(),
+                vs.len(),
+                ps.as_ptr(),
+                ps.len(),
+                layout,
+                &mut out,
+            )
+        };
+        (status, out)
+    }
+
     #[test]
     fn a_real_console_pair_translates_and_frees() {
         let (vs, ps) = alu_pair();
@@ -738,36 +962,225 @@ mod pair_translation_tests {
     }
 
     #[test]
-    fn a_null_layout_gives_the_unrooted_translation() {
+    fn a_null_layout_gives_exactly_the_unrooted_translation() {
         let (vs, ps) = alu_pair();
-        let mut out = BxShaderPairTranslation::EMPTY;
-        // SAFETY: a null `layout` is the unrooted form by contract.
-        let status = unsafe {
-            bx_shader_translate_pair_rooted(
-                vs.as_ptr(),
-                vs.len(),
-                ps.as_ptr(),
-                ps.len(),
-                ptr::null(),
-                &mut out,
+        let mut unrooted = BxShaderPairTranslation::EMPTY;
+        let mut rooted = BxShaderPairTranslation::EMPTY;
+        // SAFETY: both calls get readable blobs and a writable `out`; a null
+        // `layout` is the unrooted form by contract.
+        let (unrooted_status, rooted_status) = unsafe {
+            (
+                bx_shader_translate_pair(
+                    vs.as_ptr(),
+                    vs.len(),
+                    ps.as_ptr(),
+                    ps.len(),
+                    &mut unrooted,
+                ),
+                bx_shader_translate_pair_rooted(
+                    vs.as_ptr(),
+                    vs.len(),
+                    ps.as_ptr(),
+                    ps.len(),
+                    ptr::null(),
+                    &mut rooted,
+                ),
             )
         };
+        assert_eq!(unrooted_status, BX_SHADER_OK);
+        assert_eq!(rooted_status, BX_SHADER_OK);
+        assert_eq!(rooted.vs_key, unrooted.vs_key);
+        assert_eq!(rooted.ps_key, unrooted.ps_key);
+        assert_eq!(
+            published(rooted.vs_hlsl, rooted.vs_hlsl_len),
+            published(unrooted.vs_hlsl, unrooted.vs_hlsl_len),
+            "the VS HLSL must be byte-identical"
+        );
+        assert_eq!(
+            published(rooted.ps_hlsl, rooted.ps_hlsl_len),
+            published(unrooted.ps_hlsl, unrooted.ps_hlsl_len),
+            "the PS HLSL must be byte-identical"
+        );
+        assert_eq!(
+            published(rooted.layout, rooted.layout_len),
+            published(unrooted.layout, unrooted.layout_len),
+            "the layout must be byte-identical"
+        );
+        assert!(rooted.reason.is_null() && unrooted.reason.is_null());
+        // SAFETY: both structures were filled by the calls and not yet freed.
+        unsafe {
+            bx_shader_free_pair_translation(&mut unrooted);
+            bx_shader_free_pair_translation(&mut rooted);
+        }
+    }
+
+    #[test]
+    fn a_layout_that_describes_the_root_reads_translates() {
+        // Table, root SRV at t3 space 2, two constants at b1 space 0, root CBV
+        // at b2 space 1: the mixed layout of `gfx10-translate/tests/root.rs`.
+        let parameters = [
+            root_parameter(0, 0, 0, 0),
+            root_parameter(3, 0, 3, 2),
+            root_parameter(1, 2, 1, 0),
+            root_parameter(2, 0, 2, 1),
+        ];
+        let layout = BxShaderRootLayout {
+            parameters: parameters.as_ptr(),
+            parameter_count: parameters.len() as u32,
+            flags: 0,
+        };
+        let (status, mut out) = translate_rooted(REGISTER_FORM_VS, FLAT_PS, &layout);
         assert_eq!(status, BX_SHADER_OK);
-        assert!(out.vs_hlsl_len > 0);
+        let hlsl = published_text(out.vs_hlsl, out.vs_hlsl_len);
+        assert!(
+            hlsl.contains("ByteAddressBuffer rootbuf1 : register(t3, space2);"),
+            "{hlsl}"
+        );
+        assert!(
+            hlsl.contains(
+                "cbuffer ROOTC2 : register(b1, space0) { uint rootc2_0; uint rootc2_1; };"
+            ),
+            "{hlsl}"
+        );
+        assert!(
+            hlsl.contains("cbuffer ROOTCB3 : register(b2, space1) { uint4 rootcb3[4096]; };"),
+            "{hlsl}"
+        );
+        assert!(
+            hlsl.contains("rootbuf1.Load((v0 * 16u + 0u) + 0u)"),
+            "{hlsl}"
+        );
+        assert_eq!(
+            published_text(out.layout, out.layout_len),
+            "USE CB 1\nUSE ROOT 1\nUSE ROOT 2\nUSE ROOT 3\n"
+        );
+        assert!(out.reason.is_null());
+        // The free function releases all three buffers and clears the structure.
+        // SAFETY: `out` was filled by the call and has not been freed.
+        unsafe { bx_shader_free_pair_translation(&mut out) };
+        assert!(
+            out.vs_hlsl.is_null()
+                && out.ps_hlsl.is_null()
+                && out.layout.is_null()
+                && out.reason.is_null()
+        );
+        assert_eq!(out.vs_hlsl_len, 0);
+        assert_eq!(out.ps_hlsl_len, 0);
+        assert_eq!(out.layout_len, 0);
+        assert_eq!(out.reason_len, 0);
+    }
+
+    #[test]
+    fn a_layout_that_does_not_describe_the_root_reads_is_unsupported() {
+        // One table does not describe root value 1 (s9, the root SRV's address).
+        let parameters = [root_parameter(0, 0, 0, 0)];
+        let layout = BxShaderRootLayout {
+            parameters: parameters.as_ptr(),
+            parameter_count: parameters.len() as u32,
+            flags: 0,
+        };
+        let (status, mut out) = translate_rooted(REGISTER_FORM_VS, FLAT_PS, &layout);
+        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
+        assert!(
+            out.vs_hlsl.is_null() && out.ps_hlsl.is_null() && out.layout.is_null(),
+            "a refusal hands out no translation"
+        );
+        let reason = published_text(out.reason, out.reason_len);
+        assert!(
+            reason.contains("beyond the root signature") && reason.contains("s9"),
+            "the refusal must name the register and why, got: {reason}"
+        );
+        // SAFETY: `out` was filled by the call and has not been freed.
+        unsafe { bx_shader_free_pair_translation(&mut out) };
+        assert!(out.reason.is_null() && out.reason_len == 0);
+    }
+
+    /// A second table, or a table that is not root parameter 0, would be declared
+    /// at the wrong register space (the translator keeps every table in space 100
+    /// and the ABI promises `100 + <root parameter>`), so the ABI refuses it rather
+    /// than handing the caller a layout that binds the wrong resources.
+    #[test]
+    fn a_layout_with_a_second_table_is_refused_not_misdeclared() {
+        let parameters = [
+            root_parameter(0, 0, 0, 0),
+            root_parameter(0, 0, 4, 0), // a second descriptor table
+        ];
+        let layout = BxShaderRootLayout {
+            parameters: parameters.as_ptr(),
+            parameter_count: parameters.len() as u32,
+            flags: 0,
+        };
+        let (status, out) = translate_rooted(REGISTER_FORM_VS, FLAT_PS, &layout);
+        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
+        let reason = published_text(out.reason, out.reason_len);
+        assert!(
+            reason.contains("table at root parameter 0")
+                && reason.contains("space 100 + <root parameter>"),
+            "the reason names the gap the ABI cannot honour: {reason}"
+        );
+        assert!(
+            out.vs_hlsl.is_null() && out.layout.is_null(),
+            "nothing else is handed out"
+        );
+    }
+
+    #[test]
+    fn a_layout_whose_only_table_is_not_parameter_0_is_refused() {
+        let parameters = [
+            root_parameter(1, 2, 1, 0), // constants first
+            root_parameter(0, 0, 0, 0), // the table, at root parameter 1
+        ];
+        let layout = BxShaderRootLayout {
+            parameters: parameters.as_ptr(),
+            parameter_count: parameters.len() as u32,
+            flags: 0,
+        };
+        let (status, out) = translate_rooted(REGISTER_FORM_VS, FLAT_PS, &layout);
+        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
+        let reason = published_text(out.reason, out.reason_len);
+        assert!(
+            reason.contains("table at root parameter 1"),
+            "the reason names the parameter the table sits at: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_root_uav_parameter_is_type_4() {
+        // One root UAV at u4 space 3, stride 4 (from `gfx10-translate/tests/root.rs`):
+        //   s0 = s8 ; s1 = s9 | (4 << 16) ; s2 = -1 ; s3 = 0x11014fac
+        //   buffer_load_dword v0, v0, s[0:3], 0 idxen ; exp pos0 ; s_endpgm
+        const ROOT_UAV_VS: &str = "be800308 8801ff09 00040000 be8203c1 be8303ff 11014fac e0302000 80000000 \
+             f80018cf 00000000 bf810000";
+        let parameters = [root_parameter(4, 0, 4, 3)];
+        let layout = BxShaderRootLayout {
+            parameters: parameters.as_ptr(),
+            parameter_count: parameters.len() as u32,
+            flags: 0,
+        };
+        let (status, mut out) = translate_rooted(ROOT_UAV_VS, FLAT_PS, &layout);
+        assert_eq!(status, BX_SHADER_OK);
+        let hlsl = published_text(out.vs_hlsl, out.vs_hlsl_len);
+        assert!(
+            hlsl.contains("RWByteAddressBuffer rootbuf0 : register(u4, space3);"),
+            "{hlsl}"
+        );
+        assert_eq!(published_text(out.layout, out.layout_len), "USE ROOT 0\n");
         // SAFETY: `out` was filled by the call and has not been freed.
         unsafe { bx_shader_free_pair_translation(&mut out) };
     }
 
     #[test]
-    fn a_non_null_layout_is_unsupported_with_a_reason() {
-        let (vs, ps) = alu_pair();
+    fn an_empty_layout_is_valid_not_invalid() {
+        // `parameters` NULL is invalid only with a non-zero count; an empty
+        // signature is a layout the translator can refuse input against.
         let layout = BxShaderRootLayout {
             parameters: ptr::null(),
             parameter_count: 0,
             flags: 0,
         };
+        let (vs, ps) = alu_pair();
         let mut out = BxShaderPairTranslation::EMPTY;
-        // SAFETY: `layout` is readable and `out` is writable.
+        // SAFETY: `layout` is readable with a NULL array and a zero count.
         let status = unsafe {
             bx_shader_translate_pair_rooted(
                 vs.as_ptr(),
@@ -778,10 +1191,104 @@ mod pair_translation_tests {
                 &mut out,
             )
         };
-        assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
-        assert!(out.reason_len > 0, "the refusal must publish a reason");
+        assert_eq!(
+            status, BX_SHADER_OK,
+            "the alu pair reads no root data, so an empty signature translates it"
+        );
+        assert!(out.vs_hlsl_len > 0 && out.ps_hlsl_len > 0);
         // SAFETY: `out` was filled by the call and has not been freed.
         unsafe { bx_shader_free_pair_translation(&mut out) };
+    }
+
+    #[test]
+    fn a_layout_with_a_null_parameter_array_is_invalid() {
+        let (vs, ps) = alu_pair();
+        let layout = BxShaderRootLayout {
+            parameters: ptr::null(),
+            parameter_count: 1,
+            flags: 0,
+        };
+        let mut out = BxShaderPairTranslation::EMPTY;
+        // A sentinel the entry point must clear before it validates anything.
+        out.vs_hlsl_len = 7;
+        // SAFETY: `layout` is readable; its NULL array with a non-zero count is
+        // exactly the invalid layout the contract names.
+        let status = unsafe {
+            bx_shader_translate_pair_rooted(
+                vs.as_ptr(),
+                vs.len(),
+                ps.as_ptr(),
+                ps.len(),
+                &layout,
+                &mut out,
+            )
+        };
+        assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
+        assert!(
+            out.vs_hlsl.is_null()
+                && out.ps_hlsl.is_null()
+                && out.layout.is_null()
+                && out.reason.is_null()
+        );
+        assert_eq!(out.vs_hlsl_len, 0);
+        // Both inputs were readable, so the documented cache keys are still set.
+        assert_eq!(out.vs_key, fnv1a64(&vs));
+        assert_eq!(out.ps_key, fnv1a64(&ps));
+    }
+
+    #[test]
+    fn a_layout_with_an_unknown_parameter_type_is_invalid() {
+        let (vs, ps) = alu_pair();
+        let parameters = [root_parameter(5, 0, 0, 0)];
+        let layout = BxShaderRootLayout {
+            parameters: parameters.as_ptr(),
+            parameter_count: parameters.len() as u32,
+            flags: 0,
+        };
+        let mut out = BxShaderPairTranslation::EMPTY;
+        // SAFETY: `layout` and its one-element array are readable.
+        let status = unsafe {
+            bx_shader_translate_pair_rooted(
+                vs.as_ptr(),
+                vs.len(),
+                ps.as_ptr(),
+                ps.len(),
+                &layout,
+                &mut out,
+            )
+        };
+        assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
+        assert!(
+            out.vs_hlsl.is_null()
+                && out.ps_hlsl.is_null()
+                && out.layout.is_null()
+                && out.reason.is_null()
+        );
+        // SAFETY: `out` is empty; freeing it is a no-op.
+        unsafe { bx_shader_free_pair_translation(&mut out) };
+    }
+
+    #[test]
+    fn a_null_out_is_invalid_for_a_rooted_translation() {
+        let (vs, ps) = alu_pair();
+        let parameters = [root_parameter(0, 0, 0, 0)];
+        let layout = BxShaderRootLayout {
+            parameters: parameters.as_ptr(),
+            parameter_count: parameters.len() as u32,
+            flags: 0,
+        };
+        // SAFETY: `out` is null, which the contract rejects.
+        let status = unsafe {
+            bx_shader_translate_pair_rooted(
+                vs.as_ptr(),
+                vs.len(),
+                ps.as_ptr(),
+                ps.len(),
+                &layout,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
     }
 
     #[test]

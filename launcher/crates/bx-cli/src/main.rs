@@ -1973,8 +1973,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
 /// `bx-cli shader translate <vs> <ps> --out <dir>`: translate a console VS/PS pair
 /// to HLSL with `gfx10-translate` and write `vs.hlsl`, `ps.hlsl` and `layout.txt`.
 ///
-/// Rooted translation is not implemented in this fork (`gfx10-translate` carries no
-/// root-signature model), so there is deliberately no `--root` option to accept.
+/// `gfx10-translate` now models a pipeline's root signature and the bridge's
+/// `bx_shader_translate_pair_rooted` uses it, but this command has no `--root` option to accept a
+/// layout file yet, so it always translates unrooted. Adding `--root` is a follow-up.
 fn cmd_shader_translate(args: &[String]) -> ExitCode {
     let mut vs: Option<&str> = None;
     let mut ps: Option<&str> = None;
