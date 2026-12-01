@@ -7,7 +7,7 @@
 //! 32 lanes the same code computes a 32-lane result and the two halves never see each other, so
 //! the console semantics have to be re-derived rather than emulated.
 //!
-//! This module does **not** emit anything. It walks the decoded [`Inst`] stream, finds those
+//! This module **recognises**; it does not emit. It walks the decoded [`Inst`] stream, finds those
 //! sections, simulates each one **symbolically over the console's 64 lanes**, and reports what the
 //! section turned out to be — a reduction or a prefix of one associative operation — or refuses,
 //! naming the first instruction the simulation could not model. That is the approach recorded for
@@ -15,6 +15,9 @@
 //! simulation, not instruction matching, because one reduction compiles to many different
 //! sequences and a pattern matcher either misses most of them or matches something that is not a
 //! reduction.
+//!
+//! The emission half lives in [`crate::wave_emit`], and it is re-exported here for callers that
+//! already hold a [`WholeWave`].
 //!
 //! Nothing here is called from [`crate::translate::translate_pair`]: the pass is additive, and no
 //! shader translates differently because of it.
@@ -47,6 +50,8 @@
 use crate::decode::{Extension, Inst, Operand};
 use std::collections::HashMap;
 use std::fmt;
+
+pub use crate::wave_emit::{EmitRefusal, emit_hlsl, try_emit_hlsl};
 
 /// Lanes in a console wave.
 pub const LANES: usize = 64;
@@ -180,6 +185,38 @@ pub struct WholeWave {
     pub kind: Kind,
     /// Lanes the console wave computes this over — 64 for a wave64 kernel.
     pub lanes: u32,
+    /// The VGPR holding the per-lane input the fold started from.
+    pub input_vgpr: u16,
+    /// The VGPR the section leaves the whole-wave result in. When more than one register ends up
+    /// holding that result, this is the lowest-numbered one — the order the simulation reports
+    /// registers in.
+    pub result_vgpr: u16,
+}
+
+/// One recognised whole-wave value: which VGPR holds the per-lane input (the value the fold
+/// started from) and which VGPR receives the result.
+///
+/// `section` is the section's ordinal in the program — its index in [`analyse`]'s result is the
+/// natural choice. It is used **only** to keep emitted names distinct: two consecutive sections of
+/// the same shape write the same registers, so a name derived from the registers alone would
+/// declare the same `groupshared` array twice and not compile. A caller emitting several sections
+/// into one shader must give each section its own ordinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WholeWaveIo {
+    pub input_vgpr: u16,
+    pub result_vgpr: u16,
+    pub section: usize,
+}
+
+impl WholeWave {
+    /// Where this recognised value lives, for [`crate::wave_emit::emit_hlsl`].
+    pub fn io(&self, section: usize) -> WholeWaveIo {
+        WholeWaveIo {
+            input_vgpr: self.input_vgpr,
+            result_vgpr: self.result_vgpr,
+            section,
+        }
+    }
 }
 
 impl fmt::Display for WholeWave {
@@ -1016,17 +1053,25 @@ impl Sim {
 
     /// Looks for a whole-wave result in the registers the section wrote.
     fn recognise(&self, last: &Inst) -> Result<WholeWave, Refusal> {
-        let mut found: Vec<(Kind, Op)> = Vec::new();
+        // (kind, op, input VGPR, result VGPR)
+        let mut found: Vec<(Kind, Op, u16, u16)> = Vec::new();
         let mut regs: Vec<(&u16, &[Elem; LANES])> = self.vgpr.iter().collect();
         regs.sort_by_key(|(n, _)| **n);
-        for (_, vector) in regs {
+        for (n, vector) in regs {
             let hit = reduction_op(vector)
                 .map(|op| (Kind::Reduction, op))
                 .or_else(|| prefix_op(vector).map(|op| (Kind::Prefix, op)));
-            if let Some(hit) = hit
-                && !found.contains(&hit)
-            {
-                found.push(hit);
+            let Some((kind, op)) = hit else {
+                continue;
+            };
+            let Some(input) = input_vgpr(vector, kind) else {
+                continue;
+            };
+            // Two registers can end up holding the same whole-wave result (a fold in place and its
+            // broadcast). The semantic result is reported once, against the lowest-numbered
+            // register that holds it.
+            if !found.iter().any(|hit| (hit.0, hit.1) == (kind, op)) {
+                found.push((kind, op, input, *n));
             }
         }
         match found.as_slice() {
@@ -1044,6 +1089,8 @@ impl Sim {
                 op: hit.1,
                 kind: hit.0,
                 lanes: LANES as u32,
+                input_vgpr: hit.2,
+                result_vgpr: hit.3,
             }),
             hits => Err(Refusal {
                 kind: Reason::NotReduction,
@@ -1051,7 +1098,7 @@ impl Sim {
                 why: format!(
                     "the section computes more than one whole-wave result: {}",
                     hits.iter()
-                        .map(|(kind, op)| format!("{kind:?}({})", op.name()))
+                        .map(|(kind, op, _, _)| format!("{kind:?}({})", op.name()))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
@@ -1129,6 +1176,21 @@ fn prefix_op(v: &[Elem; LANES]) -> Option<Op> {
         }
     }
     Some(op)
+}
+
+/// The register a recognised value folded: lane 0 of a reduction, lane 1 of a prefix (whose lane 0
+/// is the bare input). Both helpers above already pinned the register, so this is only a read.
+fn input_vgpr(v: &[Elem; LANES], kind: Kind) -> Option<u16> {
+    let e = match kind {
+        Kind::Reduction => v[0],
+        Kind::Prefix => v[1],
+    };
+    match e {
+        Elem::Fold {
+            op: Some(_), reg, ..
+        } => Some(reg),
+        _ => None,
+    }
 }
 
 /// Where a DPP step reads its permuted source for one lane.
