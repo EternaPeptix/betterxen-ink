@@ -7,9 +7,14 @@ It adds no runner and reports no new Windows or GPU execution results.
 
 ## Implementation checkpoint
 
-Current runner: the same commands are `bx-cli` subcommands (`receipt`, `run`, `bench`,
-`stop`, `frames`) and the workloads are under `tests/conformance/`; see
-[maintainer testing](../maintainer-testing.md). The text below records the protocol as
+**Correction (1 Dec 2026):** `receipt`, `bench`, `stop` and `frames` are **not** `bx-cli`
+subcommands on `main` — that candidate's command did not merge. `bx-cli` today dispatches
+`doctor`, `probe`, `shader`, `setup`, `preflight`, `trace` (JSONL aggregation) and `run`
+(isolated guest execution), and the per-milestone harnesses under `scripts/hybrid/` write their
+receipts to `artifacts/`. The frame intervals this document specifies come from
+`tests/conformance/test_d3d11_frameloop`, which prints one `frame_ms` line per frame and now
+summarises them itself with the nearest-rank percentiles defined below; a measured receipt is
+[`receipts/frame-pacing.md`](receipts/frame-pacing.md). The text below records the protocol as
 first written against the earlier candidate and is kept for its provenance.
 
 The commands below refer to [PR #384](https://github.com/MacosPorters/betterxen/pull/384),

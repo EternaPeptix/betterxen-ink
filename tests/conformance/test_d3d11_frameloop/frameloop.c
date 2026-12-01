@@ -6,15 +6,17 @@
 // buffer (3 vertices), an index buffer (3 indices), a 640x360 RGBA8 render target, no window
 // and no presentation. Each frame clears, draws, issues an event query and waits for it to
 // complete; the interval between consecutive completions is printed as `frame_ms <value>`,
-// one line per frame, so `betterxen-hybrid frames` can summarise them. This measures
-// submit-to-completion of a trivial draw plus synchronisation, NOT presentation or realistic
-// rendering cost.
+// one line per frame, and summarised here with the nearest-rank percentiles of
+// docs/testing/hybrid-workloads.md (rank = ceil(p*n/100), one-based), so a frame-pacing
+// receipt needs nothing but this fixture's stdout. This measures submit-to-completion of a
+// trivial draw plus synchronisation, NOT presentation or realistic rendering cost.
 //
 // Correctness (read back once after the first frame): pixel (0,0) lies outside the triangle
 // and must be the clear colour (0,0,0,255) exactly; the centre pixel must be the triangle
 // colour (0.2, 0.4, 0.8, 1.0) within 0.6 of c*255 (the Direct3D float-to-UNORM tolerance).
-// Usage: frameloop.exe [--negative-control] [frames]  (default 300). Exit 0 pass, 1 wrong pixel, 2 no device,
-// 3 other API failure.
+// Usage: frameloop.exe [--negative-control] [frames]  (default 300). Exit 0 pass; 1 the fixture's
+// own checks failed (a wrong pixel, or an unusable frame interval); 2 no device; 3 other API
+// failure.
 #define COBJMACROS
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -42,6 +44,23 @@ static ID3DBlob *compile(const char *src, const char *target) {
         return NULL;
     }
     return code;
+}
+
+/*
+ * Nearest-rank percentile of `sorted[0..n)`, one-based as
+ * docs/testing/hybrid-workloads.md defines it: rank = ceil(p * n / 100), clamped to [1, n].
+ */
+static double percentile_ms(const double *sorted, int n, double p) {
+    int rank = (int)ceil(p * (double)n / 100.0);
+    if (rank < 1) rank = 1;
+    if (rank > n) rank = n;
+    return sorted[rank - 1];
+}
+
+static int cmp_double(const void *a, const void *b) {
+    const double x = *(const double *)a;
+    const double y = *(const double *)b;
+    return (x > y) - (x < y);
 }
 
 int main(int argc, char **argv) {
@@ -97,6 +116,11 @@ int main(int argc, char **argv) {
     CHECK(ID3D11Device_CreateTexture2D(dev, &td, NULL, &st), "staging");
     CHECK(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)rt, NULL, &rtv), "rtv");
 
+    /* One interval per frame; the receipt's percentiles come from this array. An API failure
+     * exits the process, so only the paths that continue free it explicitly. */
+    double *intervals = (double *)calloc((size_t)frames, sizeof(double));
+    if (intervals == NULL) { printf("FAIL intervals alloc\n"); return 3; }
+
     D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
     ID3D11Query *q; CHECK(ID3D11Device_CreateQuery(dev, &qd, &q), "query");
 
@@ -126,7 +150,8 @@ int main(int argc, char **argv) {
             if (qr == S_OK && done) break;
         }
         QueryPerformanceCounter(&now);
-        printf("frame_ms %.4f\n", (double)(now.QuadPart - prev.QuadPart) * 1000.0 / (double)freq.QuadPart);
+        intervals[f] = (double)(now.QuadPart - prev.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        printf("frame_ms %.4f\n", intervals[f]);
         if (now.QuadPart - flushed.QuadPart >= freq.QuadPart) { fflush(stdout); flushed = now; } // progress once a second
         QueryPerformanceCounter(&prev); // after the print, so that its cost is in no interval
         if (f == 0) {
@@ -144,10 +169,43 @@ int main(int argc, char **argv) {
                 if (fabsf(want[ch] * 255.0f + (negative ? 100.0f : 0.0f) - (float)k[ch]) > 0.6f) bad = 1;
             printf("centre pixel = %u %u %u %u\n", k[0], k[1], k[2], k[3]);
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)st, 0);
-            if (bad) { printf("FAIL pixels\n"); return 1; }
+            if (bad) { printf("FAIL pixels\n"); free(intervals); return 1; }
             QueryPerformanceCounter(&prev);
         }
     }
-    printf("PASS frames=%d\n", frames);
+    /* Summarise the same intervals the per-frame lines carry. The gate asserts only that
+     * every interval is a usable measurement (positive and finite, one per frame); the
+     * percentiles are reported, because a hard frame-time bound would be a property of the
+     * machine rather than of this code. */
+    int usable = 0;
+    double total_ms = 0.0;
+    for (int f = 0; f < frames; f++) {
+        if (intervals[f] > 0.0 && isfinite(intervals[f])) usable++;
+        total_ms += intervals[f];
+    }
+    double *sorted = (double *)calloc((size_t)frames, sizeof(double));
+    if (sorted == NULL) { printf("FAIL intervals sort alloc\n"); free(intervals); return 3; }
+    memcpy(sorted, intervals, (size_t)frames * sizeof(double));
+    qsort(sorted, (size_t)frames, sizeof(double), cmp_double);
+    const double p50 = percentile_ms(sorted, frames, 50.0);
+    const double p95 = percentile_ms(sorted, frames, 95.0);
+    const double p99 = percentile_ms(sorted, frames, 99.0);
+    const double p999 = percentile_ms(sorted, frames, 99.9);
+    const double max_ms = sorted[frames - 1];
+    const double rate = total_ms > 0.0 ? 1000.0 * (double)frames / total_ms : 0.0;
+    printf("note: frame_intervals n=%d usable=%d average_rate_hz=%.1f p50_ms=%.4f p95_ms=%.4f "
+           "p99_ms=%.4f p99.9_ms=%.4f max_ms=%.4f\n",
+           frames, usable, rate, p50, p95, p99, p999, max_ms);
+    printf("gate frametime.intervals %s n=%d usable=%d all_positive_and_finite=%s\n",
+           usable == frames ? "pass" : "FAIL", frames, usable, usable == frames ? "yes" : "no");
+    if (usable != frames) {
+        free(sorted);
+        free(intervals);
+        printf("FAIL frames=%d usable_intervals=%d\n", frames, usable);
+        return 1;
+    }
+    free(sorted);
+    free(intervals);
+    printf("PASS frames=%d p50_ms=%.4f p95_ms=%.4f p99_ms=%.4f\n", frames, p50, p95, p99);
     return 0;
 }
