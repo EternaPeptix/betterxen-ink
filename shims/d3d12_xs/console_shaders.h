@@ -79,6 +79,23 @@ std::string console_cache_path(const void* source, size_t size, bool pixel);
 /* Read a cache entry. False when it is absent, unreadable, empty or implausibly large. */
 bool console_cache_read(const std::string& path, std::vector<uint8_t>& out);
 
+/*
+ * Pipeline-level cache: one entry for a translated VS/PS pair, keyed by fnv1a64 over
+ * both stages' HLSL and the shared layout. A pair that always travels together then
+ * needs one disk read instead of two, and the entry records that the two stages were
+ * compiled as one pair. Per-stage entries are still written, so a stage shared
+ * between pipelines keeps its own hit. The stored form is a 24-byte header (magic
+ * "BXL1", u64 vs bytes, u64 ps bytes) followed by the two DXIL blobs; like the
+ * per-stage cache it is a pure function of the source bytes.
+ */
+std::string console_linked_cache_path(const void* vs_hlsl, size_t vs_size,
+                                      const void* ps_hlsl, size_t ps_size,
+                                      const void* layout, size_t layout_size);
+bool console_linked_cache_read(const std::string& path, std::vector<uint8_t>& vs_out,
+                               std::vector<uint8_t>& ps_out);
+void console_linked_cache_store(const std::string& path, const void* vs, size_t vs_size,
+                                const void* ps, size_t ps_size);
+
 /* Write a cache entry through `<path>.<thread>.tmp` + MoveFileExA, so a reader never sees half
  * a file. A failure is not fatal: the shader is simply compiled again next run. */
 void console_cache_store(const std::string& path, const void* data, size_t size);
