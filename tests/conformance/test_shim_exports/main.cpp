@@ -33,10 +33,14 @@ static const ShimExpectation kChecks[] = {
     {"ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll", "PeekMessageA"},
     {"ext-ms-win-rtcore-ntuser-window-l1-1-0.dll", "ShowWindow"},
     {"ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "CreateWindowExA"},
-    /* The 17th shipped DLL: the Rust-built bridge from abi/defs/bx_shader_bridge.def. */
+    /* The Rust-built bridge from abi/defs/bx_shader_bridge.def. */
     {"bx_shader_bridge.dll", "bx_shader_inspect"},
     {"bx_shader_bridge.dll", "bx_shader_prepare_for_d3dmetal"},
     {"bx_shader_bridge.dll", "bx_shader_free_buffer"},
+    /* The M5 audio lane's DLL (abi/defs/XAudio2_9.def). Kept last so the bridge
+     * entries above stay where older receipts found them. */
+    {"XAudio2_9.dll", "XAudio2Create"},
+    {"XAudio2_9.dll", "XAudio2CreateWithVersionInfo"},
 };
 
 /* Distinct DLLs named in kChecks, so the summary reports a counted number. */

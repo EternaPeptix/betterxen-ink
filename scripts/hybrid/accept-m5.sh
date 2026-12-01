@@ -61,9 +61,14 @@ if [ ! -x "$BX_CLI" ] || [ -n "$STALE" ]; then
     (cd "$ROOT" && cargo build --locked --release -p bx-cli) >"$OUT/build-runner.log" 2>&1 ||
         { echo "FAIL build runner; see $OUT/build-runner.log" >&2; exit 1; }
 fi
-STALE_SHIM=$(find "$ROOT/shims" "$ROOT/abi" -newer "$BIN/d3d12_xs.dll" 2>/dev/null | head -1)
-if [ -n "$STALE_SHIM" ]; then
-    echo "note: shims are older than their sources; run scripts/build-shims.sh first"
+# Compare every built DLL against the newest shim/abi source: testing against one
+# representative DLL produced a false warning after a rebuild that did not relink
+# it (the M5 reviewer hit exactly that), and could let stale DLLs through.
+STALE_SHIM=$(find "$ROOT/shims" "$ROOT/abi" -newer "$BIN" -name '*.cpp' -o -newer "$BIN" -name '*.h' -o -newer "$BIN" -name '*.def' 2>/dev/null | head -1)
+NEWEST_DLL=$(ls -t "$BIN"/*.dll 2>/dev/null | head -1)
+NEWEST_SRC=$(find "$ROOT/shims" "$ROOT/abi" \( -name '*.cpp' -o -name '*.h' -o -name '*.def' \) -newer "$NEWEST_DLL" 2>/dev/null | head -1)
+if [ -n "$NEWEST_SRC" ]; then
+    echo "note: $NEWEST_SRC is newer than $NEWEST_DLL; run scripts/build-shims.sh first"
 fi
 
 failed=0
@@ -90,11 +95,12 @@ run_fixture() {
         --log "$LOG" --exe "$exe" "$@" >"$OUT/$name.out" 2>&1
     status=$?
     case $status in
-        0)   # A fixture may exit 0 while printing its own SKIP (test_m5_soak does when a
-             # single subsystem is unavailable). Surface that on the receipt line so a
-             # skip cannot hide behind a plain "ok".
+        0)   # A fixture may exit 0 while printing its own SKIP, meaning a subsystem
+             # did not run (test_m5_soak does when one is unavailable). That is
+             # UNAVAILABLE, not a pass: the receipt must not read "5 ok" while
+             # something is missing.
              if grep -q '^SKIP:' "$OUT/$name.out" 2>/dev/null; then
-                 ok "$name (0; internal SKIP: $(grep -m1 '^SKIP:' "$OUT/$name.out" | cut -c7-))"
+                 skip "$name (0; internal SKIP: $(grep -m1 '^SKIP:' "$OUT/$name.out" | cut -c7-))"
              else
                  ok "$name (0)"
              fi

@@ -19,7 +19,7 @@ a skip is not a pass.
 
 | Fixture | What it evidences |
 | --- | --- |
-| `test_m5_soak` (30 s default) | a mixed in-process soak — D3D12 resource set, a compute PSO from cached DXIL, `XMemAlloc`/`XMemFree`, a DirectStorage copy, `xgameruntime` — with `soak.memory.bounded`, `soak.iterations`, `soak.no_device_removal`, `soak.clean_exit` |
+| `test_m5_soak` (60 s fixture default; the harness runs 30 s) | a mixed in-process soak — D3D12 resource set, a compute PSO from cached DXIL, `XMemAlloc`/`XMemFree`, a DirectStorage copy, `xgameruntime` — with `soak.memory.bounded`, `soak.iterations`, `soak.no_device_removal`, `soak.clean_exit` |
 | `test_xgameruntime_saves` | save round trip, SCID isolation, damaged files, failed replace, 64 threaded + 160 cross-process submits |
 | `test_acphal_default_heap` | `AcpHal`'s 64 MiB default APU heap in a fresh process |
 | `test_audio_input` | AcpHal command ring, audio mappings, GameInput ordinal 1, dispatcher |
@@ -45,10 +45,12 @@ gate soak.clean_exit pass live_d3d12_objects=0 live_pso=0 subsystem_errors=0
 PASS test_m5_soak ... pso_set=8 pso_churn=0 retained_per_pso=266 B covered=d3d12-resources,pso,xmem,dstorage,xgameruntime
 ```
 
-30.3 million iterations over two hours with **0.50 MiB** of growth — 0.007 MiB/s, against 0.458 MiB/s
-when the fixture created a PSO every iteration. The earlier 600 s failure was the fixture's model, not
-the engine; `-- --pso-churn` still reproduces it, and the retention is reported as its own ungated
-number (`retained_per_pso`, ~266 B here) because it is sample-size dependent.
+30.3 million iterations over two hours with **0.50 MiB** of growth — **6.9e-5 MiB/s**, against the **0.458 MiB/s**
+the fixture measured while it still created a PSO every iteration (a model no title uses; the rate is what grows
+without bound there, not here). The earlier 600 s failure was the fixture's model, not
+the engine; `-- --pso-churn -- --seconds 600` still reproduces it (at 60 s the churn run passes at
+29.05 MiB — the drift needs roughly two minutes to cross the bound), and the retention is reported as
+its own ungated number (`retained_per_pso`, ~266 B here) because it is sample-size dependent.
 
 To reproduce the long run yourself:
 
