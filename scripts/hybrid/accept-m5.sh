@@ -64,7 +64,6 @@ fi
 # Compare every built DLL against the newest shim/abi source: testing against one
 # representative DLL produced a false warning after a rebuild that did not relink
 # it (the M5 reviewer hit exactly that), and could let stale DLLs through.
-STALE_SHIM=$(find "$ROOT/shims" "$ROOT/abi" -newer "$BIN" -name '*.cpp' -o -newer "$BIN" -name '*.h' -o -newer "$BIN" -name '*.def' 2>/dev/null | head -1)
 NEWEST_DLL=$(ls -t "$BIN"/*.dll 2>/dev/null | head -1)
 NEWEST_SRC=$(find "$ROOT/shims" "$ROOT/abi" \( -name '*.cpp' -o -name '*.h' -o -name '*.def' \) -newer "$NEWEST_DLL" 2>/dev/null | head -1)
 if [ -n "$NEWEST_SRC" ]; then
