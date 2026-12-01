@@ -58,6 +58,7 @@ add_subdirectory(ffx_bvh_hooks)
 add_subdirectory(xgameruntime)
 add_subdirectory(gameinput)
 add_subdirectory(audio)
+add_subdirectory(xaudio2_9)
 
 # Track F: Synthetic PE32+ Conformance Suite
 option(BX_BUILD_CONFORMANCE_TESTS "Build synthetic Windows PE32+ conformance binaries" ON)

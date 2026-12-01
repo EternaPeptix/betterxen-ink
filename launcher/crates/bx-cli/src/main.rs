@@ -19,7 +19,10 @@ use bx_telemetry::{ShaderGap, ShaderGapGroup, TraceSummary, TrapCount, summarize
 use dxbc_accc::inspect_dxbc;
 use supervise::{Outcome, Stop};
 
-const SHIM_DLL_OVERRIDES: &str = "bx_runtime_veh,d3d12_xs,xg_xs,xmem,xcrdapi,XCRDAPI,xgameruntime,acphal,AcpHal,xapu,chad,gameinput,GameInput,\
+// `xaudio2_9` is a Wine built-in module name: without a native override Wine loads its
+// own implementation even when the shim sits beside the executable (measured on CrossOver
+// 26.3, where test_audio_playback saw Wine's mfplat/mfreadwrite-backed engine instead of ours).
+const SHIM_DLL_OVERRIDES: &str = "bx_runtime_veh,d3d12_xs,xg_xs,xmem,xcrdapi,XCRDAPI,xgameruntime,acphal,AcpHal,xapu,chad,gameinput,GameInput,xaudio2_9,\
 api-ms-win-core-psm-appnotify-l1-1-0,api-ms-win-core-psm-appnotify-l1-1-1,\
 ext-ms-win-rtcore-ntuser-message-l1-1-0,ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0,\
 ext-ms-win-rtcore-ntuser-window-l1-1-0,ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0=n,b";
@@ -2478,6 +2481,19 @@ sub setup_bottle_wineprefix {
         );
         assert_eq!(fs::read_to_string(&seen).unwrap(), expected);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn xaudio2_9_is_overridden_to_native() {
+        // Wine's built-in xaudio2_9 wins over a native shim of the same name even when the
+        // native file sits beside the executable; measured on CrossOver 26.3, where the
+        // fixture loaded Wine's mfplat-backed engine until this override was added.
+        assert!(
+            SHIM_DLL_OVERRIDES
+                .split(',')
+                .any(|entry| entry.eq_ignore_ascii_case("xaudio2_9")),
+            "SHIM_DLL_OVERRIDES must name xaudio2_9"
+        );
     }
 
     #[test]
