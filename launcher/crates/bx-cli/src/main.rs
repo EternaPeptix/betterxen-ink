@@ -468,6 +468,9 @@ where
 #[derive(Debug)]
 struct RunArgs {
     exe: PathBuf,
+    /// Arguments after `--exe <path>` that are passed to the guest executable
+    /// verbatim (e.g. `--omit-compute-wait` for the multi-queue fixture).
+    guest_args: Vec<String>,
     shims_dir: PathBuf,
     profile: String,
     bottle: Option<String>,
@@ -489,12 +492,18 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut timeout = None;
     let mut backend: Option<String> = None;
 
+    let mut guest_args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--exe" if i + 1 < args.len() => {
                 exe_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--" => {
+                // Everything after `--` belongs to the guest, not bx-cli.
+                guest_args = args[i + 1..].to_vec();
+                break;
             }
             "--shims" if i + 1 < args.len() => {
                 shims_dir = PathBuf::from(&args[i + 1]);
@@ -556,6 +565,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     }
     Ok(RunArgs {
         exe: exe_path.ok_or("error: --exe <path> is required")?,
+        guest_args,
         shims_dir,
         profile,
         bottle,
@@ -873,6 +883,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     let RunArgs {
         exe,
+        guest_args,
         shims_dir,
         profile,
         bottle,
@@ -1010,12 +1021,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
         let mut c = Command::new(&wine_wrapper);
         c.args(["--bottle", bname])
             .args(bottle_options(backend.as_deref()))
-            .arg(&abs_exe);
+            .arg(&abs_exe)
+            .args(&guest_args);
         c
     } else {
         let _ = fs::create_dir_all(&resolved_prefix);
         let mut c = Command::new(&wineloader);
-        c.arg(&abs_exe);
+        c.arg(&abs_exe).args(&guest_args);
         c
     };
 

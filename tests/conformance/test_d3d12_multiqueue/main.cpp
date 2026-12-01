@@ -148,7 +148,7 @@ static const char *kHlsl =
     "  return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);\n"
     "}\n"
     "float4 ps_main(float4 p : SV_Position) : SV_Target {\n"
-    "  return dst.Load(int3(p.xy, 0));\n"
+    "  return src.Load(int3(p.xy, 0));\n"
     "}\n";
 
 static ID3DBlob *compile_shader(const char *entry, const char *target) {
