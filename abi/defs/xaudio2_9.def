@@ -1,0 +1,4 @@
+LIBRARY XAudio2_9.dll
+EXPORTS
+    XAudio2Create
+    XAudio2CreateWithVersionInfo
