@@ -10,6 +10,7 @@ dependencies = [
  "bx-runtime",
  "bx-telemetry",
  "dxbc-accc",
+ "gfx10-translate",
  "libc",
 ]
 

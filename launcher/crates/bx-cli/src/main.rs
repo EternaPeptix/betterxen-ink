@@ -76,7 +76,7 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
-       bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]   Translate a console VS/PS pair to HLSL (gfx10-translate); <layout> is the root signature's parameters, e.g. T,S:0:0,C2:1:0,B:2:0[,mem]\n\
+       bx-cli shader translate <vs> <ps> --out <dir>   Translate a console VS/PS pair to HLSL (gfx10-translate); writes vs.hlsl, ps.hlsl and layout.txt\n\
        bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* shaders\n\
        bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>] [--dxc-dir <dir>]   Remember where the target build, the GDK, the target build's Ghidra results and open-source DXC are on this machine (saved outside the repository); --find searches the home folder for them\n\
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
@@ -1614,7 +1614,6 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let is_target = local_setting("BX_TARGET_EXE", TARGET_EXE_KEY, &config)
         .and_then(|t| fs::canonicalize(t).ok())
         .is_some_and(|t| t == abs_exe);
-    let mut staged_bcpack: Option<PathBuf> = None;
     let mut gdk_shims_dir: Option<PathBuf> = None;
     if gdk_libraries.unwrap_or(is_target) {
         let dxc_dir = local_setting("BX_DXC_DIR", DXC_DIR_KEY, &config);
@@ -1648,7 +1647,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
                         state(bcpack.is_some()),
                         dxc_state
                     ));
-                    staged_bcpack = bcpack;
+                    // `merge_shims` writes BCPack.dll into `out`, and `out` becomes the
+                    // staged shims directory, so that handle is already reachable there.
+                    drop(bcpack);
                     abs_shims = out.clone();
                     gdk_shims_dir = Some(out);
                 }
@@ -1920,6 +1921,124 @@ fn cmd_run(args: &[String]) -> ExitCode {
     })
 }
 
+/// `bx-cli shader translate <vs> <ps> --out <dir>`: translate a console VS/PS pair
+/// to HLSL with `gfx10-translate` and write `vs.hlsl`, `ps.hlsl` and `layout.txt`.
+///
+/// Rooted translation is not implemented in this fork (`gfx10-translate` carries no
+/// root-signature model), so there is deliberately no `--root` option to accept.
+fn cmd_shader_translate(args: &[String]) -> ExitCode {
+    let mut vs: Option<&str> = None;
+    let mut ps: Option<&str> = None;
+    let mut out: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => {
+                out = Some(&args[i + 1]);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                eprintln!(
+                    "unknown option {other}; usage: bx-cli shader translate <vs> <ps> --out <dir>"
+                );
+                return ExitCode::FAILURE;
+            }
+            other => {
+                if vs.is_none() {
+                    vs = Some(other);
+                } else if ps.is_none() {
+                    ps = Some(other);
+                } else {
+                    eprintln!("unexpected argument {other}");
+                    return ExitCode::FAILURE;
+                }
+                i += 1;
+            }
+        }
+    }
+    let (Some(vs_path), Some(ps_path), Some(out_dir)) = (vs, ps, out) else {
+        eprintln!("usage: bx-cli shader translate <vs> <ps> --out <dir>");
+        return ExitCode::FAILURE;
+    };
+    let read = |what: &str, path: &str| match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            eprintln!("error reading {what} {path}: {e}");
+            None
+        }
+    };
+    let (Some(vs_bytes), Some(ps_bytes)) = (read("vs", vs_path), read("ps", ps_path)) else {
+        return ExitCode::FAILURE;
+    };
+    match gfx10_translate::translate_blobs(&vs_bytes, &ps_bytes) {
+        Ok(translated) => {
+            if let Err(e) = fs::create_dir_all(out_dir) {
+                eprintln!("error creating {out_dir}: {e}");
+                return ExitCode::FAILURE;
+            }
+            let write = |name: &str, contents: &str| -> bool {
+                let path = Path::new(out_dir).join(name);
+                match fs::write(&path, contents) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("error writing {}: {e}", path.display());
+                        false
+                    }
+                }
+            };
+            let ok = write("vs.hlsl", &translated.vs_hlsl)
+                && write("ps.hlsl", &translated.ps_hlsl)
+                && write("layout.txt", &translated.layout);
+            if !ok {
+                return ExitCode::FAILURE;
+            }
+            println!("translated {vs_path} + {ps_path}");
+            println!("  {}", Path::new(out_dir).join("vs.hlsl").display());
+            println!("  {}", Path::new(out_dir).join("ps.hlsl").display());
+            println!("  {}", Path::new(out_dir).join("layout.txt").display());
+            for line in translated.layout.lines() {
+                println!("layout: {line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            // A refusal is the translator working: say which instruction it could not
+            // translate rather than writing HLSL that only looks translated.
+            eprintln!("translate refused: {reason}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `bx-cli shader coverage <dir>`: rank what blocks translation across a folder of
+/// `*_VS.*` / `*_PS.*` console shaders.
+fn cmd_shader_coverage(dir: &str) -> ExitCode {
+    match gfx10_translate::coverage::scan(Path::new(dir)) {
+        Ok(coverage) => {
+            println!(
+                "shaders: {}  translated: {}  refused: {}",
+                coverage.shaders,
+                coverage.translated,
+                coverage.shaders - coverage.translated
+            );
+            let ranked = coverage.ranked();
+            if ranked.is_empty() {
+                println!("no refusals");
+                return ExitCode::SUCCESS;
+            }
+            println!("blockers (most frequent first):");
+            for (blocker, count) in ranked {
+                println!("  {count:>5}  {blocker}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error scanning {dir}: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn cmd_shader(path: &str) -> ExitCode {
     let data = match fs::read(path) {
         Ok(d) => d,
@@ -1999,7 +2118,9 @@ impl<'a> Dispatch<'a> {
         };
         match sub.as_str() {
             "--help" | "-h" | "help" => Dispatch::Help,
-            "doctor" | "probe" | "shader" | "trace" | "run" => Dispatch::Sub(sub.as_str()),
+            "doctor" | "probe" | "shader" | "setup" | "preflight" | "trace" | "run" => {
+                Dispatch::Sub(sub.as_str())
+            }
             _ => Dispatch::Unknown(sub.as_str()),
         }
     }
@@ -2029,7 +2150,18 @@ fn main() -> ExitCode {
         Dispatch::Sub(sub) => match sub {
             "doctor" => cmd_doctor(),
             "probe" if args.len() >= 2 => cmd_probe(&args[1]),
+            // `translate`/`coverage` are subcommands, not blob paths: match on args[1]
+            // alone so a missing argument prints that subcommand's usage rather than
+            // being opened as a file named "translate".
+            "shader" if args.len() >= 2 && args[1] == "translate" => {
+                cmd_shader_translate(&args[2..])
+            }
+            "shader" if args.len() >= 2 && args[1] == "coverage" => {
+                cmd_shader_coverage(args.get(2).map_or("", String::as_str))
+            }
             "shader" if args.len() >= 2 => cmd_shader(&args[1]),
+            "setup" => cmd_setup(&args[1..]),
+            "preflight" => cmd_preflight(),
             "trace" if args.len() >= 2 => cmd_trace(&args[1]),
             "run" => cmd_run(&args[1..]),
             // Only reachable when a subcommand that needs an argument got none.
@@ -2835,13 +2967,66 @@ sub setup_bottle_wineprefix {
         );
         assert!(bogus.is_usage_error(), "an unknown subcommand is an error");
 
-        for real in ["doctor", "probe", "shader", "trace", "run"] {
+        for real in [
+            "doctor",
+            "probe",
+            "shader",
+            "setup",
+            "preflight",
+            "trace",
+            "run",
+        ] {
             let argv = args(&[real]);
             let dispatch = Dispatch::classify(&argv);
             assert_eq!(dispatch, Dispatch::Sub(real), "{real} is a real subcommand");
             assert!(!dispatch.usage_on_stdout(), "{real} prints no usage");
             assert!(!dispatch.is_usage_error(), "{real} is not a usage error");
         }
+    }
+
+    /// Every subcommand the usage text advertises must be dispatchable, and the two
+    /// `shader` sub-subcommands must be recognised on `args[1]` rather than being
+    /// opened as a file named "translate"/"coverage".
+    #[test]
+    fn every_advertised_subcommand_is_dispatched() {
+        let usage = usage_text();
+        for advertised in [
+            "doctor",
+            "probe",
+            "shader",
+            "setup",
+            "preflight",
+            "trace",
+            "run",
+        ] {
+            assert!(
+                usage.contains(&format!("bx-cli {advertised}")),
+                "{advertised} is dispatched but not advertised"
+            );
+        }
+        // `shader translate` must not fall through to the blob-path handler: with no
+        // arguments it has to print its own usage and fail, not try to read a file.
+        let argv = args(&["shader", "translate"]);
+        assert_eq!(Dispatch::classify(&argv), Dispatch::Sub("shader"));
+        assert_eq!(cmd_shader_translate(&[]), ExitCode::FAILURE);
+        // A path that is not a console container is refused with the decoder's reason.
+        let bad = env::temp_dir().join(format!("bx-bad-container-{}.bin", std::process::id()));
+        fs::write(&bad, b"not-a-container").unwrap();
+        assert_eq!(
+            cmd_shader_translate(&args(&[
+                bad.to_str().unwrap(),
+                bad.to_str().unwrap(),
+                "--out",
+                env::temp_dir().to_str().unwrap()
+            ])),
+            ExitCode::FAILURE
+        );
+        let _ = fs::remove_file(&bad);
+        // An unknown translate option is refused rather than ignored.
+        assert_eq!(
+            cmd_shader_translate(&args(&["--root", "T,S:0:0"])),
+            ExitCode::FAILURE
+        );
     }
 
     /// Preflight: the target build and the GDK are required, and a missing one is named.
