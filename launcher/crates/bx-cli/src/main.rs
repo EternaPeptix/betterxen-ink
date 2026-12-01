@@ -45,6 +45,12 @@ const HOST_ENV_ALLOWLIST: &[&str] = &[
 /// credentials, so the isolated guest environment lets them through by name; every other
 /// variable is still stripped.
 const DIAGNOSTIC_ENV_ALLOWLIST: &[&str] = &[
+    // `runtime_veh` reads BX_LOG_LEVEL once at DLL load, before the guest's
+    // main() can call SetEnvironmentVariableA, so it must arrive in the
+    // guest's initial environment. BX_CONSOLE_SHADERS gates the opt-in
+    // console-shader translation path in d3d12_xs.
+    "BX_LOG_LEVEL",
+    "BX_CONSOLE_SHADERS",
     "BX_VEH_AV_CONTEXT",
     "BX_VEH_AV_ALL",
     "BX_VEH_WATCH",

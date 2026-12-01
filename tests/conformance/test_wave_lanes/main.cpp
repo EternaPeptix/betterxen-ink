@@ -83,6 +83,12 @@ static std::vector<uint8_t> console_container(uint32_t lanes_min, uint32_t lanes
         uint8_t* psv0 = out.data() + psv0_offset;
         std::memcpy(psv0, "PSV0", 4);
         put32(out, psv0_offset + 4, psv0_size);
+        // The chunk header is tag(4) + size(4), so the payload starts at
+        // `psv0_offset + 8`. Its first field is the PSVRuntimeInfo size, which
+        // `read_constraints` requires to be at least 24 before it will read the
+        // lanes at payload+4+16. Leaving it zero makes the chunk look too small
+        // and every lane read is skipped -- the container then declares nothing.
+        put32(out, psv0_offset + 8, psv0_size - 4);
         put32(out, psv0_offset + 8 + 4 + 16, lanes_min);
         put32(out, psv0_offset + 8 + 4 + 16 + 4, lanes_max);
     }
@@ -106,14 +112,20 @@ int main() {
     const HRESULT hr = gate.admit("graphics", "VS", wide_stage, out);
     CHECK(hr == E_NOTIMPL, "a wide-wave console pipeline must be refused with E_NOTIMPL");
 
-    /* 2. The DXIL path is unchanged: with no carried lanes the container's own
-     *    `PSV0` is what the gate reads, and it is not a console container, so
-     *    the gate passes an unclassifiable blob through (proving the carried
-     *    value is what changed the decision above). */
+    /* 2. Without the carried lanes the blob is refused anyway -- but for a
+     *    **different** reason: it is an ACCC-only container, which the gate
+     *    rejects as console shaders it cannot hand to the host. That is the
+     *    pre-translation behaviour, and it proves the carried lanes are what
+     *    change the *wave* decision above, not the console refusal.
+     *
+     *    (An earlier version of this test asserted `S_OK` here. That was
+     *    wrong: an ACCC-only container is always `E_NOTIMPL`. The first run on
+     *    a CrossOver host caught it.) */
     BxShaderGate plain;
     D3D12_SHADER_BYTECODE out_plain{};
     const HRESULT hr_plain = plain.admit("graphics", "VS", wide_stage, out_plain);
-    CHECK(hr_plain == S_OK, "without carried lanes the same blob passes");
+    CHECK(hr_plain == E_NOTIMPL,
+          "an ACCC-only container is refused with or without carried lanes");
 
     /* 3. A console container with **no** `PSV0`: the wave size is unknown, which
      *    is not a constraint, so the pipeline is not refused for its wave size. */

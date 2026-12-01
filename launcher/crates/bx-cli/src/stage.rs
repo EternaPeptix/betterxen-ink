@@ -602,9 +602,13 @@ mod tests {
         let (_t, shims, prefix) = setup("deps");
         let sys = system32_dir(&prefix);
         let staged = stage(&shims, &sys).unwrap();
-        assert_eq!(staged.len(), 3, "{staged:?}");
+        assert_eq!(staged.len(), 4, "{staged:?}");
         assert_eq!(fs::read(sys.join("bx_runtime_veh.dll")).unwrap(), b"veh v1");
         assert_eq!(fs::read(sys.join("gameinput.dll")).unwrap(), b"shim v1");
+        assert_eq!(
+            fs::read(sys.join("bx_shader_bridge.dll")).unwrap(),
+            b"shim v1"
+        );
         assert!(
             !sys.join("unrelated.dll").exists(),
             "only SYSTEM32_SHIMS and imported shims are staged"

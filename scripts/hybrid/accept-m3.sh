@@ -75,6 +75,14 @@ for name in $FIXTURES; do
     # pass vacuously, so the flag is set for those two and only those two: the rest of
     # the receipt must reflect the default configuration a title would see.
     case $name in
+        # `log_gate` emits INFO for pass decisions, and the default level is WARN
+        # (PR #79); this fixture asserts on those records, so INFO is requested
+        # for it. The variable must be in the environment before the shim DLLs
+        # attach, so a SetEnvironmentVariableA inside the test is too late.
+        test_shader_gate|test_xcrdapi|test_xcrdapi_xbox)
+            BX_LOG_LEVEL=info BX_CONSOLE_SHADERS=1 "$ROOT/target/release/bx-cli" run --bottle "$BOTTLE" --backend "$BACKEND" \
+                --shims "$BIN" --log "$LOG" --exe "$exe" >"$OUT/$name.out" 2>&1
+            ;;
         test_console_cache|test_wave_lanes)
             BX_CONSOLE_SHADERS=1 "$ROOT/target/release/bx-cli" run --bottle "$BOTTLE" --backend "$BACKEND" \
                 --shims "$BIN" --log "$LOG" --exe "$exe" >"$OUT/$name.out" 2>&1
