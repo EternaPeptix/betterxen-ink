@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# M5 soak lane: a bounded, in-process mixed workload (D3D12 resources + compute PSO,
-# xmem allocate/free, XCRDAPI memory-to-memory DirectStorage copy, xgameruntime init)
-# with a per-iteration working-set sample and a bounded-memory gate.
+# M5 soak lane: a bounded, in-process mixed workload (D3D12 resources, a fixed
+# warm-up compute-PSO set reused in steady state, xmem allocate/free, XCRDAPI
+# memory-to-memory DirectStorage copy, xgameruntime init) with a per-iteration
+# working-set sample and a bounded-memory gate on steady-state growth. A separate,
+# ungated create/destroy probe reports retained bytes per PSO; --pso-churn restores
+# the original per-iteration PSO churn for comparison.
 # Reuses the cached DXC 1.9.2609 fill_cs66 DXIL blob from d3dmetal-harness, like
 # test_shader_gate. psapi is linked for GetProcessMemoryInfo.
 add_executable(test_m5_soak main.cpp)
