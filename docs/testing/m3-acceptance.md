@@ -1,9 +1,12 @@
 # M3 acceptance runner
 
 `scripts/hybrid/accept-m3.sh` runs the **M3 exit gate** on a CrossOver host and
-writes a receipt. It exists because **no M3 PE32+ fixture has a recorded live
-CrossOver 26.3 + D3DMetal run** — one of the three named gaps in
-[`docs/roadmap.md`](../roadmap.md).
+writes a receipt. It was written because **no M3 PE32+ fixture had a recorded
+live CrossOver 26.3 + D3DMetal run**; the gate now passes (**10 ok, exit 0** on an
+Apple M3 Max, macOS 26.5.1, CrossOver 26.3.0) and the receipt is what the
+`Verified complete` status in [`docs/roadmap.md`](../roadmap.md) rests on.
+Independent review verdict for M3: **SOUND WITH CAVEATS** (one documentation gap,
+since fixed).
 
 ## Command
 
@@ -16,7 +19,9 @@ scripts/hybrid/accept-m3.sh <bottle> [d3dmetal|vkd3d]
 backend that runs SM 6.6 DXIL**, so use it for `test_shader_gate`; `vkd3d`
 reports `Cannot load DXIL conversion library` for those PSOs.
 
-The script builds `target/release/bx-cli` if it is missing.
+The script builds `target/release/bx-cli` if it is missing **or older than the launcher
+sources**, so a stale runner cannot fail a fixture for the wrong reason; it also warns when
+`shims/` or `abi/` are newer than the built DLLs.
 
 ## What it runs
 
