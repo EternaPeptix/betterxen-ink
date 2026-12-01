@@ -54,6 +54,9 @@ const DIAGNOSTIC_ENV_ALLOWLIST: &[&str] = &[
     // guest's initial environment. BX_CONSOLE_SHADERS gates the opt-in
     // console-shader translation path in d3d12_xs.
     "BX_LOG_LEVEL",
+    // test_m5_soak reads its default soak duration before its main loop; the value
+    // is a non-negative second count, never a secret.
+    "BX_SOAK_SECONDS",
     "BX_CONSOLE_SHADERS",
     "BX_VEH_AV_CONTEXT",
     "BX_VEH_AV_ALL",
