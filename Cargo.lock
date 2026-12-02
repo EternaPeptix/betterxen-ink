@@ -33,6 +33,10 @@ name = "bx-telemetry"
 version = "0.2.0"
 
 [[package]]
+name = "bx-xma"
+version = "0.2.0"
+
+[[package]]
 name = "d3dmetal-harness"
 version = "0.2.0"
 dependencies = [

@@ -21,10 +21,24 @@ algorithm.
   GPL-3.0-or-later as that licence allows); FFmpeg's copyright lines are kept
   verbatim in both files. See [`THIRD_PARTY_NOTICES.md`](../../../THIRD_PARTY_NOTICES.md)
   and the [adoption audit](../../../docs/research/xma-adoption-audit.md).
-- **Status:** **nothing calls it yet.** This crate is in the workspace so it
-  builds and its tests run; there is no C ABI, no `xaudio2_9.cpp` change, no
-  new DLL and no decode path in the guest yet. A follow-up links the
-  `staticlib` output into the audio shim.
+- **Status:** **wired into `XAudio2_9.dll`** (as of the XMA wire-up). `src/c_api.rs`
+  adds `bx_xma_decode(channels, sample_rate, data, data_len, bits, out, out_capacity)`
+  — one XMA2 frame in, `FRAME_SAMPLES * channels` interleaved `i16` samples out,
+  `S_OK`/`E_NOTIMPL`/`E_FAIL`, `catch_unwind` across the FFI, plus
+  `bx_xma_frame_samples()`. `bx_xma_decode_packet` walks **every** frame in the
+  buffer — following `read_frame()`'s `next` across packets, on a single
+  `Decoder`, so the overlap between consecutive frames is carried — and
+  reports `samples_written` — the only size a caller may enqueue, because the
+  tail of the destination past it is untouched. A packet whose header says other
+  streams' packets come first (`skip`), or that an earlier frame finishes inside
+  it (`first_frame_bit`), is refused with `E_NOTIMPL` instead of being played
+  out of order; a buffer that is not a whole number of 2048-byte packets is
+  refused rather than walked off its end. The audio shim links the `staticlib` output and decodes a source
+  voice whose format tag is `WAVE_FORMAT_XMA2` (0x0165). **Limits of that
+  slice:** a fresh `Decoder` per buffer, so the overlap `flush()` produces is
+  not carried *between* buffers; and a frame whose bits would cross the end of
+  the given buffer is dropped (a streaming decoder keeps those bits for the next
+  packet). A streaming decoder across buffers is the follow-up.
 
 ## Building and testing
 
@@ -32,9 +46,9 @@ algorithm.
 cargo test -p bx-xma
 ```
 
-That runs the 20 kept upstream unit tests plus the 4 tests in
-`tests/roundtrip.rs` (24 tests, 0 ignored). There are no dependencies outside
-`std`.
+That runs the 20 kept upstream unit tests, the 4 tests in
+`tests/roundtrip.rs`, and the 5 C ABI tests in `src/c_api.rs` (29 tests,
+0 ignored). There are no dependencies outside `std`.
 
 ## Public API
 

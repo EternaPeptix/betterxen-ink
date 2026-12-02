@@ -28,6 +28,7 @@
 //! FFmpeg copyright (c) 2007 Baptiste Coudurier, Benjamin Larsson, Ulion.
 //! Copyright (c) 2008 - 2011 Sascha Sommer, Benjamin Larsson.
 
+pub mod c_api;
 mod tables;
 
 use std::sync::OnceLock;

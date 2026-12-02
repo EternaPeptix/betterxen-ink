@@ -37,6 +37,11 @@ RUSTC="$BRIDGE_RUSTC" CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw
     "$BRIDGE_CARGO" build --locked --release -j "$JOBS" --manifest-path "$ROOT_DIR/Cargo.toml" \
     -p bx-bcpack --target "$BRIDGE_TARGET" --target-dir "$ROOT_DIR/target"
 
+echo "=== Building libbx_xma.a with $("$BRIDGE_RUSTC" --version) ==="
+RUSTC="$BRIDGE_RUSTC" CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+    "$BRIDGE_CARGO" build --locked --release -j "$JOBS" --manifest-path "$ROOT_DIR/Cargo.toml" \
+    -p bx-xma --target "$BRIDGE_TARGET" --target-dir "$ROOT_DIR/target"
+
 cmake -S "$ROOT_DIR/shims" -B "$BUILD_DIR" \
     -DCMAKE_TOOLCHAIN_FILE="$ROOT_DIR/shims/toolchain-mingw64.cmake" \
     -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE:-RelWithDebInfo}"
