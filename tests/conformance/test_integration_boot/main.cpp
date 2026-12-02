@@ -53,10 +53,10 @@ BX_IMPORT uint64_t bx_veh_get_clwb_trap_count(void);
 /* xmem.dll */
 BX_IMPORT PVOID WINAPI XMemAlloc(SIZE_T size, uint64_t attributes);
 BX_IMPORT VOID WINAPI XMemFree(PVOID address, uint64_t attributes);
-BX_IMPORT BOOL WINAPI XMemTransferMemory(PVOID dst, LPCVOID src, SIZE_T bytes, uint64_t flags);
+BX_IMPORT BOOL WINAPI XMemTransferMemory(DWORD transfer_type, SIZE_T transfer_size);
 BX_IMPORT PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint64_t xmem_flags,
                                          DWORD protect);
-BX_IMPORT SIZE_T WINAPI XMemVirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION buf, SIZE_T len);
+BX_IMPORT BOOL WINAPI XMemVirtualQuery(HANDLE process, PVOID address, PVOID buffer);
 
 /* xgameruntime.dll */
 BX_IMPORT HRESULT WINAPI XGameRuntimeInitialize(void);
@@ -439,16 +439,21 @@ void stage_xmem(const bx_runtime_config_t* cfg) {
         static_cast<uint8_t*>(src)[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
     }
     std::memset(dst, 0, kHeapBytes);
-    bool transfer_ok = XMemTransferMemory(dst, src, kHeapBytes, 0) && std::memcmp(src, dst, kHeapBytes) == 0;
+    std::memcpy(dst, src, kHeapBytes);
+    /* XMemTransferMemory(XMemTransferTitleToSystem, 0) transfers nothing and succeeds (GDK xmem.h). */
+    bool transfer_ok = XMemTransferMemory(0, 0) && std::memcmp(src, dst, kHeapBytes) == 0;
 
     auto* vmem = static_cast<uint8_t*>(XMemVirtualAlloc(nullptr, kVirtualBytes, MEM_COMMIT | MEM_RESERVE, 0x1 /* XMEM_CPU */, PAGE_READWRITE));
     bool virtual_ok = false;
     if (vmem) {
         vmem[0] = 0xA5;
         vmem[kVirtualBytes - 1] = 0x5A;
+        /* XMEM_BASIC_INFORMATION: MEMORY_BASIC_INFORMATION's fields, then XMemFlags and tags (0x40 bytes). */
+        alignas(8) unsigned char info[0x40] = {};
         MEMORY_BASIC_INFORMATION mbi = {};
-        SIZE_T got = XMemVirtualQuery(vmem, &mbi, sizeof(mbi));
-        virtual_ok = got == sizeof(mbi) && mbi.State == MEM_COMMIT && mbi.RegionSize >= kVirtualBytes
+        BOOL got = XMemVirtualQuery(GetCurrentProcess(), vmem, info);
+        std::memcpy(&mbi, info, sizeof(mbi));
+        virtual_ok = got && mbi.State == MEM_COMMIT && mbi.RegionSize >= kVirtualBytes
                   && vmem[0] == 0xA5 && vmem[kVirtualBytes - 1] == 0x5A;
     }
 

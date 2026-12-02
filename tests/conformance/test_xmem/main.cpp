@@ -13,8 +13,7 @@ PVOID WINAPI XMemAllocDefault(SIZE_T, uint64_t);
 VOID WINAPI XMemFree(PVOID, uint64_t);
 VOID WINAPI XMemFreeDefault(PVOID, uint64_t);
 PVOID WINAPI XMemVirtualAlloc(PVOID, SIZE_T, DWORD, uint64_t, DWORD);
-SIZE_T WINAPI XMemVirtualQuery(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
-BOOL WINAPI XMemTransferMemory(PVOID, LPCVOID, SIZE_T, uint64_t);
+BOOL WINAPI XMemVirtualQuery(HANDLE, PVOID, PVOID);
 BOOL WINAPI XMemGetWorkingSetStatistics(PVOID, SIZE_T);
 BOOL WINAPI XMemIsToolsMemAvailable();
 }
@@ -84,15 +83,14 @@ int main() {
     CHECK(XMemVirtualAlloc(reserved + page + 1, page * 2 - 1, MEM_COMMIT, kXMemCpu, PAGE_READWRITE)
           == reserved + page);
 
+    // XMEM_BASIC_INFORMATION starts with the MEMORY_BASIC_INFORMATION fields (test_xmem_gdk_forms
+    // covers the rest).
+    alignas(8) unsigned char info[0x40]{};
+    CHECK(XMemVirtualQuery(GetCurrentProcess(), reserved + page, info));
     MEMORY_BASIC_INFORMATION region{};
-    CHECK(XMemVirtualQuery(reserved + page, &region, sizeof(region)) == sizeof(region));
+    std::memcpy(&region, info, sizeof(region));
     CHECK(region.AllocationBase == reserved && region.State == MEM_COMMIT);
     CHECK(region.Protect == PAGE_READWRITE && region.RegionSize == page * 2);
-
-    constexpr char sample[] = "betterxen";
-    CHECK(XMemTransferMemory(reserved, sample, sizeof(sample), 0));
-    CHECK(XMemTransferMemory(reserved + 1, reserved, sizeof(sample), 0));
-    CHECK(std::memcmp(reserved + 1, sample, sizeof(sample)) == 0);
 
     bx_xmem_get_internal_stats(&stats);
     CHECK(stats.committed_virtual_bytes == page * 3 && stats.peak_committed_bytes == page * 3);

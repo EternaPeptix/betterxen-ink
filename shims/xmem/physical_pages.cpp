@@ -1,8 +1,12 @@
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
+#include <utility>
+#include <vector>
 #include <new>
 
 #include "bx_log.h"
@@ -80,7 +84,23 @@ Reservation* reservations = nullptr;
 constexpr ULONG_PTR kFramesPerPage = small_page / 4096;   // 16
 constexpr ULONG_PTR kTagAlignment = 0x1000;              // 256 pages = 16 MB, in frames
 constexpr ULONG_PTR kTagLimit = ULONG_PTR{1} << 25;
-ULONG_PTR next_tag = kTagAlignment;
+
+// The first kTagAlignment-aligned number from which `frames` frames are free of every live block's
+// numbers, or 0 when none is left below kTagLimit. A block's numbers stay taken until all its pages
+// are freed (the block is deleted), so freed numbers are reused (#768).
+ULONG_PTR find_free_tags(PageBlock* list, ULONG_PTR frames) {
+    std::vector<std::pair<ULONG_PTR, ULONG_PTR>> taken;
+    for (PageBlock* block = list; block; block = block->next) {
+        taken.emplace_back(block->first_tag, block->first_tag + block->count * kFramesPerPage);
+    }
+    std::sort(taken.begin(), taken.end());
+    ULONG_PTR candidate = kTagAlignment;
+    for (const auto& [first, end] : taken) {
+        if (candidate <= kTagLimit && frames <= kTagLimit - candidate && candidate + frames <= first) break;
+        if (end > candidate) candidate = (end + kTagAlignment - 1) & ~(kTagAlignment - 1);
+    }
+    return candidate <= kTagLimit && frames <= kTagLimit - candidate ? candidate : 0;
+}
 
 // XMemAllocatePhysicalPages flags (authorized GDK documentation): 2 MB clusters, and the four
 // memory-bandwidth values, which only the Series X Advanced memory mode uses.
@@ -615,7 +635,8 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
 
     Lock lock;
     const SIZE_T count = *num_pages;
-    if (count > (kTagLimit - next_tag) / kFramesPerPage
+    const ULONG_PTR first_tag = count <= kTagLimit / kFramesPerPage ? find_free_tags(blocks, count * kFramesPerPage) : 0;
+    if (!first_tag
         || count > std::numeric_limits<SIZE_T>::max() / sizeof(Page)
         || count > std::numeric_limits<uint64_t>::max() / size) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -651,7 +672,7 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
         SetLastError(error);
         return FALSE;
     }
-    auto* block = new (std::nothrow) PageBlock{next_tag, count, size, count, section, entries, blocks};
+    auto* block = new (std::nothrow) PageBlock{first_tag, count, size, count, section, entries, blocks};
     if (!block) {
         CloseHandle(section);
         delete[] entries;
@@ -662,22 +683,21 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
     for (SIZE_T i = 0; i < count; ++i) entries[i] = {block, true, false};
 
     blocks = block;
-    for (SIZE_T i = 0; i < count; ++i) page_array[i] = next_tag + i * kFramesPerPage;
+    for (SIZE_T i = 0; i < count; ++i) page_array[i] = first_tag + i * kFramesPerPage;
     if (xmem_trace_on()) {
         char detail[160];
         std::snprintf(detail, sizeof(detail), "allocate flags=0x%llx count=%llu tags=%llx..%llx",
                       static_cast<unsigned long long>(flags), static_cast<unsigned long long>(count),
-                      static_cast<unsigned long long>(next_tag),
-                      static_cast<unsigned long long>(next_tag + (count - 1) * kFramesPerPage));
+                      static_cast<unsigned long long>(first_tag),
+                      static_cast<unsigned long long>(first_tag + (count - 1) * kFramesPerPage));
         bx_log_emit(BX_LOG_INFO, "xmem", "alloc_trace", detail);
     }
-    next_tag += count * kFramesPerPage;
-    next_tag = (next_tag + kTagAlignment - 1) & ~(kTagAlignment - 1);
     return TRUE;
 }
 
-// XMemFreePhysicalPages(NumberOfPages, PageArray). Unknown or duplicate tags in `page_array`
-// fail with ERROR_INVALID_PARAMETER without changing `page_array` or live views.
+// XMemFreePhysicalPages(NumberOfPages, PageArray). The GDK declares PageArray _In_reads_, so it is
+// never written. Unknown or duplicate tags fail with ERROR_INVALID_PARAMETER without changing
+// live views.
 extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_array) {
     if (xmem_trace_on() && page_array && count) {
         char detail[160];
@@ -716,7 +736,6 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
         Page* page = find_page(page_array[i]);
         page->allocated = false;
         --page->block->live;
-        page_array[i] = 0;
     }
     for (PageBlock** link = &blocks; *link;) {
         PageBlock* block = *link;

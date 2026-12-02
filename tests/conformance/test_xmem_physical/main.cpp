@@ -149,8 +149,10 @@ bool check_physical_pages() {
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER && base[9] == 0x40);
 
     // Freeing unmaps every view of the pages and leaves the reservation reserved.
+    const ULONG_PTR first_freed = pages[0], last_freed = pages[3];
     CHECK(XMemFreePhysicalPages(4, pages));
-    CHECK(!pages[0] && !pages[3]);
+    // PageArray is _In_reads_ (authorized GDK header): the caller's array is not written.
+    CHECK(pages[0] == first_freed && pages[3] == last_freed);
     CHECK(state_of(base) == MEM_RESERVE && state_of(base + 4 * kPage) == MEM_RESERVE);
     CHECK(!XMemMapPhysicalPages(base, 4, reversed));
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);

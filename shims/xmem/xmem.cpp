@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <utility>
 
@@ -69,10 +70,14 @@ uint64_t physical_bytes = 0;
  * allocation orders (graphics-first or xmem-first) obey one title cap. */
 uint64_t external_bytes = 0;
 uint64_t peak_bytes = 0;
+// Bytes XMemTransferMemory(XMemTransferTitleToSystem) gave to the system: the title cap is lower by
+// that much.
+uint64_t transferred_to_system = 0;
 
 uint64_t title_limit() {
     const auto* config = bx_get_runtime_config();
-    return config ? config->title_memory_limit_bytes : (8ULL << 30);
+    const uint64_t configured = config ? config->title_memory_limit_bytes : (8ULL << 30);
+    return configured > transferred_to_system ? configured - transferred_to_system : 0;
 }
 
 bool can_commit(uint64_t bytes) {
@@ -148,13 +153,145 @@ SIZE_T page_size() {
     }();
     return size;
 }
+
+using VirtualAlloc2Fn = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+
+// VirtualAlloc for an allocation the system places, with a base alignment (0, or a multiple of
+// the 64 KiB allocation granularity) and a highest ending address (0: none).
+PVOID virtual_alloc_placed(SIZE_T size, DWORD type, DWORD protect, SIZE_T alignment, uintptr_t highest) {
+    if (alignment <= 64 * 1024 && !highest) return VirtualAlloc(nullptr, size, type, protect);
+    static const auto virtual_alloc2 = reinterpret_cast<VirtualAlloc2Fn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2")));
+    if (!virtual_alloc2) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return nullptr;
+    }
+    MEM_ADDRESS_REQUIREMENTS requirements{};
+    requirements.Alignment = alignment > 64 * 1024 ? alignment : 0;
+    requirements.HighestEndingAddress = highest ? reinterpret_cast<PVOID>(highest) : nullptr;
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &requirements;
+    return virtual_alloc2(GetCurrentProcess(), nullptr, size, type, protect, &parameter, 1);
+}
+
+// XALLOC_ATTRIBUTES (xmem.h, authorized GDK header): ObjectType:14, PageSize:2, AllocatorId:8,
+// Alignment:5, MemoryType:4, Address32BitMapping:1. XALLOC_ALIGNMENT_4 (2) to _512K (0x13) are
+// 1 << code bytes and XALLOC_ALIGNMENT_ANY is 0. A block at least as large as its
+// XALLOC_PAGESIZE_64KB (1) or _2MB (2) page also starts on a page boundary; a smaller block shares
+// a page with others and gets only its alignment code, so small middleware blocks do not each take
+// a 64 KiB allocation. XALLOC_PAGESIZE_4KB (0) is not taken as an alignment: nearly every request
+// carries it.
+struct AllocRequest {
+    SIZE_T alignment;
+    bool below_4gb;
+};
+
+AllocRequest decode_attributes(uint64_t attributes, SIZE_T size) {
+    const unsigned page_size_code = static_cast<unsigned>((attributes >> 14) & 0x3);
+    const unsigned alignment_code = static_cast<unsigned>((attributes >> 24) & 0x1F);
+    SIZE_T alignment = heap_alignment;
+    if (alignment_code >= 2 && alignment_code <= 0x13) {
+        alignment = std::max<SIZE_T>(alignment, SIZE_T{1} << alignment_code);
+    }
+    const SIZE_T large_page = page_size_code == 1 ? 64 * 1024 : page_size_code == 2 ? 2 * 1024 * 1024 : 0;
+    if (large_page && size >= large_page) alignment = std::max(alignment, large_page);
+    return {alignment, ((attributes >> 33) & 1) != 0};
+}
+
+// XMemAllocDefault blocks aligned up to 4 KiB come from the C heap, with a HeapHeader just before
+// the returned address. Larger alignments, and blocks that must end below 4 GB, are their own
+// VirtualAlloc allocations, recorded here by address; XMemFreeDefault looks here first.
+struct HeapHeader {
+    void* raw;
+    SIZE_T size;
+};
+constexpr SIZE_T max_heap_alignment = 4096;
+std::map<uintptr_t, SIZE_T> virtual_blocks;   // guarded by usage_lock
+
+// The bytes of the allocation that starts at `base`: its regions sharing that AllocationBase, or 0
+// when no allocation starts there.
+uintptr_t allocation_extent(uintptr_t base) {
+    uintptr_t cursor = base;
+    for (;;) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(reinterpret_cast<PVOID>(cursor), &region, sizeof(region)) || region.State == MEM_FREE
+            || reinterpret_cast<uintptr_t>(region.AllocationBase) != base) {
+            break;
+        }
+        cursor = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+    }
+    return cursor - base;
+}
+
+// The XMemFlags given to XMemVirtualAlloc, by reservation, for XMemVirtualQuery. The title frees
+// with VirtualFree, which xmem does not see, so a record is checked when it is used: a plain
+// reservation must still be one allocation of the extent it had, and a placeholder reservation
+// (which the title and xmem split into views) must still not be free at its base. A stale record
+// is dropped.
+struct FlagRange {
+    uintptr_t end;
+    uint64_t flags;
+    uintptr_t extent;   // 0 for placeholder reservations
+};
+std::map<uintptr_t, FlagRange> flag_ranges;   // guarded by usage_lock
+
+// The caller holds usage_lock.
+void record_flags_locked(PVOID base, SIZE_T size, uint64_t flags, bool placeholder) {
+    if (!base || !size) return;
+    const auto begin = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t end = begin + size;
+    auto at = flag_ranges.lower_bound(begin);
+    if (at != flag_ranges.begin() && std::prev(at)->second.end > begin) --at;
+    while (at != flag_ranges.end() && at->first < end) at = flag_ranges.erase(at);
+    flag_ranges[begin] = {end, flags, placeholder ? 0 : allocation_extent(begin)};
+}
+
+void record_flags(PVOID base, SIZE_T size, uint64_t flags, bool placeholder) {
+    std::lock_guard guard(usage_lock);
+    record_flags_locked(base, size, flags, placeholder);
+}
+
+bool lookup_flags(uintptr_t address, uint64_t* flags) {
+    std::lock_guard guard(usage_lock);
+    auto at = flag_ranges.upper_bound(address);
+    if (at == flag_ranges.begin()) return false;
+    --at;
+    if (address >= at->second.end) return false;
+    MEMORY_BASIC_INFORMATION region{};
+    const bool live = at->second.extent
+        ? allocation_extent(at->first) == at->second.extent
+        : VirtualQuery(reinterpret_cast<PVOID>(at->first), &region, sizeof(region)) && region.State != MEM_FREE;
+    if (!live) {
+        flag_ranges.erase(at);
+        return false;
+    }
+    *flags = at->second.flags;
+    return true;
+}
+
+// The title's own process: GetCurrentProcess() or another handle to it.
+bool is_current_process(HANDLE process) {
+    return process == GetCurrentProcess() || (process && GetProcessId(process) == GetCurrentProcessId());
+}
 } // namespace
 
 extern "C" {
 
-PVOID WINAPI XMemAllocDefault(SIZE_T size, uint64_t /*attributes*/) {
+/*
+ * XMemAllocDefault(Size, Attributes) honours the XALLOC_ATTRIBUTES alignment, the 64 KB and 2 MB
+ * page sizes (as alignments, for blocks of at least a page) and Address32BitMapping, which keeps
+ * the block below 4 GB (#768). The
+ * memory type selects console memory the host does not distinguish. Every block is at least
+ * 64-byte aligned, as before.
+ */
+PVOID WINAPI XMemAllocDefault(SIZE_T size, uint64_t attributes) {
     if (size == 0) size = 16;
-    if (size > std::numeric_limits<SIZE_T>::max() - heap_alignment) {
+    const AllocRequest request = decode_attributes(attributes, size);
+    const bool virtual_block = request.alignment > max_heap_alignment || request.below_4gb;
+    const SIZE_T page = page_size();
+    const SIZE_T overhead = virtual_block ? page : request.alignment + sizeof(HeapHeader);
+    if (size > std::numeric_limits<SIZE_T>::max() - overhead) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -165,26 +302,58 @@ PVOID WINAPI XMemAllocDefault(SIZE_T size, uint64_t /*attributes*/) {
         return nullptr;
     }
 
-    auto* allocation = static_cast<unsigned char*>(_aligned_malloc(size + heap_alignment, heap_alignment));
-    if (!allocation) {
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
+    unsigned char* block = nullptr;
+    if (virtual_block) {
+        const SIZE_T committed = (size + page - 1) / page * page;
+        block = static_cast<unsigned char*>(virtual_alloc_placed(
+            committed, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, request.alignment,
+            request.below_4gb ? 0xFFFFFFFFull : 0));
+        if (block && reinterpret_cast<uintptr_t>(block) % request.alignment != 0) {
+            VirtualFree(block, 0, MEM_RELEASE);
+            block = nullptr;
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (!block) {
+            char detail[160];
+            std::snprintf(detail, sizeof(detail), "size=0x%llx attributes=0x%llx alignment=0x%llx error=%lu",
+                          static_cast<unsigned long long>(size), static_cast<unsigned long long>(attributes),
+                          static_cast<unsigned long long>(request.alignment),
+                          static_cast<unsigned long>(GetLastError()));
+            bx_log_emit(BX_LOG_WARN, "xmem", "alloc_default_failed", detail);
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        virtual_blocks[reinterpret_cast<uintptr_t>(block)] = size;
+    } else {
+        auto* raw = static_cast<unsigned char*>(std::malloc(size + overhead));
+        if (!raw) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        const uintptr_t first = reinterpret_cast<uintptr_t>(raw) + sizeof(HeapHeader);
+        block = reinterpret_cast<unsigned char*>((first + request.alignment - 1) & ~(request.alignment - 1));
+        const HeapHeader header{raw, size};
+        std::memcpy(block - sizeof(header), &header, sizeof(header));
     }
-    std::memcpy(allocation, &size, sizeof(size));
     heap_bytes += size;
     update_peak();
-    return allocation + heap_alignment;
+    return block;
 }
 
 VOID WINAPI XMemFreeDefault(PVOID address, uint64_t /*attributes*/) {
     if (!address) return;
-    auto* allocation = static_cast<unsigned char*>(address) - heap_alignment;
-    SIZE_T size;
-    std::memcpy(&size, allocation, sizeof(size));
-
     std::lock_guard guard(usage_lock);
-    _aligned_free(allocation);
-    heap_bytes -= size;
+    const auto found = virtual_blocks.find(reinterpret_cast<uintptr_t>(address));
+    if (found != virtual_blocks.end()) {
+        heap_bytes -= found->second;
+        virtual_blocks.erase(found);
+        VirtualFree(address, 0, MEM_RELEASE);
+        return;
+    }
+    HeapHeader header;
+    std::memcpy(&header, static_cast<unsigned char*>(address) - sizeof(header), sizeof(header));
+    heap_bytes -= header.size;
+    std::free(header.raw);
 }
 
 PVOID WINAPI XMemAlloc(SIZE_T size, uint64_t attributes) {
@@ -228,8 +397,10 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
             SetLastError(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        return bx_xmem::reserve_mappable(address, size, mappable_page, cpu_protect,
-                                         (alloc_type & mem_replace_placeholder) != 0, highest);
+        PVOID mappable = bx_xmem::reserve_mappable(address, size, mappable_page, cpu_protect,
+                                                   (alloc_type & mem_replace_placeholder) != 0, highest);
+        record_flags(mappable, size, xmem_flags, true);
+        return mappable;
     }
     // A GPU-only reservation of 64 KiB or 2 MiB pages (no CPU access, a PAGE_GRAPHICS_* bit set) is
     // a GPU address window the title fills with CopyPageMappingsX / CopyPageMappingsBatchX. It is
@@ -245,6 +416,7 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
                       address, static_cast<unsigned long long>(size), static_cast<unsigned long long>(window_page),
                       static_cast<unsigned long long>(xmem_flags), static_cast<unsigned long>(protect), window);
         bx_log_emit(window ? BX_LOG_INFO : BX_LOG_WARN, "xmem", "gpu_window", detail);
+        record_flags(window, size, xmem_flags, true);
         return window;
     }
     if (alloc_type & mem_reserve_placeholder) {
@@ -252,7 +424,9 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
             SetLastError(ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        return bx_xmem::reserve_placeholder(address, size, highest);
+        PVOID placeholder = bx_xmem::reserve_placeholder(address, size, highest);
+        record_flags(placeholder, size, xmem_flags, true);
+        return placeholder;
     }
     if (alloc_type & mem_replace_placeholder) {
         // Committing over a title-managed placeholder is not implemented (no caller seen yet).
@@ -266,8 +440,15 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
     const DWORD win_prot = protect & (0xFFu | PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
     /* MEM_RESET combined with MEM_COMMIT is rejected by Win32 VirtualAlloc, so returning
      * early here cannot commit pages outside the working-set budget. */
+    // A reservation the system places with 2 MB pages starts on a 2 MB boundary, as console bases
+    // do, and XMEM_GRAPHICS_32BIT_ADDRESS keeps it below 4 GB (#768).
+    const bool two_mb_pages = (alloc_type & mem_2mb_pages) && (alloc_type & mem_64k_pages) != mem_64k_pages;
+    const SIZE_T placed_alignment = two_mb_pages ? 2 * 1024 * 1024 : 0;
     if (!(win_alloc & MEM_COMMIT) || (win_alloc & MEM_RESET)) {
-        PVOID result = VirtualAlloc(address, size, win_alloc, win_prot);
+        PVOID result = address || !(win_alloc & MEM_RESERVE)
+            ? VirtualAlloc(address, size, win_alloc, win_prot)
+            : virtual_alloc_placed(size, win_alloc, win_prot, placed_alignment, highest);
+        if (result && (win_alloc & MEM_RESERVE)) record_flags(result, size, xmem_flags, false);
         if (size >= (SIZE_T{256} << 20)) {
             char detail[200];
             std::snprintf(detail, sizeof(detail), "reserve %p size=0x%llx type=0x%lx flags=0x%llx protect=0x%lx -> %p",
@@ -330,7 +511,9 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
         return nullptr;
     }
 
-    PVOID allocation = VirtualAlloc(address, size, win_alloc, win_prot);
+    PVOID allocation = address ? VirtualAlloc(address, size, win_alloc, win_prot)
+        : virtual_alloc_placed(size, win_alloc, win_prot, placed_alignment, highest);
+    if (allocation && (win_alloc & MEM_RESERVE)) record_flags_locked(allocation, size, xmem_flags, false);
     if (!allocation || next.count == virtual_commits.count) return allocation;
 
     MEMORY_BASIC_INFORMATION region{};
@@ -351,17 +534,99 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
     return allocation;
 }
 
-SIZE_T WINAPI XMemVirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION buf, SIZE_T len) {
-    return VirtualQuery(address, buf, len);
-}
+// XMEM_BASIC_INFORMATION (xmem.h, authorized GDK header): MEMORY_BASIC_INFORMATION's fields, then
+// XMemFlags, TagCode and TagFourCC; 0x40 bytes on x64.
+struct XMemBasicInformation {
+    PVOID base_address;
+    PVOID allocation_base;
+    DWORD allocation_protect;
+    SIZE_T region_size;
+    DWORD state;
+    DWORD protect;
+    DWORD type;
+    uint64_t xmem_flags;
+    DWORD tag_code;
+    CHAR tag_fourcc[4];
+};
+static_assert(offsetof(XMemBasicInformation, region_size) == 0x18);
+static_assert(offsetof(XMemBasicInformation, state) == 0x20);
+static_assert(offsetof(XMemBasicInformation, type) == 0x28);
+static_assert(offsetof(XMemBasicInformation, xmem_flags) == 0x30);
+static_assert(offsetof(XMemBasicInformation, tag_code) == 0x38);
+static_assert(offsetof(XMemBasicInformation, tag_fourcc) == 0x3C);
+static_assert(sizeof(XMemBasicInformation) == 0x40);
 
-BOOL WINAPI XMemTransferMemory(PVOID dst, LPCVOID src, SIZE_T bytes, uint64_t /*flags*/) {
-    if (bytes == 0) return TRUE;
-    if (!dst || !src) {
+/*
+ * XMemVirtualQuery(Process, Address, Buffer), as the authorized GDK header declares it (#642). The
+ * MEMORY_BASIC_INFORMATION part comes from VirtualQuery. XMemFlags is what XMemVirtualAlloc was
+ * given for the reservation holding Address, and 0 for memory xmem did not reserve. The host has
+ * no allocation tags, so TagCode and TagFourCC are 0. Only the title's own process is queried.
+ */
+BOOL WINAPI XMemVirtualQuery(HANDLE process, PVOID address, PVOID buffer) {
+    if (!buffer) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::memmove(dst, src, bytes);
+    if (!is_current_process(process)) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(address, &region, sizeof(region))) return FALSE;
+    XMemBasicInformation out{};
+    out.base_address = region.BaseAddress;
+    out.allocation_base = region.AllocationBase;
+    out.allocation_protect = region.AllocationProtect;
+    out.region_size = region.RegionSize;
+    out.state = region.State;
+    out.protect = region.Protect;
+    out.type = region.Type;
+    if (region.State != MEM_FREE) lookup_flags(reinterpret_cast<uintptr_t>(address), &out.xmem_flags);
+    std::memcpy(buffer, &out, sizeof(out));
+    return TRUE;
+}
+
+/*
+ * XMemTransferMemory(TransferType, TransferSize), as the authorized GDK header declares it (#642).
+ * A size of 0 transfers nothing and succeeds. XMemTransferTitleToSystem (0) gives title memory,
+ * rounded up to 2 MB, to the system: the title cap drops by that much when the title's free budget
+ * covers it. Tools memory is not modelled (XMemIsToolsMemAvailable is FALSE), so
+ * XMemTransferToolsToSystem (1) and XMemTransferToolsToTitle (2) fail with ERROR_NOT_SUPPORTED.
+ */
+BOOL WINAPI XMemTransferMemory(DWORD transfer_type, SIZE_T transfer_size) {
+    constexpr DWORD title_to_system = 0;
+    constexpr DWORD tools_to_title = 2;
+    constexpr uint64_t unit = 2 * 1024 * 1024;
+    if (transfer_type > tools_to_title) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (transfer_size == 0) return TRUE;
+    char detail[128];
+    if (transfer_type != title_to_system) {
+        std::snprintf(detail, sizeof(detail), "type=%lu size=0x%llx refused: tools memory is not available",
+                      static_cast<unsigned long>(transfer_type), static_cast<unsigned long long>(transfer_size));
+        bx_log_emit(BX_LOG_WARN, "xmem", "transfer_memory", detail);
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if (transfer_size > std::numeric_limits<uint64_t>::max() - (unit - 1)) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    const uint64_t bytes = (static_cast<uint64_t>(transfer_size) + unit - 1) / unit * unit;
+    std::lock_guard guard(usage_lock);
+    if (!can_commit(bytes) && (!refresh_virtual_commits() || !can_commit(bytes))) {
+        std::snprintf(detail, sizeof(detail), "title to system 0x%llx bytes refused: over the free title budget",
+                      static_cast<unsigned long long>(bytes));
+        bx_log_emit(BX_LOG_WARN, "xmem", "transfer_memory", detail);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    transferred_to_system += bytes;
+    std::snprintf(detail, sizeof(detail), "title to system 0x%llx bytes; title cap now 0x%llx",
+                  static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(title_limit()));
+    bx_log_emit(BX_LOG_INFO, "xmem", "transfer_memory", detail);
     return TRUE;
 }
 
