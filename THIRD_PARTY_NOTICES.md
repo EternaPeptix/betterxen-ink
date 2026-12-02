@@ -37,6 +37,20 @@ The stream format follows Microsoft's [DirectStorage](https://github.com/microso
 commercial game data is used, and the compressed test fixtures are produced by the reference
 compressor from original synthetic input.
 
+## Vendored: MacBox GDK BCPack decoder
+
+`shims/xcrdapi/bcpack` vendors the BCPack decoder from
+[0xjohnnydev/macbox-gdk](https://github.com/0xjohnnydev/macbox-gdk), pinned commit
+`5064fd82dc0a50f9594c6e48c16f2312000b4de9`, under **GPL-3.0-or-later**. The vendored files are
+`crates/gdk-formats/src/bcpack.rs` (as `src/lib.rs`) and
+`crates/gdk-formats/src/bcpack-tables.bin` (as `src/bcpack-tables.bin`, 77,982 bytes). Upstream
+attribution is to the macbox-gdk authors (`0xjohnnydev`); the source carries no separate copyright
+header. The comment attributing BC6H modes 13/14's high-base-bit order to the console's packer is
+retained verbatim. The table blob contains constants of the format: static rANS models, rank
+tables, BC7 control codes and per-format dictionaries. BetterXen is also GPL-3.0-or-later. Local
+changes are limited to a provenance header, rustfmt reflows and removal of two ignored tests, as
+recorded in the crate README and [BCPack adoption audit](docs/research/bcpack-adoption-audit.md).
+The Windows-only Microsoft `BCPack.dll` comparison was not vendored and cannot run on this host.
 ## Vendored: XMA2 audio decoder from macbox-gdk
 
 `shims/audio/xma` (`crate bx-xma`) is a faithful vendor of the XMA2 decoder from

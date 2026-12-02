@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "bx-bcpack"
+version = "0.2.0"
+
+[[package]]
 name = "bx-cli"
 version = "0.2.0"
 dependencies = [
