@@ -216,8 +216,11 @@ int check_compressed_rejection(Factory* factory) {
     const UINT formats[] = {compression_lz, compression_bcpack};
     constexpr UINT kFormats = sizeof(formats) / sizeof(formats[0]);
 
-    // compression_lz is now implemented (routed to the zlib inflate path), so it
-    // needs a valid zlib stream. compression_bcpack is still E_NOTIMPL.
+    // compression_lz is implemented (routed to the zlib inflate path), so it
+    // needs a valid zlib stream. The synthetic compression_bcpack selector
+    // carries no BC format, so it remains an honest E_NOTIMPL; Xbox BCPack
+    // requests carry the format in options[4:1] and are covered by
+    // test_xcrdapi_bcpack.
     static const unsigned char zlib_4bytes[] = {0x78, 0x9c, 0x73, 0x76, 0x71, 0x75, 0x03, 0x00, 0x02, 0xac, 0x01, 0x13};
 
     Com<Status> status;

@@ -31,7 +31,10 @@ order to the console's packer is retained. See `THIRD_PARTY_NOTICES.md` and
   an error.
 
 The crate builds as `rlib` and `staticlib`, with no dependencies outside
-`std`, so a follow-up can link it into `XCRDAPI.dll`.
+`std`. `src/c_api.rs` exports `bx_bcpack_decode`, a panic-catching C ABI
+used internally by `XCRDAPI.dll`; it returns `S_OK`, `E_NOTIMPL` for BC2 or
+another unsupported format, and `E_FAIL` for invalid arguments, malformed
+streams, table-parse failures, or a caught panic.
 
 ## Tests
 
@@ -40,6 +43,9 @@ cargo test -p bx-bcpack
 ```
 
 Ten upstream unit tests are kept: `builtin_tables_parse`,
+`builtin_bc1_stream_for_the_conformance_fixture` (ours: builds a 104-byte
+BC1 stream from `Tables::builtin()` and pins the 8-byte block it decodes to,
+so `test_xcrdapi_bcpack` has a byte-exact positive case),
 `payload_step_matches_the_reference_decode`,
 `bucket_lookup_matches_a_scan_of_the_starts`,
 `every_layout_round_trips_through_the_lanes`,
@@ -83,8 +89,9 @@ body changed. `Tables::builtin()` already used
 
 ## Honest limits
 
-**Nothing calls this crate yet.** There is no C ABI, no `xcrdapi.cpp`
-change, and no new DLL. `XCRDAPI.dll` still stub-logs BCPack requests, and
-`scripts/build-shims.sh` is unaffected. No real BCPack stream has been
-decoded here; the missing Microsoft `BCPack.dll` comparison is the key
-evidence gap.
+`XCRDAPI.dll` links `libbx_bcpack.a` and decodes Xbox
+`IDStorageQueueX::EnqueueRequest` BCPack requests (BC1 and BC3–BC7). The
+`test_xcrdapi_bcpack` fixture round-trips the 104-byte builtin-table BC1
+stream on the real CrossOver host and checks malformed-input and BC2
+refusals. No Microsoft `BCPack.dll` reference comparison has run, and no
+real title stream has been decoded; those remain the key evidence gaps.

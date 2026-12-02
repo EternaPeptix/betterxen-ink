@@ -19,5 +19,12 @@ bx_add_shim_dll(xcrdapi XCRDAPI XCRDAPI.def
     zlib_inflate.cpp
 )
 target_include_directories(xcrdapi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/dstorage")
-target_link_libraries(xcrdapi PRIVATE bx_runtime_veh kernel32 uuid)
+set(BX_BCPACK_STATICLIB "${BX_ROOT_DIR}/target/x86_64-pc-windows-gnu/release/libbx_bcpack.a")
+if(NOT EXISTS "${BX_BCPACK_STATICLIB}")
+    message(FATAL_ERROR "Missing ${BX_BCPACK_STATICLIB}; scripts/build-shims.sh builds bx-bcpack first")
+endif()
+# The Rust std static runtime behind libbx_bcpack.a references Winsock and the
+# NT native file APIs even when only the decoder is called; without these the
+# mingw link fails on getsockopt/WSAGetLastError/NtReadFile and friends.
+target_link_libraries(xcrdapi PRIVATE bx_runtime_veh "${BX_BCPACK_STATICLIB}" kernel32 uuid ws2_32 ntdll synchronization userenv)
 target_compile_definitions(xcrdapi PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)
