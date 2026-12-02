@@ -79,7 +79,7 @@ fn usage_text() -> &'static str {
        bx-cli doctor                         Inspect Apple Silicon host, Rosetta 2, CrossOver & mingw-w64\n\
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
-       bx-cli shader translate <vs> <ps> --out <dir>   Translate a console VS/PS pair to HLSL (gfx10-translate); writes vs.hlsl, ps.hlsl and layout.txt\n\
+       bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]   Translate a console VS/PS pair to HLSL (gfx10-translate); writes vs.hlsl, ps.hlsl and layout.txt. <layout> describes the root signature, e.g. T,S:0:0,C2:1:0,B:2:0[,mem]\n\
        bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* shaders\n\
        bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>] [--dxc-dir <dir>]   Remember where the target build, the GDK, the target build's Ghidra results and open-source DXC are on this machine (saved outside the repository); --find searches the home folder for them\n\
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
@@ -1970,16 +1970,56 @@ fn cmd_run(args: &[String]) -> ExitCode {
     })
 }
 
-/// `bx-cli shader translate <vs> <ps> --out <dir>`: translate a console VS/PS pair
-/// to HLSL with `gfx10-translate` and write `vs.hlsl`, `ps.hlsl` and `layout.txt`.
+/// A root signature layout from its short form: comma-separated parameters in order — `T` (a
+/// descriptor table), `C<n>:<register>:<space>` (`n` constants), or `B:`, `S:` or `U:` followed by
+/// `<register>:<space>` (a root CBV, SRV or UAV) — and a final `mem` when the signature sets
+/// `D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI`. This is the form the ABI header
+/// describes (`bx_shader_root_layout_t`), written down so a layout can be passed on a command line.
+fn parse_root_layout(text: &str) -> Option<gfx10_translate::RootLayout> {
+    use gfx10_translate::{RootKind, RootLayout, RootParameter};
+    let mut layout = RootLayout::default();
+    for item in text.split(',') {
+        if item == "mem" {
+            layout.memory_based = true;
+            continue;
+        }
+        let mut fields = item.split(':');
+        let head = fields.next()?;
+        let (kind, values) = match head.split_at_checked(1)? {
+            ("T", "") => (RootKind::Table, 0),
+            ("C", n) => (RootKind::Constants, n.parse().ok()?),
+            ("B", "") => (RootKind::Cbv, 0),
+            ("S", "") => (RootKind::Srv, 0),
+            ("U", "") => (RootKind::Uav, 0),
+            _ => return None,
+        };
+        let mut number = || fields.next().map_or(Some(0), |v| v.parse().ok());
+        let (register, space) = (number()?, number()?);
+        // A table's own register and space are 0 in the ABI (its entries are numbered by
+        // parameter), so a non-zero one is a caller mistake rather than something to ignore.
+        if kind == RootKind::Table && (register != 0 || space != 0) {
+            return None;
+        }
+        layout.parameters.push(RootParameter {
+            kind,
+            values,
+            register,
+            space,
+        });
+    }
+    Some(layout)
+}
+
+/// `bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]`: translate a console VS/PS
+/// pair to HLSL with `gfx10-translate` and write `vs.hlsl`, `ps.hlsl` and `layout.txt`.
 ///
-/// `gfx10-translate` now models a pipeline's root signature and the bridge's
-/// `bx_shader_translate_pair_rooted` uses it, but this command has no `--root` option to accept a
-/// layout file yet, so it always translates unrooted. Adding `--root` is a follow-up.
+/// `--root` describes the pipeline's root signature (see [`parse_root_layout`]); without it the
+/// translation is the unrooted one.
 fn cmd_shader_translate(args: &[String]) -> ExitCode {
     let mut vs: Option<&str> = None;
     let mut ps: Option<&str> = None;
     let mut out: Option<&str> = None;
+    let mut root: Option<gfx10_translate::RootLayout> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1987,9 +2027,22 @@ fn cmd_shader_translate(args: &[String]) -> ExitCode {
                 out = Some(&args[i + 1]);
                 i += 2;
             }
+            "--root" if i + 1 < args.len() => {
+                let Some(layout) = parse_root_layout(&args[i + 1]) else {
+                    eprintln!(
+                        "cannot read the root layout '{}'; it is the root parameters in order, \
+                         e.g. T,S:0:0,C2:1:0,B:2:0[,mem]",
+                        args[i + 1]
+                    );
+                    return ExitCode::FAILURE;
+                };
+                root = Some(layout);
+                i += 2;
+            }
             other if other.starts_with('-') => {
                 eprintln!(
-                    "unknown option {other}; usage: bx-cli shader translate <vs> <ps> --out <dir>"
+                    "unknown option {other}; usage: bx-cli shader translate <vs> <ps> --out <dir> \
+                     [--root <layout>]"
                 );
                 return ExitCode::FAILURE;
             }
@@ -2007,7 +2060,7 @@ fn cmd_shader_translate(args: &[String]) -> ExitCode {
         }
     }
     let (Some(vs_path), Some(ps_path), Some(out_dir)) = (vs, ps, out) else {
-        eprintln!("usage: bx-cli shader translate <vs> <ps> --out <dir>");
+        eprintln!("usage: bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]");
         return ExitCode::FAILURE;
     };
     let read = |what: &str, path: &str| match fs::read(path) {
@@ -2020,7 +2073,7 @@ fn cmd_shader_translate(args: &[String]) -> ExitCode {
     let (Some(vs_bytes), Some(ps_bytes)) = (read("vs", vs_path), read("ps", ps_path)) else {
         return ExitCode::FAILURE;
     };
-    match gfx10_translate::translate_blobs(&vs_bytes, &ps_bytes) {
+    match gfx10_translate::translate_blobs_rooted(&vs_bytes, &ps_bytes, root.as_ref()) {
         Ok(translated) => {
             if let Err(e) = fs::create_dir_all(out_dir) {
                 eprintln!("error creating {out_dir}: {e}");
@@ -3095,11 +3148,58 @@ sub setup_bottle_wineprefix {
             ExitCode::FAILURE
         );
         let _ = fs::remove_file(&bad);
-        // An unknown translate option is refused rather than ignored.
+        // An unknown translate option is still refused rather than ignored. (`--root` is a real
+        // option now, so this uses one that is not.)
         assert_eq!(
-            cmd_shader_translate(&args(&["--root", "T,S:0:0"])),
+            cmd_shader_translate(&args(&["--roots", "T,S:0:0"])),
             ExitCode::FAILURE
         );
+        // ... and a --root layout the parser cannot read fails before any translation.
+        assert_eq!(
+            cmd_shader_translate(&args(&["--root", "Q:1"])),
+            ExitCode::FAILURE
+        );
+    }
+
+    /// The short form of a root layout: parameters in order, and `mem` for the memory form.
+    #[test]
+    fn root_layout_short_form_parses() {
+        use gfx10_translate::RootKind;
+        let layout = parse_root_layout("T,S:0:0,C2:1:0,B:2:3").expect("a valid layout");
+        assert_eq!(layout.parameters.len(), 4);
+        assert_eq!(layout.parameters[0].kind, RootKind::Table);
+        assert_eq!(layout.parameters[1].kind, RootKind::Srv);
+        assert_eq!(
+            (layout.parameters[1].register, layout.parameters[1].space),
+            (0, 0)
+        );
+        assert_eq!(layout.parameters[2].kind, RootKind::Constants);
+        assert_eq!(layout.parameters[2].values, 2);
+        assert_eq!(
+            (layout.parameters[2].register, layout.parameters[2].space),
+            (1, 0)
+        );
+        assert_eq!(layout.parameters[3].kind, RootKind::Cbv);
+        assert_eq!(
+            (layout.parameters[3].register, layout.parameters[3].space),
+            (2, 3)
+        );
+        assert!(!layout.memory_based);
+
+        let memory = parse_root_layout("T,mem").expect("a valid layout");
+        assert_eq!(memory.parameters.len(), 1);
+        assert!(memory.memory_based);
+
+        // A bare register/space pair defaults to 0, as the ABI header's zero field does.
+        let bare = parse_root_layout("U").expect("a valid layout");
+        assert_eq!(
+            (bare.parameters[0].register, bare.parameters[0].space),
+            (0, 0)
+        );
+
+        for bad in ["", "Q", "T,", "C:1:0", "Cx:1:0", "T:1:0:0", "mem,mem2"] {
+            assert!(parse_root_layout(bad).is_none(), "{bad} must not parse");
+        }
     }
 
     /// Preflight: the target build and the GDK are required, and a missing one is named.

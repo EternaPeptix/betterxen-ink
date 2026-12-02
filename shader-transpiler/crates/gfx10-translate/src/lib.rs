@@ -122,10 +122,24 @@ pub fn translate_compute_blobs(cs: &[u8], group: GroupSize) -> Result<Translatio
 }
 
 pub fn translate_blobs(vs: &[u8], ps: &[u8]) -> Result<Translation, Unsupported> {
+    translate_blobs_rooted(vs, ps, None)
+}
+
+/// Translate a console VS/PS pair against the pipeline's root signature layout.
+///
+/// `None` is exactly [`translate_blobs`]. With a layout, each packed root value is resolved to
+/// the parameter the layout says it is (see the `Root signatures` section of
+/// [`translate`]): a descriptor table's entries stay in register space `100 + <parameter>`, and a
+/// root CBV, SRV, UAV or constants parameter is declared at the title's own register and space.
+pub fn translate_blobs_rooted(
+    vs: &[u8],
+    ps: &[u8],
+    root: Option<&translate::RootLayout>,
+) -> Result<Translation, Unsupported> {
     let words = |blob: &[u8], what: &str| {
         container::code_words(blob).map_err(|e| Unsupported(format!("{what}: {e}")))
     };
     let vs = decode(&words(vs, "VS")?).map_err(|e| Unsupported(format!("VS decode: {e}")))?;
     let ps = decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
-    translate_pair(&vs, &ps)
+    translate::translate_pair_rooted(&vs, &ps, root)
 }
