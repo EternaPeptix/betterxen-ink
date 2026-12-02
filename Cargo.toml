@@ -10,6 +10,8 @@ members = [
     "shader-transpiler/crates/dxil-atomic64",
     "shader-transpiler/crates/gfx10-translate",
     "shims/xcrdapi/bcpack",
+    # XMA2 decoder vendored from macbox-gdk; XAudio2_9.dll links it.
+    "shims/audio/xma",
     "tests/conformance/test_dxil_normalize",
 ]
 exclude = ["legacy-native"]

@@ -1,5 +1,16 @@
 // XAudio2_9.dll: a software-mixing XAudio2 2.9 shim with a raw-PCM capture sink.
 //
+// XMA2 (the console's hardware audio codec) is decoded through the vendored
+// bx-xma crate, linked as a Rust staticlib. A source voice whose format tag is
+// WAVE_FORMAT_XMA2 (0x0165, the Xbox XDK's tag; mingw-w64 does not define it)
+// has its submitted packets decoded to interleaved i16 PCM, which then flows
+// through the same mixer as PCM16. Each packet is decoded frame by frame on one
+// Decoder, so the overlap between the frames *inside* a packet is carried; a
+// fresh Decoder per buffer means the overlap from `flush()` is not carried
+// *between* buffers. A packet whose header says other streams' packets come
+// first, or that an earlier frame finishes inside it, is refused rather than
+// played out of order.
+//
 // Scope of this file (M5 audio lane, first pass):
 //
 //   * A real, if small, IXAudio2 2.9 COM surface: XAudio2Create /
@@ -25,7 +36,8 @@
 //
 // Deliberate limits, all documented in CHANGELOG.md:
 //   * PCM16/PCM32/IEEE-float32, 1 or 2 channels, source rate equal to the
-//     mastering rate. No resampling, XMA/WMA decoding, looping, play regions,
+//     mastering rate. XMA2 (0x0165) decodes to PCM through the vendored bx-xma
+//     crate; there is still no resampling, no WMA, no looping, no play regions,
 //     submix voices, effect chains/APOs, filters, output matrices, per-channel
 //     volumes, device selection or device enumeration.
 //   * SetFrequencyRatio accepts only 1.0 and logs E_NOTIMPL otherwise.
@@ -49,6 +61,23 @@
 #include <new>
 
 #include "bx_log.h"
+
+// bx-xma: decode one XMA2 packet's frames to interleaved i16 PCM (see the file
+// header). `samples_written` is the only size a caller may enqueue: the tail of
+// `out` past it is untouched.
+extern "C" int bx_xma_decode_packet(uint32_t channels, uint32_t sample_rate,
+                                   const uint8_t* data, size_t data_len,
+                                   int16_t* out, size_t out_capacity,
+                                   size_t* samples_written);
+extern "C" size_t bx_xma_frame_samples();
+
+// One XMA2 packet. A submit must be a whole number of these.
+constexpr size_t kXmaPacketBytes = 2048;
+
+#ifndef WAVE_FORMAT_XMA2
+#define WAVE_FORMAT_XMA2 0x0165
+#endif
+
 
 namespace {
 
@@ -481,16 +510,62 @@ HRESULT SourceVoice::SubmitSourceBuffer(const XAUDIO2_BUFFER* buffer, const XAUD
         BX_VTABLE_STUB_LOG("IXAudio2SourceVoice", 21, "SubmitSourceBuffer(play region)");
         return E_NOTIMPL;
     }
-    auto* data = static_cast<uint8_t*>(std::malloc(buffer->AudioBytes));
-    if (!data) return E_OUTOFMEMORY;
-    std::memcpy(data, buffer->pAudioData, buffer->AudioBytes);
+    uint8_t* data = nullptr;
+    size_t data_bytes = buffer->AudioBytes;
+    if (format_.tag == WAVE_FORMAT_XMA2) {
+        // A packet's header says how many frames begin in it; size the
+        // destination for exactly that, decode, and enqueue only the samples
+        // the decoder reports. Sizing the played buffer from the allocation
+        // instead would play uninitialised memory after the decoded frames.
+        const uint8_t* packet = static_cast<const uint8_t*>(buffer->pAudioData);
+        if (data_bytes < kXmaPacketBytes || data_bytes % kXmaPacketBytes != 0) {
+            log_format("xma_decode_refused", "bytes=%u is not a whole %u-byte packet",
+                       static_cast<unsigned>(data_bytes), kXmaPacketBytes);
+            return E_INVALIDARG;
+        }
+        const uint32_t header =
+            (uint32_t(packet[0]) << 24) | (uint32_t(packet[1]) << 16) |
+            (uint32_t(packet[2]) << 8) | uint32_t(packet[3]);
+        const uint32_t frames = header >> 26;
+        const uint32_t skip = header & 0xffu;
+        const uint32_t first_frame_bit = (header >> 11) & 0x7fffu;
+        if (frames == 0 || skip != 0 || first_frame_bit != 0) {
+            log_format("xma_decode_refused",
+                       "frames=%u skip=%u first_frame_bit=%u (one stream, from its first "
+                       "packet, only)", frames, skip, first_frame_bit);
+            return E_NOTIMPL;
+        }
+        const size_t frame_samples = bx_xma_frame_samples();
+        const size_t out_samples = size_t(frames) * frame_samples * format_.channels;
+        const size_t out_bytes = out_samples * sizeof(int16_t);
+        data = static_cast<uint8_t*>(std::malloc(out_bytes));
+        if (!data) return E_OUTOFMEMORY;
+        size_t written = 0;
+        const HRESULT decode_hr = bx_xma_decode_packet(
+            format_.channels, format_.rate, packet, data_bytes,
+            reinterpret_cast<int16_t*>(data), out_samples, &written);
+        if (FAILED(decode_hr) || written == 0) {
+            std::free(data);
+            log_format("xma_decode_failed", "bytes=%u frames=%u written=%zu hr=0x%08lx",
+                       static_cast<unsigned>(data_bytes), frames, written,
+                       static_cast<unsigned long>(SUCCEEDED(decode_hr) ? E_FAIL : decode_hr));
+            return SUCCEEDED(decode_hr) ? E_FAIL : decode_hr;
+        }
+        // Only the decoded samples are real; the rest of the allocation is
+        // uninitialised and must never be played.
+        data_bytes = written * sizeof(int16_t);
+    } else {
+        data = static_cast<uint8_t*>(std::malloc(data_bytes));
+        if (!data) return E_OUTOFMEMORY;
+        std::memcpy(data, buffer->pAudioData, data_bytes);
+    }
     auto* node = new (std::nothrow) BufferNode();
     if (!node) {
         std::free(data);
         return E_OUTOFMEMORY;
     }
     node->data = data;
-    node->bytes = buffer->AudioBytes;
+    node->bytes = data_bytes;
     node->frame_bytes = format_.frame_bytes;
     node->flags = buffer->Flags;
     node->context = buffer->pContext;
@@ -655,8 +730,10 @@ HRESULT Engine::CreateSourceVoice(IXAudio2SourceVoice** out, const WAVEFORMATEX*
         BX_VTABLE_STUB_LOG("IXAudio2", 5, "CreateSourceVoice(flags)");
         return E_NOTIMPL;
     }
-    if (format->wFormatTag != WAVE_FORMAT_PCM && format->wFormatTag != WAVE_FORMAT_IEEE_FLOAT) {
-        log_format("source_voice_refused", "format_tag=0x%x (PCM and IEEE float only)", format->wFormatTag);
+    if (format->wFormatTag != WAVE_FORMAT_PCM && format->wFormatTag != WAVE_FORMAT_IEEE_FLOAT &&
+        format->wFormatTag != WAVE_FORMAT_XMA2) {
+        log_format("source_voice_refused", "format_tag=0x%x (PCM, IEEE float and XMA2 only)",
+                   format->wFormatTag);
         return E_INVALIDARG;
     }
     if (format->nChannels < 1 || format->nChannels > kMaxChannels) {
@@ -670,14 +747,18 @@ HRESULT Engine::CreateSourceVoice(IXAudio2SourceVoice** out, const WAVEFORMATEX*
         return E_INVALIDARG;
     }
     uint32_t bits = format->wBitsPerSample;
-    if (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
+    if (format->wFormatTag == WAVE_FORMAT_XMA2) {
+        // The shim decodes XMA2 to interleaved i16 PCM, so the voice's frame
+        // size is the decoded one whatever the container declares.
+        bits = 16;
+    } else if (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
         if (bits != 32) return E_INVALIDARG;
     } else if (bits != 16 && bits != 32) {
         log_format("source_voice_refused", "bits=%u PCM (16 or 32 only)", bits);
         return E_INVALIDARG;
     }
     const uint32_t frame_bytes = static_cast<uint32_t>(format->nChannels) * (bits / 8u);
-    if (format->nBlockAlign != frame_bytes) {
+    if (format->wFormatTag != WAVE_FORMAT_XMA2 && format->nBlockAlign != frame_bytes) {
         log_format("source_voice_refused", "block_align=%u expected=%u", format->nBlockAlign, frame_bytes);
         return E_INVALIDARG;
     }
