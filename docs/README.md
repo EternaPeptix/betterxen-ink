@@ -32,6 +32,7 @@
 - [Diagnosing a Run That Got Slow](testing/slow-runs.md) — The two measured host causes (GPU wired-memory eviction, App Nap), how to tell them apart from the kernel log, and why `bx-cli` only reports them.
 - [Lowering WaveSize(64) to 32 Lanes: Design Note](research/wave64-lowering-design.md) — Three problems (whole-wave reductions, lockstep loops, everything else), where the code goes, how it would be evidenced, and why refusal stays the fallback.
 - [VIctory / Halfwave Adaptation Audit (2026-12-01)](research/victory-halfwave-adaptation-audit.md) — What a comparable GPL-3.0 console-on-Apple-Silicon stack does differently, ranked by value to us (wave64 lowering instead of refusal, host slow-state diagnosis, `RTS0` root signatures), with the licence/provenance rule for any port.
+- [ViMac Adaptation Audit (2026-12-02)](research/vimac-adaptation-audit.md) — The 18 GB-tuned fork of the same stack: measured D3DMetal behaviour we lacked (host-sized memory budget, freed GPU memory staying in the process, 50 ms draw endings, a queue that ignores submissions while reporting `S_OK`), the atomic-lock *rounds* design for our unfinished 64-bit lane, and why its native Metal backend is not applicable (ADR 0005).
 - [Public Technical References](research/sources.md), [Xbox GDK Notes](research/xbox-gdk.md), [RDNA 2 Notes](research/rdna2.md), and [Shader Containers](research/shader-containers.md) — Public specification references for shim and shader work.
 
 ## Governance, Security & Legal
