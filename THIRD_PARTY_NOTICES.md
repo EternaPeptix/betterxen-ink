@@ -37,6 +37,30 @@ The stream format follows Microsoft's [DirectStorage](https://github.com/microso
 commercial game data is used, and the compressed test fixtures are produced by the reference
 compressor from original synthetic input.
 
+## Vendored: XMA2 audio decoder from macbox-gdk
+
+`shims/audio/xma` (`crate bx-xma`) is a faithful vendor of the XMA2 decoder from
+[`0xjohnnydev/macbox-gdk`](https://github.com/0xjohnnydev/macbox-gdk) at commit
+`5064fd82dc0a50f9594c6e48c16f2312000b4de9`: `crates/gdk-formats/src/xma.rs` (1,862 lines) becomes
+`src/lib.rs` and `crates/gdk-formats/src/xma/tables.rs` (1,137 lines) becomes `src/tables.rs`.
+macbox-gdk is **GPL-3.0-or-later**, the same licence as this workspace. The only local changes are
+the provenance headers, four `#[allow(clippy::needless_range_loop)]` attributes, four rustfmt
+reflows, and the removal of three `#[ignore]` tests that need files outside the repository; all are
+listed in that crate's `README.md`.
+
+The frame decoder follows FFmpeg's `libavcodec/wmaprodec.c` and the tables follow
+`libavcodec/wmaprodata.h` (**LGPL-2.1-or-later**, used under GPL-3.0-or-later as that licence
+allows), with these copyright lines kept verbatim in both files and repeated here:
+
+```text
+FFmpeg copyright (c) 2007 Baptiste Coudurier, Benjamin Larsson, Ulion.
+Copyright (c) 2008 - 2011 Sascha Sommer, Benjamin Larsson.
+```
+
+`Copyright (c) 2008 - 2009 Sascha Sommer` is the range `src/tables.rs` states. Nothing links the
+crate yet — it adds no DLL and no guest decode path. Details: [XMA adoption
+audit](docs/research/xma-adoption-audit.md).
+
 ## Generated data: LLVM AMDGPU opcode tables and instruction vectors
 
 `shader-transpiler/crates/gfx10-translate` (Branch D2, ported from upstream
