@@ -18,6 +18,9 @@
 #include "bx_log.h"
 #include "gdeflate.h"
 
+extern "C" int bx_bcpack_decode(uint32_t bc, const uint8_t* src, size_t src_len,
+                                  uint8_t* dst, size_t dst_len);
+
 namespace {
 using namespace bx::storage;
 
@@ -467,7 +470,8 @@ CopyResult fulfill_traced(HANDLE file, const Request& request) {
     if (!dstorage_trace_enabled() || request.resource) return result;
     static std::atomic<UINT> traced{0};
     if (traced.fetch_add(1) >= 20000) return result;
-    const DWORD out = request.compression == compression_zlib ? request.uncompressed_size : request.size;
+    const DWORD out = (request.compression == compression_zlib || request.compression == compression_bcpack)
+        ? request.uncompressed_size : request.size;
     uint64_t head[2] = {0, 0};
     if (SUCCEEDED(result.hr) && request.destination && out >= 16) std::memcpy(head, request.destination, 16);
     char detail[220];
@@ -508,6 +512,40 @@ struct Bytes {
 // buffer destinations share one implementation. A staged GPU copy reads the
 // source synchronously into its own upload resource, so the decompressed
 // buffer may die with this frame.
+CopyResult decompress_bcpack(HANDLE file, const Request& request) {
+    const UINT bc = request.bc;
+    const DWORD plain_size = request.uncompressed_size;
+    if (!plain_size) return {E_DSTORAGE_DECOMPRESSION_ERROR, false};
+    Bytes compressed;
+    Bytes plain;
+    if (!compressed.allocate(request.size) || !plain.allocate(plain_size)) {
+        return {E_OUTOFMEMORY, false};
+    }
+    const HRESULT read_hr = read_bytes(file, request.file_offset, compressed.data.get(), request.source,
+                                       request.size);
+    if (FAILED(read_hr)) return {read_hr, false};
+    const HRESULT decode_hr = bx_bcpack_decode(bc, compressed.data.get(), compressed.size,
+                                               plain.data.get(), plain.size);
+    if (FAILED(decode_hr)) {
+        char detail[200];
+        std::snprintf(detail, sizeof(detail), "bc=%u compressed=%lu uncompressed=%lu hr=0x%08lx",
+                      bc, static_cast<unsigned long>(compressed.size),
+                      static_cast<unsigned long>(plain_size),
+                      static_cast<unsigned long>(decode_hr));
+        bx_log_emit(BX_LOG_WARN, "xcrdapi", "bcpack_decode_failed", detail);
+        return {decode_hr, false};
+    }
+
+    Request plain_request = request;
+    plain_request.compression = compression_none;
+    plain_request.uncompressed_size = 0;
+    plain_request.file = nullptr;
+    plain_request.file_offset = 0;
+    plain_request.source = plain.data.get();
+    plain_request.size = plain_size;
+    return fulfill(nullptr, plain_request);
+}
+
 CopyResult decompress_gdeflate(HANDLE file, const Request& request) {
     if (!request.uncompressed_size) return {E_DSTORAGE_DECOMPRESSION_ERROR, false};
     Bytes compressed;
@@ -552,6 +590,15 @@ CopyResult fulfill(HANDLE file, const Request& request) {
         bx_log_emit(BX_LOG_INFO, "xcrdapi", "fulfill_probe", dbg);
     }
     if (request.compression == compression_gdeflate) return decompress_gdeflate(file, request);
+    if (request.compression == compression_bcpack) {
+        // The synthetic selector carries no BC format: an honest refusal, not
+        // a guess at a format. Xbox requests carry it in options[4:1].
+        if (!request.bc) {
+            log_compression(request.compression);
+            return {E_NOTIMPL, false};
+        }
+        return decompress_bcpack(file, request);
+    }
     if (request.compression == compression_lz) {
         /* DSTORAGE_COMPRESSION_LZ with no uncompressed_size is a stored
          * (verbatim) LZ block: the payload is copied as-is. The synthetic
@@ -619,7 +666,8 @@ public:
             || (request->file && request->file_offset > max_file_offset - request->size)
             || (request->resource && request->size
                 && request->resource_offset > std::numeric_limits<UINT64>::max() - request->size)
-            || (request->compression == compression_gdeflate && !request->uncompressed_size)) {
+            || (request->compression == compression_gdeflate && !request->uncompressed_size)
+            || (request->compression == compression_bcpack && request->bc && !request->uncompressed_size)) {
             return E_INVALIDARG;
         }
         Entry entry{};
@@ -1649,10 +1697,21 @@ public:
             return;
         }
         log_request_options(request->options, request->source_size, request->destination_size, request->reserved34);
-        if (request->options & kXboxRequestBcpackMask) {
-            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_bcpack");
-            reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
-            return;
+        const UINT bc = static_cast<UINT>((request->options & kXboxRequestBcpackMask) >> 1);
+        if (bc) {
+            if (request->options & kXboxRequestCompressedBit) {
+                reject(E_DSTORAGE_INVALID_BCPACK_MODE, Kind::request, "EnqueueRequest_bcpack");
+                return;
+            }
+            if (bc != 1 && (bc < 3 || bc > 7)) {
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), "unsupported bc=%u source=%u destination=%u hr=0x%08lx",
+                              bc, request->source_size, request->destination_size,
+                              static_cast<unsigned long>(E_NOTIMPL));
+                bx_log_emit(BX_LOG_WARN, "xcrdapi", "bcpack_unsupported", detail);
+                reject(E_NOTIMPL, Kind::request, "EnqueueRequest_bcpack");
+                return;
+            }
         }
         if (request->options & kXboxRequestSwizzleMask) {
             BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_swizzle");
@@ -1672,7 +1731,7 @@ public:
         // not smaller.
         const bool zlib = (request->options & kXboxRequestCompressedBit) != 0;
         if (!request->destination || (zlib ? request->source_size >= request->destination_size
-                                           : request->source_size != request->destination_size)) {
+                                           : (bc ? false : request->source_size != request->destination_size))) {
             reject(E_DSTORAGE_INVALID_DESTINATION_SIZE, Kind::request, "EnqueueRequest");
             return;
         }
@@ -1686,6 +1745,10 @@ public:
             // through the public IDStorageQueue's CompressionFormat instead.
             translated.compression = compression_zlib;
             translated.uncompressed_size = request->destination_size;
+        } else if (bc) {
+            translated.compression = compression_bcpack;
+            translated.uncompressed_size = request->destination_size;
+            translated.bc = bc;
         }
         if (is_memory) {
             if (!request->source_ptr) {

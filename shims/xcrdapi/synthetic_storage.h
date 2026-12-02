@@ -55,10 +55,14 @@ struct Request {
     UINT compression;
     ID3D12Resource* resource = nullptr;
     UINT64 resource_offset = 0;
-    // Decompressed byte count for a compressed request (GDeflate or zlib).
-    // Zero for uncompressed requests. For a compressed request this must match
-    // the destination size.
+    // Decompressed byte count for a compressed request (GDeflate, zlib or
+    // BCPack). Zero for uncompressed requests. For a compressed request this
+    // must match the destination size.
     DWORD uncompressed_size = 0;
+    // BC format for compression_bcpack (1 or 3..7); ignored otherwise. A
+    // request with compression_bcpack and `bc == 0` carries no format and is
+    // refused with E_NOTIMPL.
+    UINT bc = 0;
 };
 
 inline constexpr UINT compression_none = 0;

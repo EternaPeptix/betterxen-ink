@@ -22,6 +22,7 @@
 - [Hybrid Workloads & Measurement Protocol](testing/hybrid-workloads.md) — Original Windows workloads, receipt fields, timing conventions, and negative controls.
 - [M3 Acceptance Runner](testing/m3-acceptance.md) — One command that runs the whole M3 exit-gate fixture set on a CrossOver host and writes a receipt, with exit 2 for UNAVAILABLE.
 - [D3D12 Multi-Queue Conformance](testing/d3d12-multiqueue.md) — COPY → COMPUTE → DIRECT fence ordering, byte-exact readback, and missing-wait control.
+- [XCRDAPI BCPack Conformance](testing/xcrdapi-bcpack.md) — Byte-exact builtin-table BC1 round-trip through `IDStorageQueueX`, malformed-stream and unsupported-format gates, and the live receipt.
 - [CrossOver Licensing & Redistribution Boundaries](research/crossover-licensing.md) — Per-component license review for CrossOver, Wine, DXMT, DXVK, VKD3D-Proton, MoltenVK, D3DMetal, and Rosetta 2.
 - [Upstream Research Registry](research/upstream-registry.md) & [Component Reuse Matrix](research/component-reuse-matrix.md) — Public upstream evaluation and provenance screening.
 - [Primary-Source Verification (2026-11-25)](research/primary-source-verification-2026-11-25.md) & [Hybrid Backlog Research Record](research/hybrid-backlog-research-2026-11-25.md) — Vendor documentation verification notes.
@@ -31,8 +32,6 @@
 - [Diagnosing a Run That Got Slow](testing/slow-runs.md) — The two measured host causes (GPU wired-memory eviction, App Nap), how to tell them apart from the kernel log, and why `bx-cli` only reports them.
 - [Lowering WaveSize(64) to 32 Lanes: Design Note](research/wave64-lowering-design.md) — Three problems (whole-wave reductions, lockstep loops, everything else), where the code goes, how it would be evidenced, and why refusal stays the fallback.
 - [VIctory / Halfwave Adaptation Audit (2026-12-01)](research/victory-halfwave-adaptation-audit.md) — What a comparable GPL-3.0 console-on-Apple-Silicon stack does differently, ranked by value to us (wave64 lowering instead of refusal, host slow-state diagnosis, `RTS0` root signatures), with the licence/provenance rule for any port.
-- [MacBox GDK BCPack Adoption Audit (2026-12-02)](research/bcpack-adoption-audit.md) — Vendored `bx-bcpack` decoder, licence chain, test evidence, unwired status, and the missing Microsoft `BCPack.dll` comparison.
-- [XMA2 Decoder Adoption Audit (2026-12-02)](research/xma-adoption-audit.md) — The first vendored XMA2 decoder (`shims/audio/xma`, `crate bx-xma`, from `0xjohnnydev/macbox-gdk`): licence chain, what was deliberately not taken from that tree, and why no real stream has been decoded yet.
 - [Public Technical References](research/sources.md), [Xbox GDK Notes](research/xbox-gdk.md), [RDNA 2 Notes](research/rdna2.md), and [Shader Containers](research/shader-containers.md) — Public specification references for shim and shader work.
 
 ## Governance, Security & Legal

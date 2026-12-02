@@ -255,15 +255,22 @@ int main() {
               static_cast<unsigned long>(status->GetHResult(0)));
         check(std::memcmp(dest, payload + 64, sizeof(dest)) == 0, "file read bytes must match payload[64..192]");
 
-        /* DSTORAGE_REQUEST_OPTIONS.BcpackMode (bits 1-4) has no decoder: E_NOTIMPL and a stub log. */
+        /* BcpackMode (bits 1-4) now decodes. This file's 128-byte payload is
+         * not a BCPack stream, so the decoder must fail honestly (E_FAIL),
+         * leave the destination unchanged, and log the failure. The positive
+         * byte-exact round-trip is test_xcrdapi_bcpack. */
+        uint8_t bcpack_before[128];
+        std::memcpy(bcpack_before, dest, sizeof(dest));
         XboxRequest bcpack_req = req;
         bcpack_req.options = 1ull << 1;
         file_q->EnqueueRequest(&bcpack_req);
         file_q->EnqueueStatus(status, 1);
         file_q->Submit();
         check(wait_complete(status, 1), "BCPack request status must complete");
-        check(status->GetHResult(1) == E_NOTIMPL, "BCPack request must report E_NOTIMPL (hr=0x%08lx)",
+        check(status->GetHResult(1) == E_FAIL, "a non-BCPack payload must report E_FAIL (hr=0x%08lx)",
               static_cast<unsigned long>(status->GetHResult(1)));
+        check(std::memcmp(dest, bcpack_before, sizeof(dest)) == 0,
+              "a failed BCPack decode must not write the destination");
 
         /* A zlib request must be smaller than its output (GDK DirectStorage compression rules). */
         XboxRequest same_size = req;
@@ -583,8 +590,8 @@ int main() {
               "log must record that Xbox SetStagingBufferSize has no effect");
         check(file_contains(log_path, "dstorage_queue_closed"),
               "log must record the request enqueued after Close as dropped");
-        check(file_contains(log_path, "IDStorageQueueX[3]::EnqueueRequest_bcpack"),
-              "log must record the BCPack request stub");
+        check(file_contains(log_path, "bcpack_decode_failed"),
+              "log must record the BCPack decode failure");
         check(file_contains(log_path, "dstorage_zlib_failed"), "log must record the corrupted zlib stream");
         check(file_contains(log_path, "IDStorageQueueX[10]::RetrieveErrorRecord"),
               "log must record the unimplemented Xbox error-record output");

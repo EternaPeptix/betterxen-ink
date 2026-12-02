@@ -27,6 +27,8 @@
 //! bundled in `bcpack-tables.bin` ([`Tables::builtin`]) or supplied via
 //! [`Tables::parse`].
 
+pub mod c_api;
+
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1555,6 +1557,97 @@ mod tests {
                 assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
             }
         }
+    }
+
+    /// Encodes `symbols` as one fragment of `model` under the shipped
+    /// frequencies. `fragment` above assumes the synthetic uniform tables;
+    /// this is the same rANS step with `t`'s own frequency and start.
+    fn builtin_fragment(t: &Tables, model: u8, symbols: &[u8]) -> Vec<u8> {
+        let (freq, start) = (&t.freq[usize::from(model)], &t.start[usize::from(model)]);
+        let mut x = LOW;
+        let mut bytes = Vec::new();
+        for &s in symbols.iter().rev() {
+            let (f, c) = if s == 0 {
+                (freq[0] - 1, 1)
+            } else {
+                let b = (8 - s.leading_zeros()) as usize;
+                let q = u32::from(s) - (1 << (b - 1));
+                (freq[b], (start[b] + q * freq[b]) & 0xffff)
+            };
+            while x >= (f << 16) {
+                bytes.push(x as u8);
+                x >>= 8;
+            }
+            // The decoder's slot is the low 16 bits; `c` is the symbol's
+            // cumulative start modulo 2^16, not a 17-bit value.
+            x = ((x / f) << 16) + x % f + c;
+        }
+        bytes.extend_from_slice(&x.to_le_bytes());
+        bytes.reverse();
+        // Header 0: the decoder's group is width - (b >> 6), so for a model
+        // of group `width` the top bits are zero and the low nibble selects
+        // the model within the group (0 = the group's base model).
+        let mut out = vec![0u8];
+        out.push((bytes.len() - 1) as u8);
+        out.extend(bytes);
+        out
+    }
+
+    /// Builds the conformance fixture's compressed stream from the shipped
+    /// tables and pins both it and the block it must decode to. `test_xcrdapi_bcpack`
+    /// hardcodes the same stream and re-derives the block independently.
+    #[test]
+    fn builtin_bc1_stream_for_the_conformance_fixture() {
+        let t = Tables::builtin().unwrap();
+        // BC1 record: no references; endpoint residuals 1..6; four quadrant
+        // symbols 0x00, 0x11, 0x22, 0x33.
+        let record = [0u8, 0, 2, 4, 6, 8, 10, 12, 0x00, 0x11, 0x22, 0x33];
+        let widths = [7u8, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
+        let mut queues: Vec<std::collections::VecDeque<u8>> = widths
+            .iter()
+            .enumerate()
+            .map(|(j, &w)| {
+                let model = w * 16;
+                let mut bytes = builtin_fragment(&t, model, &record[j..j + 1]);
+                // A lane that finished still asks for input; two payload bytes
+                // park it at its end state.
+                bytes.extend([0, 1, 0, 0]);
+                bytes.into()
+            })
+            .collect();
+        let mut src = Vec::new();
+        let fetch = |j: usize| {
+            let b = queues[j]
+                .pop_front()
+                .expect("a parked lane asked for input");
+            src.push(b);
+            Some(b)
+        };
+        let mut check = [0u8; 12];
+        lanes(&t, &widths, 1, 1, fetch, &mut check).unwrap();
+        assert_eq!(check, record);
+
+        let mut dst = [0u8; 8];
+        decode(1, &src, &mut dst, &t).unwrap();
+        // Independent re-derivation: residual == endpoint (zero reference),
+        // c0/c1 from RGB565, indices through rank1 and BC1_CODE.
+        let ep = [1u8, 2, 3, 4, 5, 6];
+        let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
+        let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
+        let mut bits = 0u32;
+        for (q, &sym) in [0x00u8, 0x11, 0x22, 0x33].iter().enumerate() {
+            let v = t.rank1[usize::from(sym)];
+            let base = (q >> 1) * 8 + (q & 1) * 2;
+            for (k, p) in [0, 1, 4, 5].into_iter().enumerate() {
+                let ix = v >> (2 * k) & 3;
+                bits |= BC1_CODE[usize::from(ix)] << (2 * (base + p));
+            }
+        }
+        let mut expect = [0u8; 8];
+        expect[..2].copy_from_slice(&c0.to_le_bytes());
+        expect[2..4].copy_from_slice(&c1.to_le_bytes());
+        expect[4..].copy_from_slice(&bits.to_le_bytes());
+        assert_eq!(dst, expect);
     }
 
     #[test]
