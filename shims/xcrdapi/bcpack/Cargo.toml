@@ -1,0 +1,16 @@
+[package]
+name = "bx-bcpack"
+description = "Vendored BCPack decoder for DirectStorage-compressed BC textures."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+# `staticlib` so a follow-up can link this into XCRDAPI.dll.
+crate-type = ["rlib", "staticlib"]
+
+[lints]
+workspace = true
+
+[dependencies]

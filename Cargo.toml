@@ -9,6 +9,7 @@ members = [
     "shader-transpiler/crates/dxil-wave32",
     "shader-transpiler/crates/dxil-atomic64",
     "shader-transpiler/crates/gfx10-translate",
+    "shims/xcrdapi/bcpack",
     # XMA2 decoder vendored from macbox-gdk; nothing links it yet.
     "shims/audio/xma",
     "tests/conformance/test_dxil_normalize",
