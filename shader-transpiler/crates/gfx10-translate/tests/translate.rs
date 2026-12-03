@@ -481,3 +481,60 @@ fn scalar_multiply_high_and_vop3_multiply_add() {
         "{ps}"
     );
 }
+
+/// Pixel shader outputs (RDNA 2 ISA, "EXP Fields": target 0-7 is MRT 0..7, 8 is Z, 9 the null
+/// export with no data). Each color target exported becomes its SV_Target; a Z export with only
+/// VSRC0 enabled becomes SV_Depth; a shader exporting only to the null target has no outputs.
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn pixel_outputs_follow_the_export_targets() {
+    let ps = |hex: &str| {
+        let insts = decode(&words(hex)).unwrap();
+        let mut t = Translator::new(Stage::Pixel);
+        t.run(&insts).unwrap_or_else(|e| panic!("{e}"));
+        gfx10_translate::translate::build_ps(&t, &[])
+    };
+    // exp mrt0, v0, v0, v0, v0; exp mrt2, v1, v1, v1, v1 done vm
+    let h = ps("f800000f 00000000 f800182f 01010101 bf810000").unwrap();
+    assert!(
+        h.contains("void main(float4 pos : SV_Position, out float4 bx_o0 : SV_Target0, out float4 bx_o2 : SV_Target2) {"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_o0 = float4(exp0_mrt0.x, exp0_mrt0.y, exp0_mrt0.z, exp0_mrt0.w);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_o2 = float4(exp1_mrt2.x, exp1_mrt2.y, exp1_mrt2.z, exp1_mrt2.w);"),
+        "{h}"
+    );
+    // exp mrtz, v0, off, off, off done vm
+    let h = ps("f8001881 00000000 bf810000").unwrap();
+    assert!(
+        h.contains("void main(float4 pos : SV_Position, out float bx_depth : SV_Depth) {"),
+        "{h}"
+    );
+    assert!(
+        h.contains("float4 exp0_mrtz = float4(asfloat(v0), 0.0f, 0.0f, 0.0f);"),
+        "{h}"
+    );
+    assert!(h.contains("bx_depth = exp0_mrtz.x;"), "{h}");
+    // exp null, off, off, off, off done vm: a null-only shader has no outputs. (Upstream's
+    // version of this case also sets exec with v_cmpx_lt_f32_e32 and expects a per-lane
+    // `discard`; this fork's translator refuses per-lane compares, so it is not covered here.)
+    let h = ps("f8001890 00000000 bf810000").unwrap();
+    assert!(h.contains("void main(float4 pos : SV_Position) {"), "{h}");
+    assert!(!h.contains("SV_Target"), "{h}");
+    // A single mrt0 export keeps the plain form.
+    let h = ps("f800180f 00000000 bf810000").unwrap();
+    assert!(
+        h.contains("float4 main(float4 pos : SV_Position) : SV_Target0 {"),
+        "{h}"
+    );
+    // exp mrtz, v0, v1, off, off done vm: stencil is not translated.
+    assert!(
+        refusal(Stage::Pixel, "f8001883 00000100 bf810000")
+            .unwrap()
+            .contains("only a depth export to mrtz")
+    );
+}

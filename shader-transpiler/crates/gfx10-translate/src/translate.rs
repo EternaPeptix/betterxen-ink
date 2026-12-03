@@ -1967,6 +1967,22 @@ impl Translator {
     fn export(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let target = inst.ops[0].to_string();
         let vals: Vec<Operand> = inst.ops[1..5].to_vec();
+        // `mrtz` carries depth in x, then stencil, sample mask and alpha (for alpha to coverage):
+        // only depth is translated.
+        if target == "mrtz"
+            && (inst.mods.compr
+                || vals[0] == Operand::Off
+                || vals[1..].iter().any(|v| *v != Operand::Off))
+        {
+            return refuse(format!(
+                "'{inst}': only a depth export to mrtz is translated"
+            ));
+        }
+        if let Some(n) = target.strip_prefix("mrt")
+            && n.parse::<u32>().is_ok_and(|n| n >= 8)
+        {
+            return refuse(format!("'{inst}': render target beyond 7"));
+        }
         let ex: Vec<String> = if inst.mods.compr {
             // Each enabled half exports two 16-bit values; a disabled half exports zeros.
             let mut ex = Vec::new();
@@ -2451,15 +2467,40 @@ pub fn build_ps(t: &Translator, vs_params: &[String]) -> Result<String, Unsuppor
             .iter()
             .map(|p| format!("float4 attr{} : PARAM{}", &p[5..], &p[5..])),
     );
-    let Some(mrt0) = t.exports.get("mrt0") else {
-        return refuse("PS exports no mrt0");
-    };
+    // Color export `mrtN` writes SV_TargetN; `mrtz` x writes SV_Depth; `null` writes nothing.
+    let targets: Vec<(u32, &Vec<String>)> = (0..8u32)
+        .filter_map(|n| t.exports.get(&format!("mrt{n}")).map(|e| (n, e)))
+        .collect();
+    let depth = t.exports.get("mrtz");
     let mut src = t.resources();
-    src.push(format!("float4 main({}) : SV_Target0 {{", ins.join(", ")));
+    if depth.is_none() && targets.len() == 1 && targets[0].0 == 0 {
+        src.push(format!("float4 main({}) : SV_Target0 {{", ins.join(", ")));
+        src.extend(t.regs());
+        src.extend(t.pre_lines.iter().cloned());
+        src.extend(t.lines.iter().cloned());
+        src.push(format!(
+            "    return float4({});\n}}",
+            targets[0].1.join(", ")
+        ));
+        return Ok(src.join("\n") + "\n");
+    }
+    for (n, _) in &targets {
+        ins.push(format!("out float4 bx_o{n} : SV_Target{n}"));
+    }
+    if depth.is_some() {
+        ins.push("out float bx_depth : SV_Depth".to_string());
+    }
+    src.push(format!("void main({}) {{", ins.join(", ")));
     src.extend(t.regs());
     src.extend(t.pre_lines.iter().cloned());
     src.extend(t.lines.iter().cloned());
-    src.push(format!("    return float4({});\n}}", mrt0.join(", ")));
+    for (n, e) in &targets {
+        src.push(format!("    bx_o{n} = float4({});", e.join(", ")));
+    }
+    if let Some(z) = depth {
+        src.push(format!("    bx_depth = {};", z[0]));
+    }
+    src.push("}".into());
     Ok(src.join("\n") + "\n")
 }
 
