@@ -450,6 +450,17 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
     ("v_xor3_b32", "({a} ^ {b} ^ {c})"),
     ("v_add3_u32", "({a} + {b} + {c})"),
     ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
+    // D = S0[23:0] * S1[23:0] + S2, unsigned and signed (RDNA 2 ISA VOP3 323, 322).
+    (
+        "v_mad_u32_u24",
+        "((({a} & 0xffffffu) * ({b} & 0xffffffu)) + {c})",
+    ),
+    (
+        "v_mad_i32_i24",
+        "(uint)((((int)({a} << 8u)) >> 8) * (((int)({b} << 8u)) >> 8) + (int){c})",
+    ),
+    // Byte permute of {S0, S1} by the four selector bytes of S2 (RDNA 2 ISA VOP3 836).
+    ("v_perm_b32", "bx_perm({a}, {b}, {c})"),
     (
         "v_bfe_u32",
         "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
@@ -764,6 +775,8 @@ pub struct Translator {
     pre_lines: Vec<String>,
     /// Whether `scc` was read by a translated compare or branch.
     used_scc: bool,
+    /// Whether the byte-permute helper (`bx_perm`) is needed.
+    uses_perm: bool,
     /// Whole-wave sections rewritten to helper calls, keyed by their opening instruction.
     pub wave_calls: BTreeMap<usize, WaveCall>,
     /// HLSL helpers for [`Translator::wave_calls`], emitted before the entry point.
@@ -805,6 +818,7 @@ impl Translator {
             indent: 1,
             pre_lines: Vec::new(),
             used_scc: false,
+            uses_perm: false,
             wave_calls: BTreeMap::new(),
             wave_snippets: Vec::new(),
             uavs: BTreeMap::new(),
@@ -1696,6 +1710,7 @@ impl Translator {
             return Ok(());
         }
         if let Some(&(_, t)) = VOP3_UINT3.iter().find(|(n, _)| *n == name) {
+            self.uses_perm |= name == "v_perm_b32";
             let a = self.source(inst, 0, false)?;
             let b = self.source(inst, 1, false)?;
             let c = self.source(inst, 2, false)?;
@@ -1953,8 +1968,9 @@ impl Translator {
                 let b = self.source(inst, 1, false)?;
                 self.emit(format!("{d} = {a} + {b};"));
             }
+            "v_fma_mix_f32" => self.fma_mix(inst, None)?,
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                self.fma_mix(inst, name == "v_fma_mixhi_f16")?
+                self.fma_mix(inst, Some(name == "v_fma_mixhi_f16"))?
             }
             "image_sample" | "image_sample_lz" => self.image_sample(inst)?,
             "exp" => self.export(inst)?,
@@ -1969,30 +1985,56 @@ impl Translator {
         Ok(())
     }
 
-    fn fma_mix(&mut self, inst: &Inst, hi: bool) -> Result<(), Unsupported> {
-        if inst.mods.op_sel != 0 || inst.mods.neg_hi != 0 || inst.mods.clamp {
-            return refuse(format!("'{inst}'"));
-        }
+    /// `v_fma_mix_f32`, `v_fma_mixlo_f16`, `v_fma_mixhi_f16` (RDNA 2 ISA, VOP3P opcodes 32-34):
+    /// one multiply-add of sources each selected by {op_sel_hi, op_sel}: 0 or 1 is the 32-bit
+    /// value, 2 its f16 low half, 3 its f16 high half. NEG negates a source and NEG_HI acts as
+    /// absolute value. `dest`: `None` writes the f32 result; `Some(hi)` converts it to f16 and
+    /// writes the high (`true`) or low half, keeping the other half.
+    fn fma_mix(&mut self, inst: &Inst, dest: Option<bool>) -> Result<(), Unsupported> {
         let mut srcs = Vec::new();
         for i in 0..3 {
-            let e = self.source(inst, i, false)?;
-            let f = if inst.mods.op_sel_hi & (1 << i) != 0 {
-                format!("f16tof32({e} & 0xffffu)")
+            let half = inst.mods.op_sel_hi & (1 << i) != 0;
+            let op = &inst.ops[inst.first_src + i];
+            // An inline constant or literal read as f16: which value it has is not specified.
+            if half
+                && matches!(
+                    op,
+                    Operand::Float(..) | Operand::Literal(_) | Operand::Int(_)
+                )
+                && *op != Operand::Int(0)
+            {
+                return refuse(format!("an f16 constant in '{inst}'"));
+            }
+            let e = self.src(&op.clone(), false, false)?;
+            let mut f = if half {
+                if inst.mods.op_sel & (1 << i) != 0 {
+                    format!("f16tof32(({e} >> 16) & 0xffffu)")
+                } else {
+                    format!("f16tof32({e} & 0xffffu)")
+                }
             } else {
                 format!("asfloat({e})")
             };
-            srcs.push(if inst.mods.neg & (1 << i) != 0 {
-                format!("(-{f})")
-            } else {
-                f
-            });
+            if inst.mods.neg_hi & (1 << i) != 0 {
+                f = format!("abs({f})");
+            }
+            if inst.mods.neg & (1 << i) != 0 {
+                f = format!("(-{f})");
+            }
+            srcs.push(f);
         }
         let d = self.dst(&inst.ops[0])?;
-        let val = format!("f32tof16(mad({}, {}, {}))", srcs[0], srcs[1], srcs[2]);
-        if hi {
-            self.emit(format!("{d} = ({d} & 0xffffu) | ({val} << 16);"));
+        // clamp saturates the f32 product-sum, before any f16 conversion.
+        let mad = format!("mad({}, {}, {})", srcs[0], srcs[1], srcs[2]);
+        let mad = if inst.mods.clamp {
+            format!("saturate({mad})")
         } else {
-            self.emit(format!("{d} = ({d} & 0xffff0000u) | {val};"));
+            mad
+        };
+        match dest {
+            None => self.emit(format!("{d} = asuint({mad});")),
+            Some(true) => self.emit(format!("{d} = ({d} & 0xffffu) | (f32tof16({mad}) << 16);")),
+            Some(false) => self.emit(format!("{d} = ({d} & 0xffff0000u) | f32tof16({mad});")),
         }
         Ok(())
     }
@@ -2356,6 +2398,22 @@ impl Translator {
         }
         if !self.textures.is_empty() {
             out.push("SamplerState smp0 : register(s0, space100);".into());
+        }
+        if self.uses_perm {
+            // v_perm_b32: byte `sel` of {hi, lo} (bytes 0-3 are lo's), 8-11 the sign of bytes 1,
+            // 3, 5, 7 repeated, 12 zero, 13 and above 0xff.
+            out.push(
+                "uint bx_perm_byte(uint hi, uint lo, uint sel) { sel &= 255u; if (sel >= 13u) return 255u; \
+if (sel == 12u) return 0u; uint k = sel >= 8u ? (sel - 8u) * 2u + 1u : sel; \
+uint b = (k < 4u ? (lo >> (k * 8u)) : (hi >> ((k - 4u) * 8u))) & 255u; \
+return sel >= 8u ? ((b >> 7) * 255u) : b; }"
+                    .into(),
+            );
+            out.push(
+                "uint bx_perm(uint hi, uint lo, uint s) { return bx_perm_byte(hi, lo, s) | (bx_perm_byte(hi, lo, s >> 8) << 8) | \
+(bx_perm_byte(hi, lo, s >> 16) << 16) | (bx_perm_byte(hi, lo, s >> 24) << 24); }"
+                    .into(),
+            );
         }
         out
     }

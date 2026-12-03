@@ -580,3 +580,61 @@ fn integer_conversion_and_lane_instructions() {
         );
     }
 }
+
+/// `v_fma_mix_f32` and the mix source selection (RDNA 2 ISA, VOP3P opcode 32: "Size and location
+/// of S0, S1 and S2 controlled by OPSEL: 0=src[31:0], 1=src[31:0], 2=src[15:0], 3=src[31:16]",
+/// with {op_sel_hi, op_sel} as the two bits, and "the NEG_HI field acts instead as an
+/// absolute-value modifier"). Encodings from llvm-mc (gfx1030).
+#[test]
+fn fma_mix_selects_each_source_as_the_isa_says() {
+    // v_fma_mix_f32 v0, s1, 1.0, -1.0 op_sel:[1,0,0] op_sel_hi:[1,0,0]: S0 = s1[31:16] as f16.
+    let out = ps_with(&words("cc200800 0bcde401 f800180f 00000000 bf810000")).unwrap();
+    assert!(
+        out.contains("v0 = asuint(mad(f16tof32((s1 >> 16) & 0xffffu), asfloat(asuint(1.0f)), asfloat(asuint(-1.0f))));"),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, -v1, |v2|, v3 op_sel:[0,0,1] op_sel_hi:[0,1,1].
+    let out = ps_with(&words("cc206200 340e0501 f800180f 00000000 bf810000")).unwrap();
+    assert!(
+        out.contains("v0 = asuint(mad((-asfloat(v1)), abs(f16tof32(v2 & 0xffffu)), f16tof32((v3 >> 16) & 0xffffu)));"),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, v1, v2, v3 clamp: the f32 result saturates.
+    let out = ps_with(&words("cc208000 040e0501 f800180f 00000000 bf810000")).unwrap();
+    assert!(
+        out.contains("v0 = asuint(saturate(mad(asfloat(v1), asfloat(v2), asfloat(v3))));"),
+        "{out}"
+    );
+    // v_fma_mixlo_f16 v0, v1, v2, v3 op_sel:[1,0,0], op_sel_hi clear: selection 1 is src[31:0].
+    let out = ps_with(&words("cc210800 040e0501 f800180f 00000000 bf810000")).unwrap();
+    assert!(
+        out.contains(
+            "v0 = (v0 & 0xffff0000u) | f32tof16(mad(asfloat(v1), asfloat(v2), asfloat(v3)));"
+        ),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, v1, 1.0, v2 op_sel_hi:[0,1,0]: an inline constant read as f16 is refused.
+    let err = refusal(Stage::Pixel, "cc200000 1409e501 bf810000").unwrap();
+    assert!(err.starts_with("an f16 constant"), "{err}");
+}
+
+/// `v_mad_u32_u24`, `v_mad_i32_i24` and `v_perm_b32` (RDNA 2 ISA VOP3 323, 322, 836): the
+/// expressions each instruction becomes. Encodings from llvm-mc (gfx1030).
+#[test]
+fn twenty_four_bit_mads_and_byte_permute() {
+    let h = ps_with(&words(
+        "d744000a 04120702 d543000c 021e0702 d542000d 03fd0b02 00000064 f8000801 00000000 bf810000",
+    ))
+    .unwrap();
+    for expected in [
+        // v_perm_b32 v10, v2, v3, v4: bytes of {S0, S1} chosen by S2.
+        "v10 = bx_perm(v2, v3, v4);",
+        "uint bx_perm(uint hi, uint lo, uint s)",
+        // v_mad_u32_u24 v12, v2, v3, 7: S0[23:0] * S1[23:0] + S2.
+        "v12 = (((v2 & 0xffffffu) * (v3 & 0xffffffu)) + 7u);",
+        // v_mad_i32_i24 v13, v2, 5, 0x64: the 24-bit sources sign-extended.
+        "v13 = (uint)((((int)(v2 << 8u)) >> 8) * (((int)(5u << 8u)) >> 8) + (int)0x64u);",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
