@@ -397,6 +397,7 @@ pub const VOP1_FLOAT: &[(&str, &str)] = &[
     ("v_cvt_f32_u32", "(float)asuint({a})"),
     ("v_cvt_f32_i32", "(float)asint({a})"),
     ("v_sin_f32", "sin({a} * 6.2831853f)"),
+    ("v_rcp_iflag_f32", "(1.0f / {a})"),
     ("v_cos_f32", "cos({a} * 6.2831853f)"),
 ];
 
@@ -415,6 +416,64 @@ pub const SOP2_UINT: &[(&str, &str)] = &[
     ("s_lshr_b32", "({a} >> ({b} & 31u))"),
     ("s_min_u32", "min({a}, {b})"),
     ("s_max_u32", "max({a}, {b})"),
+    // Signed forms: the same bits for add and subtract; signed compare for min and max.
+    ("s_add_i32", "({a} + {b})"),
+    ("s_sub_i32", "({a} - {b})"),
+    ("s_min_i32", "(uint)min((int){a}, (int){b})"),
+    ("s_max_i32", "(uint)max((int){a}, (int){b})"),
+];
+
+/// One-source conversions from a uint expression `{a}` to a float result.
+pub const VOP1_FROM_UINT: &[(&str, &str)] = &[
+    ("v_cvt_f32_ubyte0", "(float)({a} & 0xffu)"),
+    ("v_cvt_f32_ubyte1", "(float)(({a} >> 8) & 0xffu)"),
+    ("v_cvt_f32_ubyte2", "(float)(({a} >> 16) & 0xffu)"),
+    ("v_cvt_f32_ubyte3", "(float)({a} >> 24)"),
+];
+
+/// One-source conversions from a float expression `{a}` to a uint result. v_cvt_u32_f32 rounds
+/// toward zero and clamps as the ISA defines: NaN and negative values give 0, values of 2^32 and
+/// above give 0xffffffff.
+pub const VOP1_TO_UINT: &[(&str, &str)] = &[(
+    "v_cvt_u32_f32",
+    "(isnan({a}) ? 0u : ({a} >= 4294967296.0f ? 0xffffffffu : (uint)max({a}, 0.0f)))",
+)];
+
+/// Three-source integer operations (VOP3 only): `{a}`, `{b}`, `{c}` are uint expressions.
+/// v_bfe_u32 extracts {c}[4:0] bits from bit {b}[4:0]; a width of 0 gives 0.
+pub const VOP3_UINT3: &[(&str, &str)] = &[
+    ("v_lshl_add_u32", "(({a} << ({b} & 31u)) + {c})"),
+    ("v_add_lshl_u32", "(({a} + {b}) << ({c} & 31u))"),
+    ("v_lshl_or_b32", "(({a} << ({b} & 31u)) | {c})"),
+    ("v_and_or_b32", "(({a} & {b}) | {c})"),
+    ("v_or3_b32", "({a} | {b} | {c})"),
+    ("v_xor3_b32", "({a} ^ {b} ^ {c})"),
+    ("v_add3_u32", "({a} + {b} + {c})"),
+    ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
+    // D = S0[23:0] * S1[23:0] + S2, unsigned and signed (RDNA 2 ISA VOP3 323, 322).
+    (
+        "v_mad_u32_u24",
+        "((({a} & 0xffffffu) * ({b} & 0xffffffu)) + {c})",
+    ),
+    (
+        "v_mad_i32_i24",
+        "(uint)((((int)({a} << 8u)) >> 8) * (((int)({b} << 8u)) >> 8) + (int){c})",
+    ),
+    // Byte permute of {S0, S1} by the four selector bytes of S2 (RDNA 2 ISA VOP3 836).
+    //
+    // OPEN QUESTION, carried from upstream 18d006e9 verbatim: which of S0/S1 owns
+    // selector bytes 0-3. This lowering and the independent implementation in
+    // Victory (their `v_perm_b32`, "src1 the low dword") both put S1 there; an ISA
+    // reading of the same VOP3 opcode puts S0 there (LLVM's `llvm.amdgcn.perm`
+    // documents bytes 0-3 as its *first* argument, which is S0). Nothing in this
+    // tree can settle it: no captured shader exercises v_perm_b32 yet, and no
+    // reference decoder is on this host. Until one does, keep upstream's order
+    // rather than invent a third opinion, and do not add a test that would pin it.
+    ("v_perm_b32", "bx_perm({a}, {b}, {c})"),
+    (
+        "v_bfe_u32",
+        "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
+    ),
 ];
 
 /// SOPC comparisons that set the scalar condition code `scc`. The template
@@ -689,6 +748,13 @@ fn fill(template: &str, a: &str, b: &str) -> String {
     template.replace("{a}", a).replace("{b}", b)
 }
 
+fn fill3(template: &str, a: &str, b: &str, c: &str) -> String {
+    template
+        .replace("{a}", a)
+        .replace("{b}", b)
+        .replace("{c}", c)
+}
+
 pub struct Translator {
     pub stage: Stage,
     lines: Vec<String>,
@@ -718,6 +784,8 @@ pub struct Translator {
     pre_lines: Vec<String>,
     /// Whether `scc` was read by a translated compare or branch.
     used_scc: bool,
+    /// Whether the byte-permute helper (`bx_perm`) is needed.
+    uses_perm: bool,
     /// Whole-wave sections rewritten to helper calls, keyed by their opening instruction.
     pub wave_calls: BTreeMap<usize, WaveCall>,
     /// HLSL helpers for [`Translator::wave_calls`], emitted before the entry point.
@@ -759,6 +827,7 @@ impl Translator {
             indent: 1,
             pre_lines: Vec::new(),
             used_scc: false,
+            uses_perm: false,
             wave_calls: BTreeMap::new(),
             wave_snippets: Vec::new(),
             uavs: BTreeMap::new(),
@@ -1633,6 +1702,31 @@ impl Translator {
         if let Some(&(_, t)) = SOP2_UINT.iter().find(|(n, _)| *n == name) {
             return self.sop2(inst, t);
         }
+        if let Some(&(_, t)) = VOP1_FROM_UINT.iter().find(|(n, _)| *n == base)
+            && !suffix.is_empty()
+        {
+            let a = self.source(inst, 0, false)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = asuint({});", fill(t, &a, "")));
+            return Ok(());
+        }
+        if let Some(&(_, t)) = VOP1_TO_UINT.iter().find(|(n, _)| *n == base)
+            && !suffix.is_empty()
+        {
+            let a = self.source(inst, 0, true)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = {};", fill(t, &a, "")));
+            return Ok(());
+        }
+        if let Some(&(_, t)) = VOP3_UINT3.iter().find(|(n, _)| *n == name) {
+            self.uses_perm |= name == "v_perm_b32";
+            let a = self.source(inst, 0, false)?;
+            let b = self.source(inst, 1, false)?;
+            let c = self.source(inst, 2, false)?;
+            let d = self.dst(&ops[0])?;
+            self.emit(format!("{d} = {};", fill3(t, &a, &b, &c)));
+            return Ok(());
+        }
 
         match name {
             "s_mov_b32" => {
@@ -1832,6 +1926,15 @@ impl Translator {
                 ));
             }
             "v_interp_p1_f32_e32" => {}
+            // The value of the first active lane, as a scalar.
+            "v_readfirstlane_b32" => {
+                let a = self.source(inst, 0, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = WaveReadLaneFirst({a});"));
+            }
             // Multiply-add. v_mac/v_mad (GFX10.1 forms the console compiler still emits) are
             // unfused and v_fma* fused; HLSL `mad` lets the compiler choose, as for v_fma_f32.
             "v_mac_f32_e32" | "v_mac_f32_e64" => {
@@ -1874,8 +1977,9 @@ impl Translator {
                 let b = self.source(inst, 1, false)?;
                 self.emit(format!("{d} = {a} + {b};"));
             }
+            "v_fma_mix_f32" => self.fma_mix(inst, None)?,
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                self.fma_mix(inst, name == "v_fma_mixhi_f16")?
+                self.fma_mix(inst, Some(name == "v_fma_mixhi_f16"))?
             }
             "image_sample" | "image_sample_lz" => self.image_sample(inst)?,
             "exp" => self.export(inst)?,
@@ -1890,30 +1994,59 @@ impl Translator {
         Ok(())
     }
 
-    fn fma_mix(&mut self, inst: &Inst, hi: bool) -> Result<(), Unsupported> {
-        if inst.mods.op_sel != 0 || inst.mods.neg_hi != 0 || inst.mods.clamp {
-            return refuse(format!("'{inst}'"));
-        }
+    /// `v_fma_mix_f32`, `v_fma_mixlo_f16`, `v_fma_mixhi_f16` (RDNA 2 ISA, VOP3P opcodes 32-34):
+    /// one multiply-add of sources each selected by {op_sel_hi, op_sel}: 0 or 1 is the 32-bit
+    /// value, 2 its f16 low half, 3 its f16 high half. NEG negates a source and NEG_HI acts as
+    /// absolute value. `dest`: `None` writes the f32 result; `Some(hi)` converts it to f16 and
+    /// writes the high (`true`) or low half, keeping the other half.
+    fn fma_mix(&mut self, inst: &Inst, dest: Option<bool>) -> Result<(), Unsupported> {
         let mut srcs = Vec::new();
         for i in 0..3 {
-            let e = self.source(inst, i, false)?;
-            let f = if inst.mods.op_sel_hi & (1 << i) != 0 {
-                format!("f16tof32({e} & 0xffffu)")
+            let half = inst.mods.op_sel_hi & (1 << i) != 0;
+            let op = inst
+                .ops
+                .get(inst.first_src + i)
+                .ok_or_else(|| Unsupported(format!("missing source in '{inst}'")))?;
+            // An inline constant or literal read as f16: which value it has is not specified.
+            if half
+                && matches!(
+                    op,
+                    Operand::Float(..) | Operand::Literal(_) | Operand::Int(_)
+                )
+                && *op != Operand::Int(0)
+            {
+                return refuse(format!("an f16 constant in '{inst}'"));
+            }
+            let e = self.src(&op.clone(), false, false)?;
+            let mut f = if half {
+                if inst.mods.op_sel & (1 << i) != 0 {
+                    format!("f16tof32(({e} >> 16) & 0xffffu)")
+                } else {
+                    format!("f16tof32({e} & 0xffffu)")
+                }
             } else {
                 format!("asfloat({e})")
             };
-            srcs.push(if inst.mods.neg & (1 << i) != 0 {
-                format!("(-{f})")
-            } else {
-                f
-            });
+            if inst.mods.neg_hi & (1 << i) != 0 {
+                f = format!("abs({f})");
+            }
+            if inst.mods.neg & (1 << i) != 0 {
+                f = format!("(-{f})");
+            }
+            srcs.push(f);
         }
         let d = self.dst(&inst.ops[0])?;
-        let val = format!("f32tof16(mad({}, {}, {}))", srcs[0], srcs[1], srcs[2]);
-        if hi {
-            self.emit(format!("{d} = ({d} & 0xffffu) | ({val} << 16);"));
+        // clamp saturates the f32 product-sum, before any f16 conversion.
+        let mad = format!("mad({}, {}, {})", srcs[0], srcs[1], srcs[2]);
+        let mad = if inst.mods.clamp {
+            format!("saturate({mad})")
         } else {
-            self.emit(format!("{d} = ({d} & 0xffff0000u) | {val};"));
+            mad
+        };
+        match dest {
+            None => self.emit(format!("{d} = asuint({mad});")),
+            Some(true) => self.emit(format!("{d} = ({d} & 0xffffu) | (f32tof16({mad}) << 16);")),
+            Some(false) => self.emit(format!("{d} = ({d} & 0xffff0000u) | f32tof16({mad});")),
         }
         Ok(())
     }
@@ -1967,6 +2100,22 @@ impl Translator {
     fn export(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let target = inst.ops[0].to_string();
         let vals: Vec<Operand> = inst.ops[1..5].to_vec();
+        // `mrtz` carries depth in x, then stencil, sample mask and alpha (for alpha to coverage):
+        // only depth is translated.
+        if target == "mrtz"
+            && (inst.mods.compr
+                || vals[0] == Operand::Off
+                || vals[1..].iter().any(|v| *v != Operand::Off))
+        {
+            return refuse(format!(
+                "'{inst}': only a depth export to mrtz is translated"
+            ));
+        }
+        if let Some(n) = target.strip_prefix("mrt")
+            && n.parse::<u32>().is_ok_and(|n| n >= 8)
+        {
+            return refuse(format!("'{inst}': render target beyond 7"));
+        }
         let ex: Vec<String> = if inst.mods.compr {
             // Each enabled half exports two 16-bit values; a disabled half exports zeros.
             let mut ex = Vec::new();
@@ -2262,6 +2411,22 @@ impl Translator {
         if !self.textures.is_empty() {
             out.push("SamplerState smp0 : register(s0, space100);".into());
         }
+        if self.uses_perm {
+            // v_perm_b32: byte `sel` of {hi, lo} (bytes 0-3 are lo's), 8-11 the sign of bytes 1,
+            // 3, 5, 7 repeated, 12 zero, 13 and above 0xff.
+            out.push(
+                "uint bx_perm_byte(uint hi, uint lo, uint sel) { sel &= 255u; if (sel >= 13u) return 255u; \
+if (sel == 12u) return 0u; uint k = sel >= 8u ? (sel - 8u) * 2u + 1u : sel; \
+uint b = (k < 4u ? (lo >> (k * 8u)) : (hi >> ((k - 4u) * 8u))) & 255u; \
+return sel >= 8u ? ((b >> 7) * 255u) : b; }"
+                    .into(),
+            );
+            out.push(
+                "uint bx_perm(uint hi, uint lo, uint s) { return bx_perm_byte(hi, lo, s) | (bx_perm_byte(hi, lo, s >> 8) << 8) | \
+(bx_perm_byte(hi, lo, s >> 16) << 16) | (bx_perm_byte(hi, lo, s >> 24) << 24); }"
+                    .into(),
+            );
+        }
         out
     }
 
@@ -2451,15 +2616,40 @@ pub fn build_ps(t: &Translator, vs_params: &[String]) -> Result<String, Unsuppor
             .iter()
             .map(|p| format!("float4 attr{} : PARAM{}", &p[5..], &p[5..])),
     );
-    let Some(mrt0) = t.exports.get("mrt0") else {
-        return refuse("PS exports no mrt0");
-    };
+    // Color export `mrtN` writes SV_TargetN; `mrtz` x writes SV_Depth; `null` writes nothing.
+    let targets: Vec<(u32, &Vec<String>)> = (0..8u32)
+        .filter_map(|n| t.exports.get(&format!("mrt{n}")).map(|e| (n, e)))
+        .collect();
+    let depth = t.exports.get("mrtz");
     let mut src = t.resources();
-    src.push(format!("float4 main({}) : SV_Target0 {{", ins.join(", ")));
+    if depth.is_none() && targets.len() == 1 && targets[0].0 == 0 {
+        src.push(format!("float4 main({}) : SV_Target0 {{", ins.join(", ")));
+        src.extend(t.regs());
+        src.extend(t.pre_lines.iter().cloned());
+        src.extend(t.lines.iter().cloned());
+        src.push(format!(
+            "    return float4({});\n}}",
+            targets[0].1.join(", ")
+        ));
+        return Ok(src.join("\n") + "\n");
+    }
+    for (n, _) in &targets {
+        ins.push(format!("out float4 bx_o{n} : SV_Target{n}"));
+    }
+    if depth.is_some() {
+        ins.push("out float bx_depth : SV_Depth".to_string());
+    }
+    src.push(format!("void main({}) {{", ins.join(", ")));
     src.extend(t.regs());
     src.extend(t.pre_lines.iter().cloned());
     src.extend(t.lines.iter().cloned());
-    src.push(format!("    return float4({});\n}}", mrt0.join(", ")));
+    for (n, e) in &targets {
+        src.push(format!("    bx_o{n} = float4({});", e.join(", ")));
+    }
+    if let Some(z) = depth {
+        src.push(format!("    bx_depth = {};", z[0]));
+    }
+    src.push("}".into());
     Ok(src.join("\n") + "\n")
 }
 

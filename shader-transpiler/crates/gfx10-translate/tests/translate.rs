@@ -481,3 +481,166 @@ fn scalar_multiply_high_and_vop3_multiply_add() {
         "{ps}"
     );
 }
+
+/// Pixel shader outputs (RDNA 2 ISA, "EXP Fields": target 0-7 is MRT 0..7, 8 is Z, 9 the null
+/// export with no data). Each color target exported becomes its SV_Target; a Z export with only
+/// VSRC0 enabled becomes SV_Depth; a shader exporting only to the null target has no outputs.
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn pixel_outputs_follow_the_export_targets() {
+    let ps = |hex: &str| {
+        let insts = decode(&words(hex)).unwrap();
+        let mut t = Translator::new(Stage::Pixel);
+        t.run(&insts).unwrap_or_else(|e| panic!("{e}"));
+        gfx10_translate::translate::build_ps(&t, &[])
+    };
+    // exp mrt0, v0, v0, v0, v0; exp mrt2, v1, v1, v1, v1 done vm
+    let h = ps("f800000f 00000000 f800182f 01010101 bf810000").unwrap();
+    assert!(
+        h.contains("void main(float4 pos : SV_Position, out float4 bx_o0 : SV_Target0, out float4 bx_o2 : SV_Target2) {"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_o0 = float4(exp0_mrt0.x, exp0_mrt0.y, exp0_mrt0.z, exp0_mrt0.w);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_o2 = float4(exp1_mrt2.x, exp1_mrt2.y, exp1_mrt2.z, exp1_mrt2.w);"),
+        "{h}"
+    );
+    // exp mrtz, v0, off, off, off done vm
+    let h = ps("f8001881 00000000 bf810000").unwrap();
+    assert!(
+        h.contains("void main(float4 pos : SV_Position, out float bx_depth : SV_Depth) {"),
+        "{h}"
+    );
+    assert!(
+        h.contains("float4 exp0_mrtz = float4(asfloat(v0), 0.0f, 0.0f, 0.0f);"),
+        "{h}"
+    );
+    assert!(h.contains("bx_depth = exp0_mrtz.x;"), "{h}");
+    // exp null, off, off, off, off done vm: a null-only shader has no outputs. (Upstream's
+    // version of this case also sets exec with v_cmpx_lt_f32_e32 and expects a per-lane
+    // `discard`; this fork's translator refuses per-lane compares, so it is not covered here.)
+    let h = ps("f8001890 00000000 bf810000").unwrap();
+    assert!(h.contains("void main(float4 pos : SV_Position) {"), "{h}");
+    assert!(!h.contains("SV_Target"), "{h}");
+    // A single mrt0 export keeps the plain form.
+    let h = ps("f800180f 00000000 bf810000").unwrap();
+    assert!(
+        h.contains("float4 main(float4 pos : SV_Position) : SV_Target0 {"),
+        "{h}"
+    );
+    // exp mrtz, v0, v1, off, off done vm: stencil is not translated.
+    assert!(
+        refusal(Stage::Pixel, "f8001883 00000100 bf810000")
+            .unwrap()
+            .contains("only a depth export to mrtz")
+    );
+}
+/// Integer, conversion and lane instructions (#716). Encodings from llvm-mc (gfx1030); each
+/// expected line follows the instruction's ISA definition.
+#[test]
+fn integer_conversion_and_lane_instructions() {
+    // (instruction words, register moved to v0 before the export, expected line)
+    let cases: &[(&str, &str, &str)] = &[
+        ("81000201", "7e000200", "s0 = (s1 + s2);"),
+        (
+            "8300c201",
+            "7e000200",
+            "s0 = (uint)min((int)s1, (int)4294967294u);",
+        ),
+        (
+            "7e000f01",
+            "",
+            "v0 = (isnan(asfloat(v1)) ? 0u : (asfloat(v1) >= 4294967296.0f ? 0xffffffffu : (uint)max(asfloat(v1), 0.0f)));",
+        ),
+        ("7e002301", "", "v0 = asuint((float)(v1 & 0xffu));"),
+        ("7e002701", "", "v0 = asuint((float)((v1 >> 16) & 0xffu));"),
+        ("7e005701", "", "v0 = asuint((1.0f / asfloat(v1)));"),
+        ("d7460000 04090501", "", "v0 = ((v1 << (2u & 31u)) + v2);"),
+        (
+            "d5480000 02111101",
+            "",
+            "v0 = (((4u & 31u) == 0u) ? 0u : ((8u & 31u) + (4u & 31u) >= 32u ? (v1 >> (8u & 31u)) : ((v1 >> (8u & 31u)) & ((1u << (4u & 31u)) - 1u))));",
+        ),
+        ("d54a0000 040e0501", "", "v0 = ((v1 & v2) | (~v1 & v3));"),
+        ("d76d0000 000e0501", "", "v0 = (v1 + v2 + s3);"),
+        ("7e080501", "7e000204", "s4 = WaveReadLaneFirst(v1);"),
+    ];
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    for (inst, mov, line) in cases {
+        // PS: <instruction>; [v_mov_b32_e32 v0, sN]; exp mrt0, v0, off, off, off done; s_endpgm
+        let ps = decode(&words(&format!("{inst} {mov} f8000801 00000000 bf810000"))).unwrap();
+        let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{inst}: {e}"));
+        assert!(
+            t.ps_hlsl.contains(&format!("    {line}\n")),
+            "{inst}:\n{}",
+            t.ps_hlsl
+        );
+    }
+}
+
+/// `v_fma_mix_f32` and the mix source selection (RDNA 2 ISA, VOP3P opcode 32: "Size and location
+/// of S0, S1 and S2 controlled by OPSEL: 0=src[31:0], 1=src[31:0], 2=src[15:0], 3=src[31:16]",
+/// with {op_sel_hi, op_sel} as the two bits, and "the NEG_HI field acts instead as an
+/// absolute-value modifier"). Encodings from llvm-mc (gfx1030).
+#[test]
+fn fma_mix_selects_each_source_as_the_isa_says() {
+    // v_fma_mix_f32 v0, s1, 1.0, -1.0 op_sel:[1,0,0] op_sel_hi:[1,0,0]: S0 = s1[31:16] as f16.
+    let out = ps_with(&words("cc200800 0bcde401 f800180f 00000000 bf810000")).unwrap();
+    assert!(
+        out.contains("v0 = asuint(mad(f16tof32((s1 >> 16) & 0xffffu), asfloat(asuint(1.0f)), asfloat(asuint(-1.0f))));"),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, -v1, |v2|, v3 op_sel:[0,0,1] op_sel_hi:[0,1,1].
+    let out = ps_with(&words("cc206200 340e0501 f800180f 00000000 bf810000")).unwrap();
+    assert!(
+        out.contains("v0 = asuint(mad((-asfloat(v1)), abs(f16tof32(v2 & 0xffffu)), f16tof32((v3 >> 16) & 0xffffu)));"),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, v1, v2, v3 clamp: the f32 result saturates.
+    let out = ps_with(&words("cc208000 040e0501 f800180f 00000000 bf810000")).unwrap();
+    assert!(
+        out.contains("v0 = asuint(saturate(mad(asfloat(v1), asfloat(v2), asfloat(v3))));"),
+        "{out}"
+    );
+    // v_fma_mixlo_f16 v0, v1, v2, v3 op_sel:[1,0,0], op_sel_hi clear: selection 1 is src[31:0].
+    let out = ps_with(&words("cc210800 040e0501 f800180f 00000000 bf810000")).unwrap();
+    assert!(
+        out.contains(
+            "v0 = (v0 & 0xffff0000u) | f32tof16(mad(asfloat(v1), asfloat(v2), asfloat(v3)));"
+        ),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, v1, 1.0, v2 op_sel_hi:[0,1,0]: an inline constant read as f16 is refused.
+    let err = refusal(Stage::Pixel, "cc200000 1409e501 bf810000").unwrap();
+    assert!(err.starts_with("an f16 constant"), "{err}");
+}
+
+/// `v_mad_u32_u24`, `v_mad_i32_i24` and `v_perm_b32` (RDNA 2 ISA VOP3 323, 322, 836): the
+/// expressions each instruction becomes. Encodings from llvm-mc (gfx1030).
+#[test]
+fn twenty_four_bit_mads_and_byte_permute() {
+    let h = ps_with(&words(
+        "d744000a 04120702 d543000c 021e0702 d542000d 03fd0b02 00000064 f8000801 00000000 bf810000",
+    ))
+    .unwrap();
+    for expected in [
+        // v_perm_b32 v10, v2, v3, v4 lowers to the shared helper. Only the *shape* is
+        // pinned here: which of S0/S1 owns selector bytes 0-3 is an open question
+        // (see the v_perm_b32 entry in translate.rs), so asserting a byte-level
+        // expectation would enshrine whichever reading this code happens to hold.
+        "v10 = bx_perm(v2, v3, v4);",
+        "uint bx_perm(uint hi, uint lo, uint s)",
+        // The parts both readings agree on: selector 12 is 0x00 and 13 and above
+        // are 0xff, and each selector byte picks its own result byte.
+        "if (sel >= 13u) return 255u; if (sel == 12u) return 0u;",
+        // v_mad_u32_u24 v12, v2, v3, 7: S0[23:0] * S1[23:0] + S2.
+        "v12 = (((v2 & 0xffffffu) * (v3 & 0xffffffu)) + 7u);",
+        // v_mad_i32_i24 v13, v2, 5, 0x64: the 24-bit sources sign-extended.
+        "v13 = (uint)((((int)(v2 << 8u)) >> 8) * (((int)(5u << 8u)) >> 8) + (int)0x64u);",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
