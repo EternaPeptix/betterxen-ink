@@ -460,6 +460,15 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
         "(uint)((((int)({a} << 8u)) >> 8) * (((int)({b} << 8u)) >> 8) + (int){c})",
     ),
     // Byte permute of {S0, S1} by the four selector bytes of S2 (RDNA 2 ISA VOP3 836).
+    //
+    // OPEN QUESTION, carried from upstream 18d006e9 verbatim: which of S0/S1 owns
+    // selector bytes 0-3. This lowering and the independent implementation in
+    // Victory (their `v_perm_b32`, "src1 the low dword") both put S1 there; an ISA
+    // reading of the same VOP3 opcode puts S0 there (LLVM's `llvm.amdgcn.perm`
+    // documents bytes 0-3 as its *first* argument, which is S0). Nothing in this
+    // tree can settle it: no captured shader exercises v_perm_b32 yet, and no
+    // reference decoder is on this host. Until one does, keep upstream's order
+    // rather than invent a third opinion, and do not add a test that would pin it.
     ("v_perm_b32", "bx_perm({a}, {b}, {c})"),
     (
         "v_bfe_u32",
@@ -1994,7 +2003,10 @@ impl Translator {
         let mut srcs = Vec::new();
         for i in 0..3 {
             let half = inst.mods.op_sel_hi & (1 << i) != 0;
-            let op = &inst.ops[inst.first_src + i];
+            let op = inst
+                .ops
+                .get(inst.first_src + i)
+                .ok_or_else(|| Unsupported(format!("missing source in '{inst}'")))?;
             // An inline constant or literal read as f16: which value it has is not specified.
             if half
                 && matches!(

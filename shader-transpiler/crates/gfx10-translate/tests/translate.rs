@@ -627,9 +627,15 @@ fn twenty_four_bit_mads_and_byte_permute() {
     ))
     .unwrap();
     for expected in [
-        // v_perm_b32 v10, v2, v3, v4: bytes of {S0, S1} chosen by S2.
+        // v_perm_b32 v10, v2, v3, v4 lowers to the shared helper. Only the *shape* is
+        // pinned here: which of S0/S1 owns selector bytes 0-3 is an open question
+        // (see the v_perm_b32 entry in translate.rs), so asserting a byte-level
+        // expectation would enshrine whichever reading this code happens to hold.
         "v10 = bx_perm(v2, v3, v4);",
         "uint bx_perm(uint hi, uint lo, uint s)",
+        // The parts both readings agree on: selector 12 is 0x00 and 13 and above
+        // are 0xff, and each selector byte picks its own result byte.
+        "if (sel >= 13u) return 255u; if (sel == 12u) return 0u;",
         // v_mad_u32_u24 v12, v2, v3, 7: S0[23:0] * S1[23:0] + S2.
         "v12 = (((v2 & 0xffffffu) * (v3 & 0xffffffu)) + 7u);",
         // v_mad_i32_i24 v13, v2, 5, 0x64: the 24-bit sources sign-extended.
