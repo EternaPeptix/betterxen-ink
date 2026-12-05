@@ -399,6 +399,7 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
         }
         PVOID mappable = bx_xmem::reserve_mappable(address, size, mappable_page, cpu_protect,
                                                    (alloc_type & mem_replace_placeholder) != 0, highest);
+                     (unsigned long long)xmem_flags, (unsigned long)protect, mappable);
         record_flags(mappable, size, xmem_flags, true);
         return mappable;
     }
@@ -411,6 +412,8 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
         cpu_protect == PAGE_NOACCESS && (protect & ~0xFFu) != 0) {
         const SIZE_T window_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024 : 2 * 1024 * 1024;
         PVOID window = bx_xmem::reserve_mappable(address, size, window_page, PAGE_READWRITE, false, highest);
+                     (unsigned long long)xmem_flags, (unsigned long)protect, window,
+                     (unsigned long long)window_page);
         char detail[200];
         std::snprintf(detail, sizeof(detail), "GPU window %p size=0x%llx page=0x%llx flags=0x%llx protect=0x%lx -> %p",
                       address, static_cast<unsigned long long>(size), static_cast<unsigned long long>(window_page),

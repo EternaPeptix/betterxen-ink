@@ -65,6 +65,17 @@ bool check_physical_pages() {
     CHECK(!XMemAllocatePhysicalPages(kXMem2MBClusters, &count, pages));
     CHECK(GetLastError() == ERROR_NOT_SUPPORTED && !pages[0]);
 
+    // The GDK succeeds a zero-page allocation and leaves the arguments alone. A title
+    // probes the count through one call, requesting 0 pages and asserting TRUE and that the
+    // count is unchanged (it is the first assertion this project saw a title make, and it
+    // trapped when this shim treated a zero count as invalid).
+    ULONG_PTR zero = 0;
+    ULONG_PTR untouched = 0xdeadbeef;
+    CHECK(XMemAllocatePhysicalPages(kXMemGpuOptimalBandwidthRequired, &zero, &untouched));
+    CHECK(zero == 0 && untouched == 0xdeadbeef);
+    bx_xmem_get_internal_stats(&stats);
+    CHECK(stats.allocated_physical_bytes == 0);
+
     // A bandwidth value is accepted; pages are 64 KB and counted against the title budget.
     CHECK(XMemAllocatePhysicalPages(kXMemGpuOptimalBandwidthRequired, &count, pages));
     CHECK(count == 4 && pages[0] && pages[1] && pages[2] && pages[3]);

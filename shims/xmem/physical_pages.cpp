@@ -621,8 +621,15 @@ void trace_map(const char* kind, const void* first_address, const void* last_add
 extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_pages,
                                                PULONG_PTR page_array) {
     if ((flags & mem_64k_pages) == mem_64k_pages) flags &= ~mem_64k_pages;   // 64 KB pages: the default
-    if ((flags & ~(xmem_2mb_clusters | xmem_bandwidth_bits)) != 0 || !num_pages || !page_array
-        || !valid_span(nullptr, *num_pages, small_page)) {
+    if ((flags & ~(xmem_2mb_clusters | xmem_bandwidth_bits)) != 0 || !num_pages || !page_array) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // The GDK succeeds a zero-page allocation: a title probes the count through one
+    // call by requesting 0 pages and asserting TRUE and that the count is unchanged.
+    // Nothing is allocated and nothing written, so page_array is untouched.
+    if (*num_pages == 0) return TRUE;
+    if (!valid_span(nullptr, *num_pages, small_page)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -684,6 +691,9 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
 
     blocks = block;
     for (SIZE_T i = 0; i < count; ++i) page_array[i] = first_tag + i * kFramesPerPage;
+    std::fprintf(stderr, "[xmem-dbg] alloc count=%llu first_tag=%#llx bytes=%#llx\n",
+                 (unsigned long long)count, (unsigned long long)first_tag,
+                 (unsigned long long)total_bytes);
     if (xmem_trace_on()) {
         char detail[160];
         std::snprintf(detail, sizeof(detail), "allocate flags=0x%llx count=%llu tags=%llx..%llx",
@@ -754,6 +764,10 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
 // XMemVirtualAlloc(MEM_RESERVE | MEM_64K_PAGES, XMEM_MAPPABLE) reservation. A NULL address is a
 // BetterXen extension (see map_unreserved); a span mapped that way is unmapped as a whole.
 extern "C" PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, PULONG_PTR page_array) {
+    std::fprintf(stderr, "[xmem-dbg] map addr=%p count=%llu first=%#llx last=%#llx\n", address,
+                 (unsigned long long)count,
+                 (unsigned long long)(page_array ? page_array[0] : 0),
+                 (unsigned long long)(page_array && count ? page_array[count - 1] : 0));
     if (count) trace_map("map", address, static_cast<BYTE*>(address) + (count - 1) * small_page, count, page_array);
     if (!valid_span(address, count, small_page)) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -785,6 +799,12 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
 
 extern "C" BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count,
                                                   PULONG_PTR page_array) {
+    std::fprintf(stderr, "[xmem-dbg] scatter count=%llu first_addr=%p last_addr=%p first_tag=%#llx last_tag=%#llx\n",
+                 (unsigned long long)count,
+                 count ? (void*)addresses[0] : nullptr,
+                 count ? (void*)addresses[count - 1] : nullptr,
+                 (unsigned long long)(page_array ? page_array[0] : 0),
+                 (unsigned long long)(page_array && count ? page_array[count - 1] : 0));
     const BOOL ok = scatter_impl(addresses, count, page_array);
     if (!ok) {
         const DWORD error = GetLastError();
