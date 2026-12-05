@@ -621,8 +621,15 @@ void trace_map(const char* kind, const void* first_address, const void* last_add
 extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_pages,
                                                PULONG_PTR page_array) {
     if ((flags & mem_64k_pages) == mem_64k_pages) flags &= ~mem_64k_pages;   // 64 KB pages: the default
-    if ((flags & ~(xmem_2mb_clusters | xmem_bandwidth_bits)) != 0 || !num_pages || !page_array
-        || !valid_span(nullptr, *num_pages, small_page)) {
+    if ((flags & ~(xmem_2mb_clusters | xmem_bandwidth_bits)) != 0 || !num_pages || !page_array) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // The GDK succeeds a zero-page allocation: a title probes the count through one
+    // call by requesting 0 pages and asserting TRUE and that the count is unchanged.
+    // Nothing is allocated and nothing written, so page_array is untouched.
+    if (*num_pages == 0) return TRUE;
+    if (!valid_span(nullptr, *num_pages, small_page)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
