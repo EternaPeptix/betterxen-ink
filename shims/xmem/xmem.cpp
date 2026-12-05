@@ -384,12 +384,13 @@ PVOID WINAPI XMemVirtualAlloc(PVOID address, SIZE_T size, DWORD alloc_type, uint
     constexpr DWORD mem_reserve_placeholder = 0x00040000;
     constexpr DWORD mem_replace_placeholder = 0x00004000;
     constexpr uint64_t xmem_mappable = 0x20;
-    constexpr uint64_t xmem_graphics_32bit_address = 0x7;
+    // XMEM_GRAPHICS_32BIT_ADDRESS is bit 0x1, not a mask (0x7): a title passes the
+    // bit alone (0x1) and combined with other flags (0x3), so test the bit.
+    constexpr uint64_t xmem_graphics_32bit_address = 0x1;
     // PAGE_GRAPHICS_* bits (0x800 and up) set the GPU view, which the host does not have; the
     // CPU protection is the low byte.
     const DWORD cpu_protect = protect & 0xFF;
-    const uintptr_t highest = (xmem_flags & xmem_graphics_32bit_address) == xmem_graphics_32bit_address
-        ? 0xFFFFFFFFull : 0;
+    const uintptr_t highest = (xmem_flags & xmem_graphics_32bit_address) ? 0xFFFFFFFFull : 0;
     if (xmem_flags & xmem_mappable) {
         const SIZE_T mappable_page = (alloc_type & mem_64k_pages) == mem_64k_pages ? 64 * 1024
             : (alloc_type & mem_2mb_pages) ? 2 * 1024 * 1024 : 0;

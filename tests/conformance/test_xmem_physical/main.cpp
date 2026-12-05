@@ -65,6 +65,16 @@ bool check_physical_pages() {
     CHECK(!XMemAllocatePhysicalPages(kXMem2MBClusters, &count, pages));
     CHECK(GetLastError() == ERROR_NOT_SUPPORTED && !pages[0]);
 
+    // The GDK succeeds a zero-page allocation and leaves the arguments alone.
+    // game_scarlett_master.exe probes the count this way before any device.
+    // This check failed against the shim before it accepted zero pages.
+    ULONG_PTR zero = 0;
+    ULONG_PTR untouched = 0xdeadbeef;
+    CHECK(XMemAllocatePhysicalPages(kXMemGpuOptimalBandwidthRequired, &zero, &untouched));
+    CHECK(zero == 0 && untouched == 0xdeadbeef);
+    bx_xmem_get_internal_stats(&stats);
+    CHECK(stats.allocated_physical_bytes == 0);
+
     // A bandwidth value is accepted; pages are 64 KB and counted against the title budget.
     CHECK(XMemAllocatePhysicalPages(kXMemGpuOptimalBandwidthRequired, &count, pages));
     CHECK(count == 4 && pages[0] && pages[1] && pages[2] && pages[3]);
@@ -177,6 +187,18 @@ bool check_physical_pages() {
     auto* region = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage, MEM_RESERVE | kMemReservePlaceholder,
                                                        kXMemGraphics32BitAddress, PAGE_NOACCESS));
     CHECK(region && reinterpret_cast<uintptr_t>(region) + 4 * kPage <= 0x100000000ull);
+    // Bit 0x1 is also usable alone and with other flags (0x3 in the target title).
+    auto* low_bit = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
+                                                       MEM_RESERVE | kMemReservePlaceholder,
+                                                       kXMemGraphics32BitAddress & 1, PAGE_NOACCESS));
+    CHECK(low_bit && reinterpret_cast<uintptr_t>(low_bit) + 4 * kPage <= 0x100000000ull);
+    CHECK(VirtualFree(low_bit, 0, MEM_RELEASE));
+    auto* low_combined = static_cast<BYTE*>(XMemVirtualAlloc(nullptr, 4 * kPage,
+                                                             MEM_RESERVE | kMemReservePlaceholder,
+                                                             (kXMemGraphics32BitAddress & 1) | 0x2,
+                                                             PAGE_NOACCESS));
+    CHECK(low_combined && reinterpret_cast<uintptr_t>(low_combined) + 4 * kPage <= 0x100000000ull);
+    CHECK(VirtualFree(low_combined, 0, MEM_RELEASE));
     CHECK(VirtualFree(region, 2 * kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER));
     auto* part = static_cast<BYTE*>(XMemVirtualAlloc(region, 2 * kPage,
                                                      MEM_RESERVE | kMemReplacePlaceholder | kMem64KPages,
